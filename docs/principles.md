@@ -66,7 +66,7 @@ Built on ideas from public work by:
 
 - Santiago Saavedra, [sskills](https://github.com/ssaavedra/sskills): orchestration
   playbooks, briefs, lead-judgment buckets for review findings.
-- Lauren Tan, pstack: the program-level agent workflow sskills grew from.
+- Lauren Tan, pstack ([Claude Code port](https://github.com/michael-denyer/pstack-claude)): the program-level agent workflow sskills grew from.
 - Anthropic, [Claude Code best practices](https://code.claude.com/docs/en/best-practices)
   and the [skill authoring guide](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices).
 - Every, [compound engineering](https://every.to/p/compound-engineering-the-definitive-guide):
