@@ -1,0 +1,3 @@
+*.local.*
+!templates/*.local.example.*
+.DS_Store

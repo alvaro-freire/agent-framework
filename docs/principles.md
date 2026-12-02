@@ -1,0 +1,75 @@
+# Principles
+
+Four ideas hold this framework together. Each one exists because the opposite
+was tried and cost more.
+
+## 1. Skills are pointers
+
+A skill holds three things: where things are, the rules the model would not
+guess, and the shape of the output. Nothing the model already does well by
+default. A skill that narrates a workflow the model knows gets followed
+literally, ages badly, and costs context on every run.
+
+- The `description` says **when** to trigger, with the phrases a user actually
+  types. It never summarises the workflow: an agent that reads a summary follows
+  the summary instead of the body.
+- Keep the body short (aim for ≤60 lines; `direct` is about ten). Put long
+  references in files one level deep and point at them.
+- If a rule must hold every time, it is a hook, not a sentence. See `harden`.
+- Write down the gotchas. They are the highest-signal lines in any skill.
+
+## 2. The director doesn't do the work
+
+A director session owns a goal, not the code. It starts sessions, gets each one
+to completion or escalates its blocker, and checks the result against the spec at
+the end.
+
+- It keeps its context light: it reads verdicts and status lines, never diffs or
+  full worker reports.
+- Large work gets a PM between the director and the workers. A PM whose context
+  has bloated (about 150k tokens) is replaced from its handoff, not compacted
+  again and again.
+- Workers are disposable: one issue, one worktree, one report file, the cheapest
+  model tier that will do the job.
+
+## 3. Reviews are checkable
+
+A review is only useful if someone can check that the reviewer actually looked.
+
+- One fresh, read-only reviewer per PR by default. Never several PRs in one reviewer.
+- Risky PRs (prod, infra, auth, credentials, migrations, billing, or 200+ lines)
+  get three lenses in parallel: **spec**, **correctness & risk**, **tests**.
+  Diversity comes from the lenses, not from model shopping.
+- Every reviewer returns the same JSON (`policies/review-verdict.schema.json`):
+  a verdict with evidence for each acceptance criterion and a proof level for
+  each finding. A pass without evidence is not a pass.
+- A new commit voids every verdict.
+- At most two fix rounds. What is left after that goes to the person or to a
+  follow-up issue. A reviewer asked to find problems will always find something;
+  "skip style" and the round limit keep that from becoming a loop.
+
+## 4. Trust by tiers, not approvals
+
+Approving every action trains the person to type "ok" without reading. Sort
+actions into tiers once instead (`policies/autonomy.md`):
+
+- **Never**: blocked by hooks (force-push, push to protected branches, admin
+  merges, printing secrets).
+- **Ask**: one batched inbox file, each question with the default that applies if
+  nobody answers. Work continues around it.
+- **Do and log**: an action log every write lands in, a daily digest, and a spend cap.
+- **Do**: everything reversible, without ceremony.
+
+## Credits
+
+Built on ideas from public work by:
+
+- Santiago Saavedra, [sskills](https://github.com/ssaavedra/sskills): orchestration
+  playbooks, briefs, lead-judgment buckets for review findings.
+- Lauren Tan, pstack: the program-level agent workflow sskills grew from.
+- Anthropic, [Claude Code best practices](https://code.claude.com/docs/en/best-practices)
+  and the [skill authoring guide](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/best-practices).
+- Every, [compound engineering](https://every.to/p/compound-engineering-the-definitive-guide):
+  most effort in plan and review, and a "compound" step that makes each fix permanent.
+- Mitchell Hashimoto, [My AI adoption journey](https://mitchellh.com/writing/my-ai-adoption-journey):
+  every agent mistake becomes a permanent fix in the harness.

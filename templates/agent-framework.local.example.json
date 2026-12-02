@@ -1,0 +1,4 @@
+{
+  "internal_repos": ["example-internal-tool", "example-docs-site"],
+  "slack_wait": { "keychain_service": "slack-wait-token" }
+}

@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "review-verdict.schema.json",
+  "title": "Review verdict",
+  "description": "What one reviewer (or one lens) returns for one PR at one head SHA. A new commit voids it.",
+  "type": "object",
+  "required": ["intent", "head_sha", "verdict", "criteria", "findings", "not_checked"],
+  "additionalProperties": false,
+  "properties": {
+    "intent": {
+      "enum": ["single", "spec", "correctness", "tests"],
+      "description": "single = one reviewer covering every lens."
+    },
+    "head_sha": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+    "verdict": {
+      "enum": ["pass", "fix", "block"],
+      "description": "pass: merge as is. fix: findings to address on this branch. block: must not merge."
+    },
+    "criteria": {
+      "type": "array",
+      "description": "One entry per acceptance criterion, quoted verbatim.",
+      "items": {
+        "type": "object",
+        "required": ["criterion", "verdict", "evidence"],
+        "additionalProperties": false,
+        "properties": {
+          "criterion": { "type": "string", "minLength": 1 },
+          "verdict": { "enum": ["met", "unmet", "deferred", "unverifiable"] },
+          "evidence": {
+            "type": "string",
+            "description": "file:line, a command and its output, or a link. Required for met and unmet."
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "verdict": { "enum": ["met", "unmet"] } } },
+            "then": { "properties": { "evidence": { "minLength": 1 } } }
+          }
+        ]
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["severity", "file", "line", "claim", "evidence", "proof_level"],
+        "additionalProperties": false,
+        "properties": {
+          "severity": { "enum": ["block", "fix", "nit"] },
+          "file": { "type": "string" },
+          "line": { "type": "integer", "minimum": 0 },
+          "claim": { "type": "string", "minLength": 1 },
+          "evidence": { "type": "string", "minLength": 1, "description": "Command run or code quoted." },
+          "proof_level": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "description": "1 asserted, 2 code quoted, 3 traced through the execution path, 4 failing test or command, 5 reproduced in the running app."
+          },
+          "suggested_fix": { "type": "string" }
+        }
+      }
+    },
+    "not_checked": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "What this reviewer did not verify, so the lead knows the gaps."
+    }
+  }
+}

@@ -1,0 +1,217 @@
+"""Summarise the last 14 days of local Claude Code transcripts.
+
+Usage: python3 extract.py <out_dir>
+Writes prompts.txt and sessions.json to <out_dir> and prints metrics ending in a
+KEY METRICS block. Reads ~/.claude/projects/**/*.jsonl; prints no raw transcript.
+The prompt regexes match English and Spanish phrasings; adapt them to yours.
+"""
+import json, os, sys, time, glob, collections, re
+
+ROOT = os.path.expanduser('~/.claude/projects')
+OUT = sys.argv[1]
+cut = time.time() - 14*86400
+
+sessions = []
+prompts_out = open(os.path.join(OUT, 'prompts.txt'), 'w')
+tool_tot = collections.Counter()
+skill_tot = collections.Counter()
+model_tok = collections.defaultdict(lambda: collections.Counter())
+agent_types = collections.Counter()
+agent_models = collections.Counter()
+bash_first = collections.Counter()
+hook_blocks = collections.Counter()
+mcp_tot = collections.Counter()
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    out = []
+    for c in content or []:
+        if isinstance(c, dict) and c.get('type') == 'text':
+            out.append(c.get('text', ''))
+    return '\n'.join(out)
+
+files = [f for f in glob.glob(ROOT + '/**/*.jsonl', recursive=True) if os.path.getmtime(f) > cut]
+for f in files:
+    is_sub = '/subagents/' in f
+    proj = re.sub(r'^-(Users|home)-[^-]+-', '', f[len(ROOT)+1:].split('/')[0])
+    s = dict(file=f, proj=proj, sub=is_sub, prompts=0, interrupts=0, rejects=0, compacts=0,
+             tools=collections.Counter(), tok=collections.Counter(), models=collections.Counter(),
+             first=None, last=None, errors=0, title=None, mode=collections.Counter(), cost=None,
+             entrypoint=None, prompt_chars=0)
+    seen_msg = set()
+    try:
+        for line in open(f):
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            t = d.get('type')
+            ts = d.get('timestamp')
+            if ts:
+                s['first'] = s['first'] or ts
+                s['last'] = ts
+            if d.get('entrypoint'):
+                s['entrypoint'] = d['entrypoint']
+            if t == 'ai-title':
+                s['title'] = d.get('aiTitle') or d.get('title')
+            if t == 'permission-mode':
+                s['mode'][d.get('permissionMode')] += 1
+            if t == 'cost-state':
+                s['cost'] = d
+            if t == 'system' and d.get('subtype') == 'compact_boundary':
+                s['compacts'] += 1
+            if t == 'summary':
+                s['compacts'] += 0
+            if t == 'user':
+                m = d.get('message', {})
+                c = m.get('content')
+                if isinstance(c, list) and any(isinstance(x, dict) and x.get('type') == 'tool_result' for x in c):
+                    for x in c:
+                        if isinstance(x, dict) and x.get('type') == 'tool_result':
+                            txt = x.get('content')
+                            txt = txt if isinstance(txt, str) else json.dumps(txt)[:2000]
+                            if x.get('is_error'):
+                                s['errors'] += 1
+                                if 'rejected' in txt or "doesn't want to proceed" in txt or 'denied' in txt.lower():
+                                    s['rejects'] += 1
+                                if 'hook' in txt.lower() and ('block' in txt.lower()):
+                                    hook_blocks[txt[:140]] += 1
+                    continue
+                txt = text_of(c)
+                if d.get('isMeta') or d.get('isCompactSummary'):
+                    if d.get('isCompactSummary'):
+                        s['compacts'] += 1
+                    continue
+                if '[Request interrupted' in txt:
+                    s['interrupts'] += 1
+                    continue
+                if txt.startswith('<command-name>') or txt.startswith('<local-command') or txt.startswith('<system-reminder>') and len(txt) > 3000:
+                    cm = re.search(r'<command-name>(.*?)</command-name>', txt)
+                    if cm and not is_sub:
+                        prompts_out.write(f"### {proj} | {ts} | CMD {cm.group(1)} {re.search(r'<command-args>(.*?)</command-args>', txt, re.S).group(1)[:300] if '<command-args>' in txt else ''}\n")
+                    continue
+                if txt.strip() and not is_sub:
+                    s['prompts'] += 1
+                    s['prompt_chars'] += len(txt)
+                    prompts_out.write(f"### {proj} | {ts} | {os.path.basename(f)[:8]}\n{txt[:1200]}\n")
+            if t == 'assistant':
+                m = d.get('message', {})
+                mid = m.get('id')
+                model = m.get('model', '?')
+                u = m.get('usage') or {}
+                if mid not in seen_msg:
+                    seen_msg.add(mid)
+                    s['models'][model] += 1
+                    for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
+                        v = u.get(k) or 0
+                        s['tok'][k] += v
+                        model_tok[model][k] += v
+                for c in m.get('content') or []:
+                    if isinstance(c, dict) and c.get('type') == 'tool_use':
+                        n = c['name']
+                        s['tools'][n] += 1
+                        tool_tot[n] += 1
+                        inp = c.get('input') or {}
+                        if n.startswith('mcp__'):
+                            mcp_tot['__'.join(n.split('__')[:2])] += 1
+                        if n == 'Skill':
+                            skill_tot[inp.get('skill')] += 1
+                        if n in ('Agent', 'Task'):
+                            agent_types[inp.get('subagent_type', 'default')] += 1
+                            agent_models[inp.get('model', 'inherit')] += 1
+                        if n == 'Bash':
+                            cmd = (inp.get('command') or '').strip()
+                            w = cmd.split()
+                            if w:
+                                k = w[0] if w[0] not in ('cd',) else (w[3] if len(w) > 3 and w[2] == '&&' else 'cd')
+                                if k in ('gh', 'git', 'kubectl', 'gcloud', 'npm', 'pnpm', 'uv'):
+                                    k = k + ' ' + (w[1] if len(w) > 1 else '')
+                                bash_first[k] += 1
+    except Exception as e:
+        print('ERR', f, e)
+    sessions.append(s)
+
+prompts_out.close()
+
+def fmt(n):
+    return f"{n/1e6:.1f}M"
+
+main = [s for s in sessions if not s['sub']]
+sub = [s for s in sessions if s['sub']]
+print('main sessions', len(main), 'subagent files', len(sub))
+for label, grp in (('MAIN', main), ('SUB', sub)):
+    T = collections.Counter()
+    for s in grp:
+        T.update(s['tok'])
+    print(label, {k: fmt(v) for k, v in T.items()})
+print('\nTokens by model:')
+for m, c in sorted(model_tok.items(), key=lambda x: -sum(x[1].values())):
+    print(f"  {m}: out={fmt(c['output_tokens'])} cache_read={fmt(c['cache_read_input_tokens'])} cache_create={fmt(c['cache_creation_input_tokens'])} in={fmt(c['input_tokens'])}")
+print('\nTop tools:', tool_tot.most_common(35))
+print('\nMCP servers:', mcp_tot.most_common(20))
+print('\nSkills:', skill_tot.most_common(40))
+print('\nAgent types:', agent_types.most_common(20))
+print('Agent models:', agent_models.most_common())
+print('\nBash heads:', bash_first.most_common(40))
+print('\nHook blocks:', hook_blocks.most_common(15))
+tp = sum(s['prompts'] for s in main)
+print('\nTotals main: prompts', tp, 'interrupts', sum(s['interrupts'] for s in main), 'rejects', sum(s['rejects'] for s in main),
+      'errors', sum(s['errors'] for s in main), 'compacts', sum(s['compacts'] for s in main))
+print('entrypoints', collections.Counter(s['entrypoint'] for s in main))
+print('modes', sum((s['mode'] for s in main), collections.Counter()))
+# per-day
+day = collections.Counter(); dayp = collections.Counter()
+for s in main:
+    if s['first']:
+        day[s['first'][:10]] += 1; dayp[s['first'][:10]] += s['prompts']
+print('\nsessions/day', sorted(day.items()))
+print('prompts/day', sorted(dayp.items()))
+# per-project
+pp = collections.defaultdict(lambda: collections.Counter())
+for s in sessions:
+    k = s['proj'] if not s['proj'].startswith('-private-') else 'tmp'
+    pp[k]['sessions' if not s['sub'] else 'subs'] += 1
+    pp[k]['prompts'] += s['prompts']
+    pp[k]['out'] += s['tok']['output_tokens']
+    pp[k]['cread'] += s['tok']['cache_read_input_tokens']
+    pp[k]['ccreate'] += s['tok']['cache_creation_input_tokens']
+print('\nPer project:')
+for k, c in sorted(pp.items(), key=lambda x: -x[1]['cread']):
+    print(f"  {k[:60]:60} sess={c['sessions']} subs={c['subs']} prompts={c['prompts']} out={fmt(c['out'])} cread={fmt(c['cread'])} ccreate={fmt(c['ccreate'])}")
+# biggest sessions
+print('\nBiggest main sessions:')
+for s in sorted(main, key=lambda s: -s['tok']['cache_read_input_tokens'])[:25]:
+    dur = ''
+    print(f"  {s['proj'][:30]:30} {os.path.basename(s['file'])[:8]} {s['first'][:16] if s['first'] else ''}→{s['last'][5:16] if s['last'] else ''} prompts={s['prompts']} turns={sum(s['models'].values())} cread={fmt(s['tok']['cache_read_input_tokens'])} out={fmt(s['tok']['output_tokens'])} compacts={s['compacts']} int={s['interrupts']} rej={s['rejects']} agents={s['tools']['Agent']+s['tools']['Task']} models={dict(s['models'])} | {s['title']}")
+json.dump([{k: (dict(v) if isinstance(v, collections.Counter) else v) for k, v in s.items()} for s in sessions], open(os.path.join(OUT, 'sessions.json'), 'w'), default=str)
+
+# ---- KEY METRICS (compare with your baseline file; see SKILL.md) ----
+import re as _re
+_hum = []
+for _b in open(os.path.join(OUT, 'prompts.txt')).read().split('\n### '):
+    _h, _, _body = _b.partition('\n')
+    if _body.lstrip().startswith('<') or '| CMD' in _h:
+        continue
+    _hum.append(_body.strip().lower())
+_bash_in = open(os.path.join(OUT, 'prompts.txt')).read().count('<bash-input>')
+_appr = sum(1 for t in _hum if len(t) < 30 and _re.fullmatch(r"(ok|si|sí|yes|go|dale|push|listo|merged)[ ,.!a-zá-ú]*", t))
+_pend = sum(1 for t in _hum if _re.search(r"falta (algo|exactamente)|por mi parte|puedo cerrar|what.?s (left|missing)|can i close", t))
+_relay = sum(1 for t in _hum if _re.search(r"contest[oó]|me dice|me pregunta|ya respondi", t))
+_opened = sum(1 for t in _hum if _re.search(r"\babiert[ao]s?\b|sesi[oó]n abierta", t))
+_admin = sum(1 for t in _hum if 'admin' in t and ('bypass' in t or 'merge' in t))
+_tot = sum(sum(s['tok'].values()) for s in sessions) or 1
+_cr = sum(s['tok']['cache_read_input_tokens'] for s in sessions) or 1
+_big = sum(s['tok']['cache_read_input_tokens'] for s in main
+           if sum(s['models'].values()) > 20 and s['tok']['cache_read_input_tokens'] / sum(s['models'].values()) > 2e5)
+print('\nKEY METRICS')
+print(f"  human prompts            {len(_hum)}")
+print(f"  bare approvals           {_appr}")
+print(f"  'what is left for me'    {_pend}")
+print(f"  'X replied' relays       {_relay}")
+print(f"  'session opened' notices {_opened}")
+print(f"  admin-bypass requests    {_admin}")
+print(f"  ! commands               {_bash_in}")
+print(f"  share of cache reads from sessions >200k ctx/turn  {_big/_cr:.0%}")
+print(f"  subagent models          {dict(agent_models)}")
+print(f"  skills                   {dict(skill_tot)}")

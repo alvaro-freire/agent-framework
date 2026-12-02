@@ -1,0 +1,72 @@
+# Daily workflow
+
+How the pieces fit in a working day. The bottleneck is rarely how many agents
+run; it is how the pings are routed. The person should talk to one session.
+
+## Topology
+
+| Role | Lifetime | Model tier | Does |
+|---|---|---|---|
+| Director | one day, or until ~100k tokens | top | Reads PM status lines and the inbox. Owns the person's inbox. Never reads diffs, never writes code. |
+| PM (one per live project) | until ~150k tokens, then respawned from its handoff | top | Decomposes the work, writes briefs, dispatches workers, synthesises reviews, merges when the tiers allow. |
+| Worker | one unit of work | normal (small for search and summaries) | One issue, one branch, one worktree, one report file. |
+| Reviewer | one PR at one head SHA | see `review-panel` | Returns the JSON verdict. Read-only. |
+
+Tiers map to Claude Code aliases: top = `opus`, normal = `sonnet`, small = `haiku`.
+
+Start a director with `/direct <goal>`; resume a long-running project with
+`/resume-project <project>`, which makes the session that project's director.
+
+## Briefs
+
+A brief is the product. Every worker brief names: goal, scope, context (issue,
+files), acceptance criteria, the command that verifies it, what it must not do,
+and where to write the report. The worker returns a verdict and the report path,
+in about five lines. The PM opens the report only when the verdict is not `pass`.
+
+## Big work
+
+1. **Spec** with a countable done predicate ("all N endpoints migrated, contract
+   tests green"). A duration is not a finish condition.
+2. **Decompose** into units: one unit = one issue = one PR, each with a verify command.
+3. **Pilot one unit** end to end (brief → worker → review → merge) before fanning out.
+4. **Rolling window** of 3–6 workers, not blocking batches.
+5. **Review** each PR with `review-panel`. Merge when every lens passes on the
+   current head, or stop after two fix rounds.
+6. **Compound**: any correction made twice becomes a hook, lint, test or skill
+   pointer (`harden`), not a memory note.
+
+## Escalation: the inbox
+
+- PMs and workers never message the person directly. Anything in the **Ask**
+  tier goes to `~/.claude/inbox/<yyyy-mm-dd>.md`: numbered, one line each,
+  question, options, default, link.
+- Never escalated: rebases, CI flakes, review triage, retries, "should I
+  continue", "session opened", reply arrivals. The brief or the tiers already decide these.
+- The person answers in the director's thread ("3: yes, 5: option B"). The
+  director relays to PMs, quoting the answer.
+- Before reporting anything as pending, check it live. Lists from memory go stale.
+
+## Waiting
+
+- Slack replies: `bin/slack-wait.sh` in the background; it exits on the first
+  message from someone else. No cron, no `/loop`, no watcher agents.
+- PRs: a background `gh` loop that exits when checks or reviews change.
+
+## Restart rules
+
+- Director: restart daily, or at ~100k tokens.
+- PM: at ~150k tokens, write the handoff block (≤15 lines: date, facts with SHA
+  or link, next steps, open threads) and spawn a fresh PM from it.
+- Handoffs stay short: keep the newest block on top; move old blocks to an archive.
+- `/clear` between unrelated asks in any thread a person types in.
+
+## Day shape
+
+- **Morning**: the director checks live state, resumes one PM per active project,
+  and sends one message: today's predicate per project plus the inbox questions.
+- **During the day**: the person doesn't watch threads. The director writes only
+  when there are new inbox questions or something is on fire.
+- **Evening**: PMs write their handoff blocks and stop their waits. The director
+  digests the day from `~/.claude/agent-actions.jsonl` and the spend file
+  (merges, sends, spend; five lines) and leaves tomorrow's inbox.
