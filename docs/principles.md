@@ -38,8 +38,11 @@ A review is only useful if someone can check that the reviewer actually looked.
 
 - One fresh, read-only reviewer per PR by default. Never several PRs in one reviewer.
 - Risky PRs (prod, infra, auth, credentials, migrations, billing, or 200+ lines)
-  get three lenses in parallel: **spec**, **correctness & risk**, **tests**.
-  Diversity comes from the lenses, not from model shopping.
+  get a panel in parallel: **spec**, **correctness**, and correctness again on a
+  second vendor. A small blind study (9 PRs, 8 known defects, 02/12/2026) found one
+  top-tier pass as good as three lenses at half the cost, while a second vendor on
+  correctness caught defects no single-vendor arm did. Separate tests, conventions
+  and validator passes added triage without catching more.
 - Every reviewer returns the same JSON (`policies/review-verdict.schema.json`):
   a verdict with evidence for each acceptance criterion and a proof level for
   each finding. A pass without evidence is not a pass.

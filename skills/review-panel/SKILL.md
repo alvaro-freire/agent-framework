@@ -10,18 +10,26 @@ no criteria: ask for them before reviewing.
 
 ## Depth
 
-- **One reviewer** (normal tier), all lenses in one pass: the default.
-- **Three lenses in parallel**, one message: the diff touches prod config, infra,
-  auth, credentials, migrations or billing, or has 200+ changed lines.
-  - `spec` (normal tier): every criterion implemented and tested? Anything built that the spec doesn't ask for?
-  - `correctness` (top tier): inputs or states that give wrong output, crash, lose data or leak
-    secrets; rollback path. Run the touched tests.
-  - `tests` (normal tier): would the tests fail without the change? Weak assertions? Logs, docs, alerts.
-- Docs-only, lockfile and config-value diffs never get three lenses.
+- **One reviewer** (top tier), all lenses in one pass: the default. It catches as
+  much as a three-lens panel for about half the tokens and half the triage.
+- **Panel**, in parallel in one message, when the diff touches infra/CD, CI secrets,
+  migrations, auth, credentials, prod config or money, or has 200+ changed lines:
+  - `spec` (top tier): every criterion implemented? Anything built the spec doesn't ask for?
+  - `correctness` (top tier): inputs or states that give wrong output, crash, lose data
+    or leak secrets; the rollback path. Run the touched tests, and check that they
+    or the checks would fail if the change were wrong (lower bounds, not only upper ones).
+  - `correctness` again on a second vendor (Gemini through Cursor, via `delegate_task`):
+    the same brief. It is slower (about 10 min) but catches defects the others miss.
+- No separate tests, conventions or validator reviewers: they add triage and caught
+  nothing extra. Written rules belong in lint and hooks.
+- Docs-only, lockfile and config-value diffs get one reviewer at most.
+
+Every brief asks for **places the change should also have touched** (sibling
+steps, callers, other environments), not only the changed lines.
 
 One PR per reviewer, never several. Reviewers are fresh subagents with read-only
 tools; they see the diff and the spec, never the author's conversation. End each
-brief with "skip style; nits only if they change behaviour".
+brief with "skip style; skip nits".
 
 ## Output contract
 
@@ -35,7 +43,7 @@ with `evidence` and `proof_level`, and `not_checked`.
 
 - A `met`/`unmet` without evidence is not a verdict: respawn that reviewer once,
   then report it as a gap.
-- You are the lead: merge duplicates (findings two lenses raised independently go
+- You are the lead: merge duplicates (findings two reviewers raised independently go
   first), drop nits, and bucket the rest as act on / consider / noted / dismissed,
   one-line reason each.
 - A new commit voids every verdict. Re-run only the lenses the fix touched.
