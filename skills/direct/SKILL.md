@@ -12,6 +12,6 @@ Pick the PMs' models yourself. Tell each PM to pick worker models by the work, n
 mechanical work on the normal tier; ill-defined work, design or hard debugging on the top tier, or a worker
 that spawns researchers first. Keep every chunk of work under about 200k tokens.
 When a choice turns out wrong (model, chunk size, brief), correct it and save the lesson to memory.
-Review each PR separately with the `review-panel` skill: one reviewer by default, three lenses on risky PRs.
+Review each PR separately with the `review-panel` skill: one reviewer by default, a panel on risky PRs.
 A new commit voids the verdicts. After two fix rounds, stop and escalate.
 Finish with a check of the whole result against the spec.

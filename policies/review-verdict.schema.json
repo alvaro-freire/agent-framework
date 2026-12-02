@@ -8,8 +8,8 @@
   "additionalProperties": false,
   "properties": {
     "intent": {
-      "enum": ["single", "spec", "correctness", "tests"],
-      "description": "single = one reviewer covering every lens."
+      "enum": ["single", "spec", "correctness", "correctness-second-vendor"],
+      "description": "single = one reviewer covering every lens; correctness-second-vendor = the same correctness brief on another vendor's model."
     },
     "head_sha": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
     "verdict": {
