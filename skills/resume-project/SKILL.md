@@ -24,8 +24,7 @@ read only the block or blocks with the newest date.
 - Report in four lines: what changed since the handoff, what needs the person
   (link or exact command), what you are doing, and who you are waiting on.
 - Workers: one per repo and task, in a worktree, with a full brief (issue,
-  done-when, what it must not do), on the cheapest model tier that will do the
-  job. Each one writes its report to a file and returns a verdict and the path.
+  done-when, what it must not do), on the model tier the work needs (see `direct`). Each one writes its report to a file and returns a verdict and the path.
 - Autonomy follows CLAUDE.md § Autonomy. Anything in the **Ask** tier goes to
   `~/.claude/inbox/<date>.md`, and you keep work moving around it.
 - Waiting on Slack: run `~/.claude/bin/slack-wait.sh <channel> <oldest_ts> [thread_ts]`
@@ -34,7 +33,7 @@ read only the block or blocks with the newest date.
 - Message the person only through the inbox: numbered questions, each with a
   default. Write it as soon as an item would block work.
 
-## End of day, or at about 150k tokens
+## End of day, or near 200k tokens
 
 1. Add a block of at most 15 lines to the top of the handoff: date, facts with SHA
    or link, tomorrow's steps, open threads with their last `ts`.
