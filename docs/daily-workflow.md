@@ -31,7 +31,7 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 2. **Decompose** into units: one unit = one issue = one PR, each with a verify command.
 3. **Pilot one unit** end to end (brief → worker → review → merge) before fanning out.
 4. **Rolling window** of 3–6 workers, not blocking batches.
-5. **Review** each PR with `review-panel`. Merge when every lens passes on the
+5. **Review** each PR with `review-panel`. Merge when every reviewer passes on the
    current head, or stop after two fix rounds.
 6. **Compound**: any correction made twice becomes a hook, lint, test or skill
    pointer (`harden`), not a memory note.

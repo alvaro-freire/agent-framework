@@ -13,13 +13,13 @@ no criteria: ask for them before reviewing.
 - **One reviewer** (top tier), all lenses in one pass: the default. It catches as
   much as a three-lens panel for about half the tokens and half the triage.
 - **Panel**, in parallel in one message, when the diff touches infra/CD, CI secrets,
-  migrations, auth, credentials, prod config or money, or has 200+ changed lines:
+  migrations, auth, credentials, prod config or money:
   - `spec` (top tier): every criterion implemented? Anything built the spec doesn't ask for?
   - `correctness` (top tier): inputs or states that give wrong output, crash, lose data
     or leak secrets; the rollback path. Run the touched tests, and check that they
     or the checks would fail if the change were wrong (lower bounds, not only upper ones).
   - `correctness` again on a second vendor (Gemini through Cursor, via `delegate_task`):
-    the same brief. It is slower (about 10 min) but catches defects the others miss.
+    the same brief. It is slower (about 10 min); in the study it had the most defect hits of any single lens.
 - No separate tests, conventions or validator reviewers: they add triage and caught
   nothing extra. Written rules belong in lint and hooks.
 - Docs-only, lockfile and config-value diffs get one reviewer at most.
@@ -46,7 +46,7 @@ with `evidence` and `proof_level`, and `not_checked`.
 - You are the lead: merge duplicates (findings two reviewers raised independently go
   first), drop nits, and bucket the rest as act on / consider / noted / dismissed,
   one-line reason each.
-- A new commit voids every verdict. Re-run only the lenses the fix touched.
+- A new commit voids every verdict. Re-run only the reviewers whose area the fix touched.
 - At most two fix rounds. What is left after that goes to the inbox (blockers) or
   a follow-up issue (the rest). Never a third loop.
 - This skill never applies fixes, posts comments or merges; it returns the list.
