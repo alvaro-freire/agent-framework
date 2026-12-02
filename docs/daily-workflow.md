@@ -7,9 +7,9 @@ run; it is how the pings are routed. The person should talk to one session.
 
 | Role | Lifetime | Model tier | Does |
 |---|---|---|---|
-| Director | one day, or until ~100k tokens | top | Reads PM status lines and the inbox. Owns the person's inbox. Never reads diffs, never writes code. |
-| PM (one per live project) | until ~150k tokens, then respawned from its handoff | top | Decomposes the work, writes briefs, dispatches workers, synthesises reviews, merges when the tiers allow. |
-| Worker | one unit of work | normal (small for search and summaries) | One issue, one branch, one worktree, one report file. |
+| Director | one day, or until ~200k tokens | top | Reads PM status lines and the inbox. Owns the person's inbox. Never reads diffs, never writes code. |
+| PM (one per live project) | until ~200k tokens, then respawned from its handoff | top | Decomposes the work, writes briefs, dispatches workers, synthesises reviews, merges when the tiers allow. |
+| Worker | one unit of work | chosen by the PM per unit: top for ill-defined work, normal for well-defined work, small for search | One issue, one branch, one worktree, one report file. |
 | Reviewer | one PR at one head SHA | see `review-panel` | Returns the JSON verdict. Read-only. |
 
 Tiers map to Claude Code aliases: top = `opus`, normal = `sonnet`, small = `haiku`.
@@ -55,8 +55,8 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 
 ## Restart rules
 
-- Director: restart daily, or at ~100k tokens.
-- PM: at ~150k tokens, write the handoff block (≤15 lines: date, facts with SHA
+- Director: restart daily, or near ~200k tokens.
+- PM: near ~200k tokens, write the handoff block (≤15 lines: date, facts with SHA
   or link, next steps, open threads) and spawn a fresh PM from it.
 - Handoffs stay short: keep the newest block on top; move old blocks to an archive.
 - `/clear` between unrelated asks in any thread a person types in.

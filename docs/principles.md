@@ -27,10 +27,10 @@ the end.
 - It keeps its context light: it reads verdicts and status lines, never diffs or
   full worker reports.
 - Large work gets a PM between the director and the workers. A PM whose context
-  has bloated (about 150k tokens) is replaced from its handoff, not compacted
+  nears about 200k tokens is replaced from its handoff, not compacted
   again and again.
-- Workers are disposable: one issue, one worktree, one report file, the cheapest
-  model tier that will do the job.
+- Workers are disposable: one issue, one worktree, one report file, on the
+  tier the work needs: the PM picks it, and ill-defined work gets the top tier.
 
 ## 3. Reviews are checkable
 
