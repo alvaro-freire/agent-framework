@@ -34,7 +34,11 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `hooks/cleanup.py` | PreToolUse + PostToolUse + Stop + SubagentStop: records worktrees, clones, containers, clusters and servers an agent creates; blocks the stop until they're removed or kept with `leftover keep` |
 | `bin/leftover` | `leftover keep <id> <reason>`: keep a recorded item on purpose (signed, logged to the inbox); `leftover list` |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
-| `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread |
+| `hooks/limits.py` | tells a session past its context limit (150k directors, 200k others) to hand off and stop; marks live Claude runs; writes usage-limit deaths to the inbox under "Limits hit". Never blocks |
+| `hooks/effort-guard.py` | PreToolUse on `Agent` and `delegate_task`: denies the top effort level or `high`/`xhigh`/`max` effort (also the keyword in a brief, and an unset effort on a Claude `delegate_task`) without an `Effort: high because <reason>` line in the brief; logs every grant. Observe-only until its date |
+| `agents/` | pinned subagent definitions: `reviewer` (top, read-only), `implementer` (normal), `scout` (small, read-only) |
+| `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread (`SLACK_WAIT_FROM`, `SLACK_WAIT_MATCH` narrow it) |
+| `bin/claude-inflight` | counts live Claude runs against the cap; exits 1 when full |
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
 | `policies/review-verdict.schema.json` | the reviewer output contract |
 | `templates/` | examples of the private `*.local.*` files and a `CLAUDE.md` snippet |
@@ -48,7 +52,7 @@ cd ~/dev/agent-framework
 ./install.sh
 ```
 
-`install.sh` symlinks `skills/*`, `hooks/*` and `bin/*` into `~/.claude`, and the
+`install.sh` symlinks `skills/*`, `hooks/*`, `bin/*` and `agents/*.md` into `~/.claude`, and the
 repo itself to `~/.claude/agent-framework`. Anything it replaces goes to
 `~/.claude/backup-<date>/`. It never touches `*.local.*` files and is idempotent.
 
@@ -64,19 +68,44 @@ Then register the hooks in `~/.claude/settings.json`:
     ],
     "PostToolUse": [
       { "matcher": "*",
-        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 }] },
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 },
+                  { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] },
       { "matcher": "Bash",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 10 }] }
     ],
-    "Stop": [
-      { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 30 }] }
-    ],
-    "SubagentStop": [
-      { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 30 }] }
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "StopFailure": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "SubagentStart": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 30 },
+                         { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 30 },
+                         { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }]
+  }
+}
+```
+
+`limits.py` reads the context size from the transcript (hook input carries no
+token count) and keeps its state in `~/.claude/state/`. Tests: `python3 -m unittest discover -s tests`.
+
+`effort-guard.py` is one more PreToolUse entry. Claude agents run at medium; a higher
+effort needs the brief to say why (`Effort: high because <15+ characters>` on its own line).
+It only logs until `guards.effort_guard.enforce_from` (default 2026-12-06), then denies:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Agent|mcp__t3-code__delegate_task",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/effort-guard.py\"", "timeout": 5 }] }
     ]
   }
 }
 ```
+
+(Add the entry to the existing `PreToolUse` array; drop the `mcp__t3-code__delegate_task`
+alternative if you don't use T3 Code.)
 
 ## Customise
 

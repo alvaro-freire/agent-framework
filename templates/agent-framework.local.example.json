@@ -27,6 +27,7 @@
       "enforce_from": "2026-12-06",
       "max_blocks": 2,
       "pr_cache_s": 300
-    }
+    },
+    "effort_guard": { "enforce_from": "2026-12-06" }
   }
 }

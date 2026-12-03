@@ -25,15 +25,22 @@ read only the block or blocks with the newest date.
   (link or exact command), what you are doing, and who you are waiting on.
 - Workers: one per repo and task, in a worktree, with a full brief (issue,
   done-when, what it must not do), on the model tier the work needs (see `direct`). Each one writes its report to a file and returns a verdict and the path.
+- Claude workers started with `Agent` take a pinned `subagent_type`, and no `model`:
+  `implementer` for one well-defined unit of work with a brief, `reviewer` for every
+  PR review (`review-panel`), `scout` for live checks and greps (gh/CI state, a
+  kubectl get, a log tail) instead of doing them in this session. Through
+  `delegate_task` there is no type: start the brief with "Act as the `<type>` agent in
+  `~/.claude/agents/<type>.md`".
 - Autonomy follows CLAUDE.md § Autonomy. Anything in the **Ask** tier goes to
   `~/.claude/inbox/<date>.md`, and you keep work moving around it.
 - Waiting on Slack: run `~/.claude/bin/slack-wait.sh <channel> <oldest_ts> [thread_ts]`
-  in the background, once per thread. Never use `/loop`, cron or watcher agents;
-  they go idle. For PRs, use a background `gh` loop that exits on a change.
+  in the background, once per thread. In a busy channel or DM, set
+  `SLACK_WAIT_FROM=<user_id>` and/or `SLACK_WAIT_MATCH=<regex>` so only the reply
+  you need wakes you. Never use `/loop`, cron or watcher agents; they go idle. For PRs, use a background `gh` loop that exits on a change.
 - Message the person only through the inbox: numbered questions, each with a
   default. Write it as soon as an item would block work.
 
-## End of day, or near 200k tokens
+## End of day, or at 150k tokens (the `limits` hook says when)
 
 1. Add a block of at most 15 lines to the top of the handoff: date, facts with SHA
    or link, tomorrow's steps, open threads with their last `ts`.

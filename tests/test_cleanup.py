@@ -944,7 +944,7 @@ class Template(unittest.TestCase):
         raw = read(os.path.join(ROOT, "templates", "agent-framework.local.example.json"))
         self.assertEqual(raw.count('"guards"'), 1)
         guards = json.loads(raw)["guards"]
-        self.assertEqual(set(guards), {"director_guard", "prod_guard", "cleanup"})
+        self.assertEqual(set(guards), {"director_guard", "prod_guard", "cleanup", "effort_guard"})
         self.assertIn("limits", json.loads(raw))
 
 
