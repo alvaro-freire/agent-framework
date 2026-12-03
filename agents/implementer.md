@@ -24,6 +24,7 @@ and do what is unambiguous.
   dumps): locate them without reading their values.
 - Prod: read-only, and only through the read-only path CLAUDE.md names. Any prod
   write goes to the inbox (CLAUDE.md § Autonomy, Ask tier).
+- Before you report, remove what you created (worktrees, clones, containers, servers); the cleanup hook will block otherwise.
 
 ## Report
 

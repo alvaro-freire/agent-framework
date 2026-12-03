@@ -26,8 +26,8 @@ included, applies this directly. Pick the first tier that matches:
   verdicts pass on the current head, and there are no conflicts. Relevant chat
   messages (replies, questions, status) written in <name>'s first person.
   Spending the task needs, up to about <daily-cap>/day across all agents: before
-  spending, add `<time>\t<amount>\t<what>` to `~/.claude/spend/<yyyy-mm-dd>.tsv`
-  and check the day's total. Rolling back your own change. The `action-log` hook
+  spending, run `spend-check.py <usd> --record "<what>"` (exit 0 = go, anything
+  else = Ask tier); never edit the spend files by hand. Rolling back your own change. The `action-log` hook
   records these in `~/.claude/agent-actions.jsonl`.
 - **Do**: everything else that's reversible. Read anything (prod read-only
   included), write code, push feature branches, open and comment on issues and
@@ -43,7 +43,7 @@ Internal repos (agents may merge): `internal_repos` in
 |---|---|---|
 | Never | PreToolUse hook returns `ask` or `deny` | `hooks/guard-git.py` (+ permission rules for secrets) |
 | Ask | One batched inbox file with a default per question; work continues around it | `~/.claude/inbox/<date>.md` |
-| Do and log | PostToolUse hook appends to an action log; the director digests it daily; a spend file with a cap | `hooks/action-log.py`, `~/.claude/spend/<date>.tsv` |
+| Do and log | PostToolUse hook appends to an action log; the director digests it daily; `spend-check.py` against a daily cap | `hooks/action-log.py`, `spend-check.py` |
 | Do | Nothing: reversible work needs no ceremony | — |
 
 Rules of thumb:
