@@ -21,6 +21,14 @@ them; it overrides the pinned one. Through `delegate_task` there is no type: sta
 Subscription headroom: run `~/.claude/bin/claude-inflight` before starting a Claude worker or PM. When it
 says FULL, send new well-defined work to Composer or Codex instead. Stagger PM starts. A child killed by
 a usage limit is re-dispatched without asking (model-routing § Rules, Rate limits).
+Effort: every Claude agent runs at medium. High only for hard debugging, security review or design, and the
+brief then has a line `Effort: high because <reason>`; the `effort-guard` hook denies high without it.
+Through `delegate_task` always set `target.options` `effort: medium` (unset inherits the parent's or the
+model default, and the hook denies it). Never put the keyword that maximises reasoning in a brief: it raises effort.
+A provider at its limit (a usage, rate or quota error, or a Codex/Cursor/Gemini cap) is never waited out:
+switch at once to the next model in the routing table. With no second vendor left, use a second Claude
+reviewer (adversarial) or a single reviewer and add "no second vendor" as a `not_checked` entry in the
+verdict. Add the switch to the inbox's "Limits hit" section. Waiting more than 10 minutes on a quota is a bug (model-routing § Rules, Effort and Provider at its limit).
 Wait on all in-flight workers with one `t3_background_wait` (list of ids), or have workers write to a
 report file. Never reply "Waiting." to a notification that changes nothing; end the turn silently.
 When a choice turns out wrong (model, chunk size, brief), correct it and save the lesson to memory.

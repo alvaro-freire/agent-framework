@@ -2,6 +2,7 @@
 name: reviewer
 description: Read-only PR reviewer that returns the review-panel JSON verdict for one PR at one head SHA. Use for every review-panel reviewer (single pass or a panel lens).
 model: opus
+effort: medium
 tools: Read, Grep, Glob, Bash
 disallowedTools: Edit, Write, NotebookEdit
 ---
