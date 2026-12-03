@@ -12,10 +12,20 @@ the rulesets, so for them this hook is the only thing between the agent and
           gh pr merge in a repo that is not internal
           (a person merges everything else; see policies/autonomy.md)
     deny  git add -A | --all | .   (add files by name)
+          gh alias set | import    (an alias can hide a merge; agents never need one)
           --admin anywhere in a command that also runs gh, through any
           variable, pipe, xargs or wrapper (Never tier; the person types it)
           gh api / curl merges: pulls/<n>/merge, GraphQL mergePullRequest
           (Never tier; use gh pr merge, which this hook routes)
+
+Runs on every tool whose input has a `command` string: Bash, Monitor and
+PowerShell in Claude Code 2.1.335, and any later shell-running tool.
+
+Threat model: this stops mistakes by well-meaning agents, the commands an
+agent plausibly types. It is not a sandbox against a model that deliberately
+obfuscates (`--admi$'n'`, `${X:-i}`, `g[h]`, flags or GraphQL queries read
+from files). The floor for those is server-side: a ruleset with no admin
+bypass. README § Known limits lists them.
 
 Every simple command is checked (wrappers like bash -c, eval, timeout and
 xargs are unwrapped); deny wins over ask. gh's -R/--repo is read anywhere.
@@ -48,9 +58,22 @@ PROTECTED = {"main", "master", "develop"}
 FORCE_FLAGS = ("--force", "--force-with-lease", "--force-if-includes")
 OWNERSHIP = "needs the person's explicit OK (policies/autonomy.md, Never tier)."
 
-CONFIG = os.environ.get(
-    "AGENT_FRAMEWORK_CONFIG", os.path.expanduser("~/.claude/agent-framework.local.json")
-)
+REAL_CLAUDE = os.path.expanduser("~/.claude")
+
+
+def _inside_claude(path):
+    try:
+        rp = os.path.realpath(os.path.expanduser(path)).lower()
+        return rp.startswith(os.path.realpath(REAL_CLAUDE).lower() + os.sep)
+    except (OSError, ValueError):
+        return False
+
+
+# The env override is honoured only inside ~/.claude, so a project's settings
+# `env` can't point the guard at an agent-owned config.
+_ENV_CONFIG = os.environ.get("AGENT_FRAMEWORK_CONFIG")
+CONFIG = _ENV_CONFIG if _ENV_CONFIG and _inside_claude(_ENV_CONFIG) else os.path.join(
+    REAL_CLAUDE, "agent-framework.local.json")
 
 
 def internal_repos():
@@ -207,6 +230,8 @@ def check_segment(argv, cwd):
                 return "ask", reason.capitalize() + " " + OWNERSHIP
     elif name == "gh":
         args, repo_flag = gh_args(argv)
+        if args[:2] in (["alias", "set"], ["alias", "import"]):
+            return "deny", ALIAS_MSG
         if args[:2] == ["pr", "merge"]:
             rest = args[2:] + (["-R", repo_flag] if repo_flag else [])
             repo = merge_repo(rest, cwd)
@@ -257,11 +282,17 @@ GH_WORD = re.compile(r"(?<![\w.-])gh(?![\w.-])")
 ADMIN_FLAG = re.compile(r"--admin\b")
 ADMIN_WORD = re.compile(r"\badmin\b")
 INDIRECT = re.compile(r"[$`]|\bxargs\b|\beval\b")
+ALIAS = re.compile(r"\balias\s+(set|import)\b")
+MERGE_WORD = re.compile(r"merge", re.I)
 API_MERGE = re.compile(r"pulls/[^\s/]+/merge\b|\bmergePullRequest\b")
 ADMIN_MSG = (
     "`gh pr merge --admin` bypasses required checks and review. Never tier: the "
     "person runs it themselves. Fix the checks or ask in the inbox. (Any command "
     "that mentions both gh and --admin is denied; write PR text with --body-file.)"
+)
+ALIAS_MSG = (
+    "`gh alias set|import` can turn a short name into a merge this hook doesn't "
+    "recognise. Agents never need one: run the gh command itself."
 )
 API_MSG = (
     "Merging through the API (`pulls/<n>/merge`, GraphQL mergePullRequest) skips the "
@@ -291,7 +322,12 @@ def never_tier(command):
     norm = re.sub(r"[\"'\\]", "", norm)
     norm = _expand_assignments(norm)
     gh = GH_WORD.search(norm)
-    if gh and (ADMIN_FLAG.search(norm) or (ADMIN_WORD.search(norm) and INDIRECT.search(norm))):
+    if gh and ALIAS.search(norm):
+        return "deny", ALIAS_MSG
+    # `--admin` spelled out, or the word admin built through an expansion in a
+    # merge (`--$(echo admin)`). `role=admin` in a gh api query is not a merge.
+    if gh and (ADMIN_FLAG.search(norm) or (
+            ADMIN_WORD.search(norm) and INDIRECT.search(norm) and MERGE_WORD.search(norm))):
         return "deny", ADMIN_MSG
     if API_MERGE.search(norm) and (
         (gh and re.search(r"\bapi\b", norm)) or "api.github.com" in norm
@@ -303,9 +339,10 @@ def never_tier(command):
 def main():
     try:
         data = json.load(sys.stdin)
-        if data.get("tool_name") != "Bash":
+        # Bash, Monitor, PowerShell, and any other tool that carries a command.
+        command = (data.get("tool_input") or {}).get("command")
+        if not isinstance(command, str) or not command:
             return
-        command = (data.get("tool_input") or {}).get("command") or ""
     except Exception:
         return
     try:

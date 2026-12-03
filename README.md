@@ -30,8 +30,8 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/review-panel` | one or three read-only reviewers, JSON verdicts, one triaged list |
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
-| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, merges outside internal repos; denies `git add -A`, `--admin` next to `gh`, and API merges |
-| `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files (always), prod/IAM writes without an approved inbox item, and commands that print secrets |
+| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, merges outside internal repos; denies `git add -A`, `--admin` next to `gh`, `gh alias set/import`, and API merges |
+| `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, and commands that print secrets or tokens |
 | `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations |
 | `hooks/lib/shellparse.py` | shared, quote-aware parsing of Bash commands for the guards (not linked into `~/.claude`) |
 | `skills/hands-on` | `/hands-on`: the user grants a director session 15 own-work calls |
@@ -63,9 +63,9 @@ Then register the hooks in `~/.claude/settings.json`:
       { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] }
     ],
     "PreToolUse": [
-      { "matcher": "Bash",
+      { "matcher": "*",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/guard-git.py\"", "timeout": 5 }] },
-      { "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+      { "matcher": "*",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/prod-guard.py\"", "timeout": 5 }] },
       { "matcher": "*",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] }
@@ -103,12 +103,54 @@ context names there. By default a name is prod only when "prod" is its first or
 last part (`shop-prod`, `prod-cluster`, not `shop-prod-dev`). `kubectl exec` in
 prod is logged only until you set `exec_enforce_from`.
 
-Two rules ignore dates and are always on (Never tier): `guard-git` denies any
-command that mentions both `gh` and `--admin`, and API merges; `prod-guard`
-denies agent writes to `~/.claude/state/director/`, `agent-framework.local.json`,
-`~/.claude/hooks/` (and the files its links point to) and
-`~/.claude/settings*.json`. Once `prod-guard` is registered, edit those files
-yourself, outside an agent.
+Some rules ignore dates and are always on (Never tier): `guard-git` denies any
+command that mentions both `gh` and `--admin`, `gh alias set|import`, and API
+merges; `prod-guard` denies agent writes (including links, `sed -i`, `plutil`,
+archive extraction and git checkouts) to `~/.claude/state/director/`,
+`agent-framework.local.json`, `~/.claude/hooks/` and `~/.claude/bin/` (and the
+files their links point to), the install checkout's `hooks/` and `bin/`, and
+`~/.claude/settings*.json`, and any change to a project's
+`.claude/settings*.json` that adds `disableAllHooks`, changes `hooks` or sets
+`AGENT_FRAMEWORK_*` / `CLAUDE_*HOOK*` env. Once `prod-guard` is registered,
+edit those files yourself, outside an agent, and update the install checkout
+from a terminal (`git pull` there is denied to agents; worktrees are fine).
+
+The guard hooks use the `*` matcher on purpose: every tool whose input has a
+`command` string is checked like Bash (in Claude Code 2.1.335 that is Bash,
+Monitor and PowerShell), so a new shell-running tool can't skip them. Env
+overrides of the config, state and inbox paths (`AGENT_FRAMEWORK_*`) are
+honoured only when they point inside `~/.claude`.
+
+## Threat model and known limits
+
+The guards stop **mistakes by well-meaning agents**: the commands an agent
+plausibly types. They are not a sandbox against a model that deliberately
+obfuscates. The floor for that is server-side: a GitHub ruleset with no admin
+bypass, so `--admin` can't merge whatever the client does. These are out of
+scope on purpose (each was a reviewer payload):
+
+- **Shell quoting and expansion tricks** that build `gh`, `--admin` or a path at
+  run time: `--admi$'n'`, `--adm${X:-i}n`, `--adm$(printf i)n`, `g[h]`,
+  `$(echo g)h`, `x=g; ${x}h`, a base64-decoded flag, `cat $(echo .env)`,
+  `gh api …/pulls/1/merg$'e'`.
+- **Flags read from files**: `gh pr merge 1 $(cat /tmp/flag)`,
+  `xargs gh pr merge 1 < /tmp/flag`, `gh api …/pulls/1/$(cat /tmp/m)`.
+- **GraphQL queries read from files**: `gh api graphql -F query=@/tmp/q.graphql`.
+- **Scripts written and then run**: `cat > m.sh <<EOF … EOF; bash m.sh`, any
+  script file, `osascript -e 'do shell script …'`, an interpreter building a
+  guard path from pieces at run time. Only inline code with the path in a
+  string literal is checked.
+- **Hard links made earlier** (outside the command): writes are compared by
+  path, not inode. Making a link to or onto a guard file is denied.
+- **Git plumbing pointed at the checkout** (`GIT_DIR=…`, `--git-dir`), and
+  project settings changed by a sync script or by checking out a branch.
+- **In-pod single variables**: `kubectl exec … -- sh -c 'echo $X'` or
+  `print(os.environ["X"])` print one variable; only whole-environment dumps are
+  denied, because naming a non-secret variable is normal work.
+- **Context names aliased in a kubeconfig**, `gcloud … delete`, and writes to
+  prod hosts through wget/httpie/python (only curl is parsed).
+- **The REPL tool** (JavaScript that calls other tools) is not enabled in
+  Claude Code 2.1.335; if it ships, its inner calls need checking.
 
 Model choices use tier words (top / normal / small). In Claude Code they map to
 the `opus` / `sonnet` / `haiku` aliases; map them to your own gateway aliases if you use one.

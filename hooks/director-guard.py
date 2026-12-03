@@ -9,7 +9,8 @@ as the prompt itself (UserPromptSubmit; relayed T3 messages and injected
 prompts don't count, as for /hands-on) or the model calls the Skill tool with
 one of them (PreToolUse). The marker is ~/.claude/state/director/<session_id>
 with no extension (JSON inside); limits.py reads that exact path
-(AGENT_FRAMEWORK_STATE overrides ~/.claude/state). prod-guard denies any agent
+(AGENT_FRAMEWORK_STATE overrides ~/.claude/state when it points inside
+~/.claude). prod-guard denies any agent
 write to that directory (Never tier).
 
 Only the main thread is checked: hook input that carries `agent_id` (present
@@ -26,7 +27,9 @@ Every tool call in a director session is one of three kinds:
               ~/.claude/{inbox,spend,research,reports} or a project memory
               dir (not ~/.claude/state); Slack and Artifact reads; other T3 tools
               except preview/device; ToolSearch, Skill, TodoWrite,
-              AskUserQuestion, waits. A Bash line is free only when every
+              AskUserQuestion, waits. Every tool with a `command` (Bash,
+              Monitor, PowerShell) is classified like Bash; ~/.claude/bin
+              scripts are not free. A Bash line is free only when every
               command in it is: the cwd never makes a command free, and a pipe
               filter must be on an allowlist (never awk with system/|/getline,
               sed with e/w, or xargs).
@@ -60,8 +63,24 @@ except Exception:
 
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
-CONFIG = os.environ.get("AGENT_FRAMEWORK_CONFIG", os.path.join(CLAUDE, "agent-framework.local.json"))
-STATE = os.path.join(os.environ.get("AGENT_FRAMEWORK_STATE", os.path.join(CLAUDE, "state")), "director")
+
+
+def _env_path(var, default):
+    """Env overrides are honoured only inside ~/.claude (a project's settings
+    `env` must not point the guard at an agent-owned file)."""
+    v = os.environ.get(var)
+    if not v:
+        return default
+    try:
+        rp = os.path.realpath(os.path.expanduser(v)).lower()
+        ok = rp.startswith(os.path.realpath(CLAUDE).lower() + os.sep)
+    except (OSError, ValueError):
+        ok = False
+    return v if ok else default
+
+
+CONFIG = _env_path("AGENT_FRAMEWORK_CONFIG", os.path.join(CLAUDE, "agent-framework.local.json"))
+STATE = os.path.join(_env_path("AGENT_FRAMEWORK_STATE", os.path.join(CLAUDE, "state")), "director")
 OBSERVE_LOG = os.environ.get("AGENT_FRAMEWORK_OBSERVE_LOG", os.path.join(CLAUDE, "hook-observe.jsonl"))
 DEFAULT_ENFORCE_FROM = "2026-12-06"
 DIRECTOR_SKILLS = {"direct", "resume-project"}
@@ -89,7 +108,7 @@ DELEGATE_T3 = re.compile(r"^mcp__t3-code__(delegate_task|t3_thread_send|t3_threa
 OWN_T3 = re.compile(r"^mcp__t3-code__(preview_|device_)")
 FREE_TOOLS = {
     "ToolSearch", "Skill", "TodoWrite", "AskUserQuestion", "ListAgents", "TaskOutput",
-    "TaskStop", "Monitor", "ScheduleWakeup", "CronCreate", "CronList", "CronDelete",
+    "TaskStop", "ScheduleWakeup", "CronCreate", "CronList", "CronDelete",
     "EnterPlanMode", "ExitPlanMode", "ArtifactComments",
 }
 FREE_MCP = re.compile(
@@ -106,7 +125,6 @@ FREE_BASH = re.compile(
     r"|git (-C \S+ )?(status|log|branch|fetch|worktree list)\b"
     r"|(ls|wc|date|pwd|echo|printf|true|sleep|mkdir -p)\b"
     r"|grep -n '\^## '"
-    r"|(~|\$HOME|" + re.escape(HOME) + r")/\.claude/bin/\S+"
     r")"
 )
 # Commands that are free when every file they touch is in a free dir.
@@ -375,14 +393,14 @@ def classify(tool, inp, cwd=None):
         return "delegate"
     if tool.startswith("mcp__t3-code__"):
         return "own" if OWN_T3.match(tool) else "free"
-    if tool in FREE_TOOLS or FREE_MCP.match(tool):
+    if (tool in FREE_TOOLS and not isinstance(inp.get("command"), str)) or FREE_MCP.match(tool):
         return "free"
     if tool == "Artifact":
         return "free" if inp.get("action") in ("read", "list", "open", "quickstart") else "own"
     if tool in FILE_TOOLS:
         path = inp.get("file_path") or inp.get("notebook_path") or inp.get("path")
         return "free" if free_path(path) else "own"
-    if tool == "Bash":
+    if isinstance(inp.get("command"), str):  # Bash, Monitor, PowerShell, any shell runner
         return "free" if free_bash(inp.get("command") or "", cwd) else "own"
     return "own"
 
