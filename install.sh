@@ -8,14 +8,30 @@
 #
 # Anything it replaces is moved to ~/.claude/backup-<yyyy-mm-dd>/ first.
 # It never touches *.local.* files and is safe to run again.
-# Usage: ./install.sh [--dry-run]
+# Usage: ./install.sh [--dry-run] [--from-worktree]
+#
+# It refuses to run from a git worktree (a checkout whose .git is a file):
+# that would point the live hooks at unreviewed code. Install from the main
+# checkout; pass --from-worktree only when you mean it.
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 claude="${CLAUDE_HOME:-$HOME/.claude}"
 backup="$claude/backup-$(date +%Y-%m-%d)"
 dry=false
-[ "${1:-}" = "--dry-run" ] && dry=true
+from_worktree=false
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) dry=true ;;
+    --from-worktree) from_worktree=true ;;
+    *) echo "unknown option: $arg (usage: ./install.sh [--dry-run] [--from-worktree])" >&2; exit 2 ;;
+  esac
+done
+if [ -f "$repo/.git" ] && ! $from_worktree; then
+  echo "refusing: $repo is a git worktree; installing from it would point ~/.claude/hooks at unreviewed code." >&2
+  echo "Run install.sh from the main checkout, or pass --from-worktree if you mean it." >&2
+  exit 1
+fi
 
 run() { if $dry; then echo "would: $*"; else "$@"; fi; }
 

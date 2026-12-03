@@ -300,12 +300,20 @@ _HD_COUNTER = [0]
 
 
 def _in_quotes(line, pos):
-    """True when `pos` is inside quotes (a `$(` inside "…" starts fresh)."""
+    """True when `pos` is inside quotes (a `$(` inside "…" starts fresh).
+    `line` may hold earlier lines too, so a quote opened on one line
+    (`python3 -c "` …) still counts on the next. Comments are skipped."""
     q, stack, i = None, [], 0
     while i < pos:
         ch = line[i]
         if ch == "\\" and q != "'":
             i += 2
+            continue
+        if q is None and ch == "#" and (i == 0 or line[i - 1] in " \t\n;&|("):
+            nl = line.find("\n", i)
+            if nl < 0 or nl >= pos:
+                return True  # inside a comment: not an operator
+            i = nl
             continue
         if q != "'" and line.startswith("$(", i):
             stack.append(q)
@@ -331,8 +339,10 @@ def cut_heredocs(command):
         i += 1
         pend = []
 
-        def sub(m, line=line, pend=pend):
-            if _in_quotes(line, m.start()):
+        before = "\n".join(out) + "\n" if out else ""
+
+        def sub(m, line=line, pend=pend, before=before):
+            if _in_quotes(before + line, len(before) + m.start()):
                 return m.group(0)
             _HD_COUNTER[0] += 1
             key = "__HEREDOC%d__" % _HD_COUNTER[0]

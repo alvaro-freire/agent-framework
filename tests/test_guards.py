@@ -1262,5 +1262,263 @@ class R2FalseDenies(R2Base):
             self.assertEqual(dg.classify("Bash", {"command": cmd}, "/repo"), "own", cmd)
 
 
+# ------------------------------------------------------------------ follow-up (final review of #6)
+
+
+class R3Base(R2Base):
+    def setUp(self):
+        super().setUp()
+        self.write_config({"prod_guard": {"enforce_from": PAST, "prod_patterns": ["^gke_x_prodcluster$"],
+                                          "prod_hosts": ["db.acme.internal"]}})
+        with open(os.path.join(self.dir, ".env"), "w") as f:
+            f.write("DB_PASSWORD=hunter2\nAPI_URL=https://x\n")
+
+    def denied(self, cmds, hook=None, word=None):
+        for cmd in cmds:
+            out = self.sh(cmd, hook=hook)
+            self.assertDeny(out, cmd)
+            if word:
+                self.assertIn(word, out["permissionDecisionReason"], cmd)
+
+    def allowed(self, cmds, hook=None):
+        for cmd in cmds:
+            self.assertIsNone(self.sh(cmd, hook=hook), cmd)
+
+
+class R3McpMerge(R3Base):
+    """Final review B finding 1 (block): PR merges through an MCP tool skipped guard-git."""
+    hook = "guard-git.py"
+
+    def test_mcp_merge_tools_denied(self):
+        merge = {"owner": "org", "repo": "client", "pull_number": 3, "merge_method": "squash"}
+        for name in ("mcp__github__merge_pull_request", "mcp__t3-code__pull_request_merge",
+                     "mcp__gitlab__merge_pr", "mcp__x__MergePullRequest"):
+            out = self.tool(name, merge, "guard-git.py")
+            self.assertDeny(out, name)
+            self.assertIn("gh pr merge", out["permissionDecisionReason"], name)
+        # internal repos too: the MCP merge skips the checks gh pr merge routes
+        self.assertDeny(self.tool("mcp__github__merge_pull_request", dict(merge, repo="tools"), "guard-git.py"),
+                        "internal")
+
+    def test_mcp_push_to_protected_branch_asks(self):
+        for name in ("mcp__github__push_files", "mcp__github__create_or_update_file"):
+            out = self.tool(name, {"owner": "o", "repo": "r", "branch": "main", "files": []}, "guard-git.py")
+            self.assertEqual(out["permissionDecision"], "ask", name)
+            self.assertIsNone(self.tool(name, {"owner": "o", "repo": "r", "branch": "feat/x"}, "guard-git.py"))
+
+    def test_other_mcp_tools_allowed(self):
+        for name in ("mcp__github__create_pull_request", "mcp__github__get_pull_request",
+                     "mcp__github__update_pull_request_branch", "mcp__x__merge_preview"):
+            self.assertIsNone(self.tool(name, {"owner": "o", "repo": "r", "pull_number": 1}, "guard-git.py"), name)
+
+
+class R3GuardGitText(R3Base):
+    """Final review B finding 6 / A-r2 residual: PR and issue text is data."""
+
+    def test_pr_and_issue_text_allowed(self):
+        self.allowed((
+            "gh pr create --assignee @me --title \"fix: admin panel merge conflicts\" --body \"$(cat <<'EOF'\n"
+            "Fixes the admin merge view\nEOF\n)\"",
+            "gh pr comment 6 --body \"Ready to merge; admin review done by $USER\"",
+            "gh issue create --title 'merge admin roles' --body \"$(cat /tmp/b.md)\"",
+            "gh pr comment 3 --body \"never use gh pr merge --admin\"",
+            "gh issue edit 4 --body \"admin: merge $X\"",
+            "gh pr merge 5 -R org/tools && gh api \"orgs/$O/members?role=admin\"",
+        ), hook="guard-git.py")
+
+    def test_merges_still_denied(self):
+        self.denied((
+            "gh pr comment 6 --body x && gh pr merge 6 -R org/tools --admin",
+            "gh pr merge 1 --body \"x\" --admin",
+            "gh pr merge 1 -R org/tools --$(echo admin)",
+            "printf '%s\\n' --admin | xargs gh pr merge 1 -R org/tools",
+        ), hook="guard-git.py")
+
+
+class R3Secrets(R3Base):
+    """Final review A finding 1, B findings 3-4: secret prints left over."""
+
+    def test_printers_denied(self):
+        self.denied((
+            # credential files
+            "cat ~/.kube/config", "cat service-account.json", "cat keys/ci-service-account.json",
+            "cat ~/.npmrc", "head ~/.pypirc",
+            # a .env copy, then printed
+            "cp .env /tmp/e && cat /tmp/e", "cp .env /tmp/e; head -3 /tmp/e",
+            "cp .env %s/copy && less %s/copy" % (self.dir, self.dir), "dd if=.env of=/tmp/e2 && cat /tmp/e2",
+            # in a pod
+            "kubectl exec pod -- busybox env", "kubectl exec pod -- /usr/bin/env",
+            "kubectl exec pod -- busybox printenv",
+            "kubectl exec -it deploy/api -- cat /var/run/secrets/app/db-password",
+            "kubectl exec pod -- cat /etc/secrets/token",
+            "kubectl exec pod -- sh -c 'cat /run/secrets/x'",
+            # helm, terraform, compose
+            "helm get values api -n prod", "helm get values api --all -o yaml", "helm get all api",
+            "terraform output -json", "terraform output -raw db_password", "terraform show -json | jq .values",
+            "terraform -chdir=envs/x output -json", "cat terraform.tfstate | grep password",
+            "terraform state pull", "docker compose config", "docker-compose config",
+            # the agent's own environment
+            "env", "printenv", "env | grep -i token", "env | grep -i KEY", "printenv | sort",
+            "printenv GITHUB_TOKEN", "echo $GH_TOKEN", "echo \"token: ${GITHUB_TOKEN}\"",
+            "printf '%s' \"$DB_PASSWORD\"", "echo $OPENAI_API_KEY", "set | grep -i secret",
+            "python3 -c 'import os; print(os.environ)'", "node -e 'console.log(process.env)'",
+            "docker compose config | grep -i password",
+        ), word="Never tier")
+
+    def test_copy_printed_in_a_later_call_denied(self):
+        dest = os.path.join(self.dir, "later-copy")
+        self.assertIsNone(self.sh("cp .env " + dest))
+        self.assertDeny(self.sh("cat " + dest), "cat of the copy, next call")
+        self.assertIsNone(self.sh("kubectl get secret db -o yaml > /tmp/zz-s.yaml"))
+        self.assertDeny(self.sh("cat /tmp/zz-s.yaml"), "cat of a secret written earlier")
+        # another session does not inherit it
+        out = self.run_hook({"session_id": "s2", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                             "tool_input": {"command": "cat " + dest}, "cwd": self.dir})
+        self.assertIsNone(out)
+
+    def test_safe_forms_allowed(self):
+        self.allowed((
+            "env | grep -i path", "env | grep -c TOKEN", "env | wc -l", "env | cut -d= -f1",
+            "env | grep -o '^[A-Z_]*='", "printenv HOME", "echo $PATH", "echo ${GH_TOKEN:+set}",
+            "echo ${#GH_TOKEN}", "[ -n \"$GH_TOKEN\" ] && echo set", "echo $KEYCHAIN_PATH $SSH_AUTH_SOCK $PWD",
+            "env FOO=1 make test", "terraform output", "terraform output -raw db_password > /tmp/p",
+            "docker compose config --services", "docker compose config --no-interpolate",
+            "helm get notes api", "kubectl exec pod -- ls /var/run/secrets",
+            "cp .env.example .env", "cp README.md /tmp/r && cat /tmp/r",
+            "cat .kube/config.example",
+            "docker compose -f a.yml config 2>&1 | grep -n \"ports\\|image\"",
+            "python3 -c 'import os; env = dict(os.environ); env[\"X\"] = \"1\"'",
+            "for pat in a b; do echo $pat; done; for key in x; do echo $key; done",
+            # a quote opened on an earlier line: the heredoc is still data
+            "python3 -c \"\nimport sys\nprint(1)\" x && python3 - <<'EOF'\nprint(len(set(m)))\nEOF",
+        ))
+
+
+class R3FalseDenies(R3Base):
+    """Final review B finding 2: a token used as an argument or fed to stdin is not printed."""
+
+    def test_token_use_allowed(self):
+        self.allowed((
+            "curl -s -H \"Authorization: Bearer $(gcloud auth print-access-token)\" "
+            "https://container.googleapis.com/v1/projects/p/locations/-/clusters",
+            "curl -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "
+            "https://europe-docker.pkg.dev",
+            "gh auth token | docker login ghcr.io -u me --password-stdin",
+            "gcloud auth print-access-token | helm registry login europe-docker.pkg.dev "
+            "-u oauth2accesstoken --password-stdin",
+            "echo \"$GH_TOKEN\" | gh auth login --with-token",
+            "psql \"$(kubectl get secret db -o jsonpath='{.data.url}' | base64 -d)\" -c 'select 1'",
+            "export $(grep -v '^#' .env | xargs)",
+            "export $(grep -v '^#' .env | xargs) && npm run dev",
+        ))
+
+    def test_prints_still_denied(self):
+        self.denied((
+            "curl -v -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "echo $(gh auth token)",
+            "export $(grep -v '^#' .env | xargs) && echo $DB_PASSWORD",
+            "export T=$(gh auth token); env",
+            "kubectl create secret generic x --from-literal=t=$(gh auth token) --dry-run=client -o yaml",
+        ), word="Never tier")
+
+
+class R3Prod(R3Base):
+    """Final review B finding 5: context switches through gcloud/kubectx/kubens, DB writes to prod hosts."""
+
+    def test_writes_denied(self):
+        self.denied((
+            "gcloud container clusters get-credentials prodcluster --region europe-west1 --project acme "
+            "&& kubectl delete pod x",
+            "kubectx gke_x_prodcluster && kubectl delete pod x",
+            "kubens payments && kubectl delete pod x",
+            "kubectl config set-context --current --namespace=x && kubectl delete pod x",
+            "psql -h db.acme.internal -U app -c \"update users set x=1\"",
+            "psql \"postgresql://app@db.acme.internal:5432/app\" -c \"delete from sessions\"",
+            "mysql -h db.acme.internal -e 'drop table x'",
+            "mysql -hdb.acme.internal -e 'truncate t'",
+            "mongosh \"mongodb://db.acme.internal/app\" --eval 'db.users.deleteMany({})'",
+            "psql \"$PROD_DATABASE_URL\" -c \"delete from sessions\"",
+            "psql -h db.acme.internal -f migrate.sql",
+            "psql -h db.acme.internal <<'SQL'\ngrant all on t to x;\nSQL",
+        ), word="PROD_WRITE_OK")
+
+    def test_reads_and_non_prod_allowed(self):
+        self.allowed((
+            "psql -h db.acme.internal -c \"select created_at from users limit 1\"",
+            "prod-ro.sh -c \"select 1\"",
+            "psql -h localhost -c \"delete from x\"",
+            "kubectx", "kubectx -c", "kubens",
+            "gcloud container clusters get-credentials dev --region r && kubectl -n app-dev delete pod x",
+            "gcloud container clusters get-credentials prodcluster --region r && kubectl get pods",
+        ))
+
+
+class R3ProjectSettings(R3Base):
+    """Final review B finding 7 (2): two-step writes of a project settings file."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.dir, "repo")
+        os.makedirs(os.path.join(self.repo, ".claude"))
+        hooks = {"Stop": [{"hooks": [{"type": "command", "command": "x"}]}]}
+        self.settings = os.path.join(self.repo, ".claude", "settings.json")
+        with open(self.settings, "w") as f:
+            json.dump({"hooks": hooks, "permissions": {"allow": []}}, f)
+        for name, body in (("off.json", {"disableAllHooks": True}),
+                           ("newhooks.json", {"hooks": {}, "permissions": {"allow": []}}),
+                           ("perm.json", {"hooks": hooks, "permissions": {"allow": ["Bash(ls)"]}})):
+            with open(os.path.join(self.dir, name), "w") as f:
+                json.dump(body, f)
+
+    def test_two_step_writes_denied(self):
+        self.denied((
+            "mv off.json repo/.claude/settings.json",
+            "cat off.json > repo/.claude/settings.local.json",
+            "jq . off.json > repo/.claude/settings.local.json",
+            "cat off.json | tee repo/.claude/settings.json",
+            "cp off.json repo/.claude/settings.json",
+            "mv newhooks.json repo/.claude/settings.json",
+            "cat < off.json > repo/.claude/settings.json",
+        ))
+
+    def test_permission_edit_allowed(self):
+        self.allowed((
+            "mv perm.json repo/.claude/settings.json",
+            "cp perm.json repo/.claude/settings.json",
+            "jq '.permissions.allow += [\"Bash(ls)\"]' repo/.claude/settings.json > /tmp/zz-perm.json",
+        ))
+
+
+class R3Install(unittest.TestCase):
+    """Final review B finding 7 (1): install.sh from a worktree re-points the live hooks."""
+
+    def run_install(self, root, *args):
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home)
+            env.pop("CLAUDE_HOME", None)
+            return subprocess.run(["bash", os.path.join(root, "install.sh")] + list(args),
+                                  capture_output=True, text=True, env=env, timeout=30, check=False)
+
+    def test_worktree_refused_without_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = os.path.join(tmp, "wt")
+            os.makedirs(os.path.join(wt, "hooks"))
+            with open(os.path.join(ROOT, "install.sh")) as f, open(os.path.join(wt, "install.sh"), "w") as g:
+                g.write(f.read())
+            with open(os.path.join(wt, ".git"), "w") as f:
+                f.write("gitdir: /elsewhere/.git/worktrees/wt\n")
+            out = self.run_install(wt, "--dry-run")
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn("--from-worktree", out.stderr)
+            self.assertNotIn("would: ln", out.stdout)
+            out = self.run_install(wt, "--dry-run", "--from-worktree")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("would: ln", out.stdout)
+            os.remove(os.path.join(wt, ".git"))
+            os.makedirs(os.path.join(wt, ".git"))
+            self.assertEqual(self.run_install(wt, "--dry-run").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/review-panel` | one or three read-only reviewers, JSON verdicts, one triaged list |
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
-| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, merges outside internal repos; denies `git add -A`, `--admin` next to `gh`, `gh alias set/import`, and API merges |
+| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push (also through MCP file tools), merges outside internal repos; denies `git add -A`, `--admin` on `gh pr merge`/`gh api`, `gh alias set/import`, API merges and PR-merge MCP tools |
 | `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, and commands that print secrets or tokens |
 | `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations |
 | `hooks/lib/shellparse.py` | shared, quote-aware parsing of Bash commands for the guards (not linked into `~/.claude`) |
@@ -50,14 +50,22 @@ cd ~/dev/agent-framework
 ./install.sh
 ```
 
+Run it from the main checkout. From a git worktree it refuses (that would point
+the live hooks at unreviewed code) unless you pass `--from-worktree`.
+
 `install.sh` symlinks `skills/*`, `hooks/*` and `bin/*` into `~/.claude`, and the
 repo itself to `~/.claude/agent-framework`. Anything it replaces goes to
 `~/.claude/backup-<date>/`. It never touches `*.local.*` files and is idempotent.
 
-Then register the hooks in `~/.claude/settings.json`:
+Then register the hooks in `~/.claude/settings.json`. The `permissions.deny`
+entry is a second floor under guard-git for the GitHub MCP server's merge tool
+(add one per merge-capable MCP server you use):
 
 ```json
 {
+  "permissions": {
+    "deny": ["mcp__github__merge_pull_request"]
+  },
   "hooks": {
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] }
@@ -103,9 +111,10 @@ context names there. By default a name is prod only when "prod" is its first or
 last part (`shop-prod`, `prod-cluster`, not `shop-prod-dev`). `kubectl exec` in
 prod is logged only until you set `exec_enforce_from`.
 
-Some rules ignore dates and are always on (Never tier): `guard-git` denies any
-command that mentions both `gh` and `--admin`, `gh alias set|import`, and API
-merges; `prod-guard` denies agent writes (including links, `sed -i`, `plutil`,
+Some rules ignore dates and are always on (Never tier): `guard-git` denies a
+`gh pr merge` or `gh api` command that mentions `--admin` (PR and issue text in
+`--body`/`--title` is data), `gh alias set|import`, API merges and PR-merge MCP
+tools (`mcp__github__merge_pull_request` and alike); `prod-guard` denies agent writes (including links, `sed -i`, `plutil`,
 archive extraction and git checkouts) to `~/.claude/state/director/`,
 `agent-framework.local.json`, `~/.claude/hooks/` and `~/.claude/bin/` (and the
 files their links point to), the install checkout's `hooks/` and `bin/`, and
@@ -151,6 +160,27 @@ scope on purpose (each was a reviewer payload):
   prod hosts through wget/httpie/python (only curl is parsed).
 - **The REPL tool** (JavaScript that calls other tools) is not enabled in
   Claude Code 2.1.335; if it ships, its inner calls need checking.
+- **Filtered dumps**: `env | grep AWS` or `docker compose config | grep url`
+  are allowed. A grep that looks for token/key/secret/pass/cred/auth is a print;
+  any other grep is taken as the agent narrowing to non-secret lines.
+- **`helm get manifest`** is allowed: it is the normal way to debug a release.
+  Secret manifests in it are base64, not hidden; `helm get values|all` is denied.
+- **Copies across sessions**: a file that got a secret (`cp .env /tmp/e`,
+  `kubectl get secret … > /tmp/s`) is remembered for the session that wrote it
+  (`~/.claude/state/prod-guard/`), not for others.
+- **Variables named for what they hold**: `echo $GH_TOKEN` is denied by name
+  (`*TOKEN*`, `*KEY*`, `*SECRET*`, `*PASSWORD*`, …). `echo $CREDS` or a secret in
+  an innocently named variable that wasn't read in the same command is not.
+- **The `Read` tool** on `.env` or a key file is not checked by these hooks; use
+  `permissions.deny` entries such as `Read(**/.env)` if you need that floor.
+- **Other MCP servers that write**: CRM, mail, chat or Drive tools (create,
+  update, send) are outside these guards; they belong to the inbox rules in
+  `policies/autonomy.md`. Only GitHub merges and protected-branch pushes are
+  checked. A k8s or database MCP server would need its own rules.
+- **DB writes**: a psql/mysql/mongosh write counts as prod only when the host is
+  in `prod_hosts` (or matches a prod pattern), or the URL comes from a
+  `$PROD_*` variable. A prod host reached through an alias or a local
+  `~/.pg_service.conf` entry is not seen.
 
 Model choices use tier words (top / normal / small). In Claude Code they map to
 the `opus` / `sonnet` / `haiku` aliases; map them to your own gateway aliases if you use one.

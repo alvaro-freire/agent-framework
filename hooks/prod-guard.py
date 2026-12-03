@@ -35,16 +35,33 @@ scope; the floor for those is server-side (a ruleset with no admin bypass).
                 gh auth status -t, gcloud auth print-*-token, security
                 find-*-password -w|-g, kubectl config view --raw), git show /
                 cat-file of a secret path, and reading .env*, .envrc, *.env, *.key,
-                private-key *.pem, *credentials*.json, *key.json, ~/.aws/credentials,
-                ~/.git-credentials, ~/.netrc, ~/.docker/config.json, *.kubeconfig
-                (directly, through a glob, `<`, dd, or cp to /dev/stdout).
-                `tee` to the terminal and `md5 -p|-s` print.
+                private-key *.pem, *credentials*.json, *key.json,
+                *service-account*.json, ~/.aws/credentials, ~/.git-credentials,
+                ~/.netrc, ~/.npmrc, ~/.pypirc, ~/.docker/config.json, *.kubeconfig,
+                ~/.kube/config, *.tfstate (directly, through a glob, `<`, dd, or
+                cp to /dev/stdout). A copy of a secret file (`cp .env /tmp/e`) or a
+                file a secret was written to is a secret file too, for the rest of
+                the command and of the session. `helm get values|all`, `terraform
+                output -raw|-json`, `terraform show -json`, `terraform state pull`,
+                `docker compose config`; in a pod, `busybox env` and reads of
+                /var/run/secrets, /run/secrets, /etc/secrets. The agent's own
+                environment: `env`/`printenv`/`export`/`set` unfiltered or grepped
+                for token|key|secret|pass, `printenv GH_TOKEN`, `echo $GH_TOKEN`
+                (a name with TOKEN, KEY, SECRET, PASSWORD, …).
+                `tee` to the terminal and `md5 -p|-s` print. Not prints: a token
+                used as an argument (`curl -H "Bearer $(gcloud auth
+                print-access-token)"`), piped to `--password-stdin` /
+                `--with-token`, or loaded with `export $(grep -v '^#' .env | xargs)`.
     prod        denied from `enforce_from` without an approved inbox item:
                 kubectl writes and helm installs in a prod context or
                 namespace, gcloud IAM policy changes, curl writes to prod
                 hosts, and terraform/tofu apply|destroy whose dir, workspace or
                 var-file matches a prod pattern. Other applies are logged only.
-                A context switched earlier in the command, --kubeconfig,
+                psql/mysql/mongosh/redis-cli write statements to a host in
+                `prod_hosts` (or a prod pattern) or through a $PROD_* URL.
+                A context switched earlier in the command (`kubectl config
+                use-context|set-context --current`, kubectx, kubens, `gcloud
+                container clusters get-credentials`), --kubeconfig,
                 KUBECONFIG=, or a --context from $VAR/$(…) is unknown, and
                 unknown counts as prod. So do writes (curl, psql, …) after a
                 prod or unknown `kubectl port-forward|proxy` in the same command.
@@ -206,12 +223,16 @@ SECRET_FILE = re.compile(
     r"|(^|/)\.aws/credentials$"
     r"|(^|/)\.docker/config\.json$"
     r"|\.kubeconfig$"
+    r"|(^|/)\.kube/config$"
+    r"|service[-_]?account[^/]*\.json$"
+    r"|\.tfstate(\.backup)?$"
     r"|(^|/)gh/hosts\.yml$",
     re.I,
 )
 # Names a glob like `.e*` or `*.env*` must not be able to reach.
 GLOB_CANDIDATES = [".env", ".env.local", ".env.production", ".envrc", "prod.env", "app.env",
                    ".git-credentials", ".netrc", ".pgpass"]
+HOME_SECRET_FILES = {".npmrc", ".pypirc"}
 SECRET_FILE_SAFE = re.compile(r"\.(example|sample|template|dist|pub)$", re.I)
 FILE_READERS = {
     "cat", "head", "tail", "less", "more", "bat", "strings", "xxd", "od", "base64",
@@ -239,6 +260,21 @@ VAR_PRINTERS = {
     "export", "set", "declare", "typeset",
 }
 TTY = re.compile(r"^/dev/(stdout|stderr|tty|fd/[12])$")
+# A variable whose name says it holds a credential: GH_TOKEN, DB_PASSWORD,
+# OPENAI_API_KEY, AWS_SECRET_ACCESS_KEY. Not PATH, PWD, KEYCHAIN_PATH, SSH_AUTH_SOCK.
+# Upper case for the short words: `$pat` and `$key` are loop variables.
+SECRET_VAR = re.compile(
+    r"(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|PASS|PAT|CREDENTIALS?|[A-Z]*KEY)(_|$)"
+    r"|(^|_)(token|secret|password|passwd|credentials?|api_?key|private_key)(_|$)")
+# Local code that prints the whole environment (copying it is fine).
+LOCAL_ENV_CODE = re.compile(
+    r"\b(print|pprint|console\.log|puts|p)\s*\(\s*(dict\(|json\.dumps\(|JSON\.stringify\()?(os\.environ|process\.env|ENV)\s*\)")
+# What a `grep` after `env` may look for and still print a secret.
+SECRET_WORDS = re.compile(r"token|key|secret|pass|cred|pat\b|auth", re.I)
+# `export $(…)`, `declare X=$(…)`: assign, print nothing.
+ASSIGNERS = {"export", "declare", "typeset", "local", "readonly"}
+# Programs that read a secret on stdin and never echo it.
+STDIN_SECRET_FLAGS = ("--password-stdin", "--with-token", "--token-stdin")
 HASHERS = {"wc", "sha256sum", "sha1sum", "sha512sum", "shasum", "md5", "md5sum", "cksum", "b2sum"}
 FILTERS = {
     "base64", "tr", "cut", "sed", "gsed", "grep", "egrep", "fgrep", "rg", "head",
@@ -707,18 +743,30 @@ def project_settings_file(tool, inp, path):
     return (tool + " of " + path + ": " + r) if r else None
 
 
-def project_settings_bash(c, cwd, raw):
+def project_settings_bash(c, cwd, raw, upstream=()):
     """Reason when `c` writes a project .claude/settings*.json and the command
-    (or a file it copies in) mentions hooks or the guards' env."""
-    targets = [shellparse.resolve(t, cwd) for _fd, t in c.out_targets() if t and not t.startswith("&")]
+    mentions hooks or the guards' env, or a file it copies, moves or reads in
+    (`mv /tmp/s.json …`, `cat /tmp/s.json > …`, `jq . /tmp/s.json > …`)
+    would add disableAllHooks or change hooks."""
+    redirected = [shellparse.resolve(t, cwd) for _fd, t in c.out_targets() if t and not t.startswith("&")]
+    targets = list(redirected)
     args = c.argv[1:]
     pos = [shellparse.resolve(a, cwd) for a in shellparse.positional(args) if a]
     sources = []
     if c.name in WRITERS_ALL or in_place(c.name, args) or c.name == "plutil" or c.name in LINKERS:
         targets += pos
+    if c.name in ("mv", "tee"):
+        sources = pos[:-1] if c.name == "mv" else []
     if c.name in WRITERS_DEST and len(pos) > 1:
         targets.append(pos[-1])
         sources = pos[:-1]
+    if c.name == "tee" or any(is_project_settings(t) for t in redirected):
+        # what flows into the file: this command's file arguments, `<` files,
+        # and the files the commands piping into it read
+        sources += [p for p in pos if p not in targets]
+        sources += [shellparse.resolve(t, cwd) for op, _fd, t in c.redirects if op == "<"]
+        for u in upstream:
+            sources += [shellparse.resolve(a, cwd) for a in shellparse.positional(u.argv[1:]) if a]
     if c.name == "dd":
         targets += [shellparse.resolve(a[3:], cwd) for a in args if a.startswith("of=")]
     if c.name in shellparse.INTERPRETERS:
@@ -729,9 +777,22 @@ def project_settings_bash(c, cwd, raw):
     hits = [t for t in targets if is_project_settings(t) and not relates(t)]
     if not hits:
         return None
-    text = raw + "\n".join(_read(s, 200_000) for s in sources)
-    if HOOKY_TEXT.search(text):
+    if HOOKY_TEXT.search(raw):
         return "writes " + hits[0] + " with hooks or guard env in it"
+    old = _read(hits[0])
+    for src in sources:
+        if not os.path.isfile(src) or is_project_settings(src) and fold(src) == fold(hits[0]):
+            continue
+        text = _read(src, 1_000_000)
+        if re.search(r"disableAllHooks|allowManagedHooksOnly", text):
+            return "writes " + hits[0] + " from " + os.path.basename(src) + ", which sets disableAllHooks"
+        try:
+            json.loads(text)
+        except ValueError:
+            continue
+        r = settings_change(old, text, text)
+        if r:
+            return "writes " + hits[0] + " from " + os.path.basename(src) + ", which " + r
     return None
 
 
@@ -809,6 +870,8 @@ def is_sink(p):
         return False  # md5 -p echoes stdin, -s echoes its string
     if p.name in HASHERS:
         return True
+    if any(a in STDIN_SECRET_FLAGS or a.startswith("--password-stdin=") for a in p.argv[1:]):
+        return True  # docker/podman/helm registry login, gh auth login --with-token
     if p.name == "jq":
         return jq_safe(p)
     if p.name in ("grep", "egrep", "fgrep", "rg") and any(a in GREP_QUIET for a in p.argv[1:]):
@@ -836,12 +899,31 @@ def contained(c):
         return False
     if c.captured == "assign" or c.stdout_to():
         return True  # the whole pipeline inside `X=$(…)` ends in the variable
+    if c.captured == "arg" and c.parent is not None and arg_consumer(c.parent):
+        return True  # `curl -H "Bearer $(gcloud auth print-access-token)"`
     for p in c.pipe_next:
         if is_sink(p) or p.stdout_to():
             return True
         if not is_filter(p):
             return False
     return False  # the terminal, or an argument of another command
+
+
+def arg_consumer(parent):
+    """True when a command given a secret as an argument doesn't print it:
+    curl without -v, psql, gh api, `export $(…)`. Printers (echo, cat, …),
+    `curl -v` and `kubectl … -o yaml|json` (prints what it creates) are not."""
+    if parent.name in ASSIGNERS:
+        return len(parent.argv) > 1 and not (parent.name != "export" and any(
+            a.startswith("-") and "p" in a for a in parent.argv[1:]))
+    if prints_vars(parent):
+        # `curl -H @<(printf 'k: %s' "$(cat key)")`: the printer's output is
+        # itself an argument of a consumer
+        return parent.captured == "arg" and parent.parent is not None and arg_consumer(parent.parent)
+    if parent.name == "kubectl" and (shellparse.opt(parent.argv[1:], "-o", "--output") or "").lstrip("=").split("=")[0] in (
+            "yaml", "json", "jsonpath", "go-template", "template"):
+        return False
+    return True
 
 
 def written_files(c, cwd):
@@ -920,9 +1002,15 @@ def env_dump(x):
     return False
 
 
+POD_SECRET_PATH = re.compile(r"^/(var/)?run/secrets(/|$)|^/etc/secrets?(/|$)")
+MULTICALL = {"busybox", "toybox"}
+
+
 def exec_leak(remote):
-    """True when a kubectl exec remote command prints the environment
-    to kubectl's stdout (in-pod files and counters don't count)."""
+    """True when a kubectl exec remote command prints the environment or a
+    mounted secret to kubectl's stdout (in-pod files and counters don't count)."""
+    while remote and os.path.basename(remote[0]) in MULTICALL:
+        remote = remote[1:]  # `busybox env` is `env`
     if not remote:
         return False
     try:
@@ -931,6 +1019,12 @@ def exec_leak(remote):
         return bool(re.search(r"\b(printenv|env)\b|/environ", " ".join(remote)))
     files = set()
     for x in cmds:
+        if x.argv and x.name in MULTICALL and len(x.argv) > 1:
+            x.argv = x.argv[1:]
+        if x.name in FILE_READERS and not contained(x) and any(
+                POD_SECRET_PATH.search(a) or (SECRET_FILE.search(a) and not SECRET_FILE_SAFE.search(a))
+                for a in shellparse.positional(x.argv[1:])):
+            return True
         if env_dump(x):
             if not contained(x):
                 return True
@@ -953,6 +1047,12 @@ def secret_path(f, cwd):
     """True when the word `f` names a secret file, or is a glob that can."""
     if SECRET_FILE.search(f) and not SECRET_FILE_SAFE.search(f):
         return True
+    if os.path.basename(f) in HOME_SECRET_FILES:  # ~/.npmrc holds tokens; a repo's .npmrc rarely does
+        try:
+            if fold(os.path.dirname(shellparse.resolve(f, cwd))) == fold(HOME):
+                return True
+        except (OSError, ValueError):
+            pass
     if not re.search(r"[*?\[]", f):
         return False
     try:
@@ -1027,7 +1127,29 @@ def secret_source(c, cwd):
         if verb == "view-secret":
             return "kubectl view-secret"
         if verb == "exec" and "--" in args and exec_leak(args[args.index("--") + 1 :]):
-            return "kubectl exec printing the environment"
+            return "kubectl exec printing the environment or a mounted secret"
+    if name == "helm":
+        pos = shellparse.positional(args, HELM_VALUE_OPTS)
+        if pos[:1] == ["get"] and pos[1:2] in (["values"], ["all"]):
+            return "helm get " + pos[1] + " (release values hold credentials)"
+    if name in ("terraform", "tofu", "terragrunt"):
+        targs = [a for a in args if not a.startswith("-chdir=")]
+        pos = shellparse.positional(targs, {"-state", "-var-file", "-var"})
+        flags = {a.split("=", 1)[0] for a in targs if a.startswith("-")}
+        if pos[:1] == ["output"] and flags & {"-raw", "-json", "--raw", "--json"}:
+            return name + " output -raw/-json (sensitive outputs in clear)"
+        if pos[:1] == ["show"] and flags & {"-json", "--json"}:
+            return name + " show -json (sensitive values in clear)"
+        if pos[:2] == ["state", "pull"]:
+            return name + " state pull"
+    if name in ("docker", "podman", "docker-compose", "podman-compose"):
+        pos = shellparse.positional(args, {"-f", "--file", "-p", "--project-name", "--env-file",
+                                           "--profile", "--project-directory", "--context", "-H", "--host"})
+        if name.endswith("compose"):
+            pos = ["compose"] + pos
+        if pos[:2] == ["compose", "config"] and not (set(args) & COMPOSE_CONFIG_SAFE) and not shellparse.opt(
+                args, "-o", "--output") and grep_filter(c) is not True:
+            return "docker compose config (prints the .env-interpolated config)"
     if name == "gcloud":
         pos = [p for p in shellparse.positional(args, GCLOUD_VALUE_OPTS) if p not in ("alpha", "beta")]
         for i in range(len(pos) - 2):
@@ -1068,7 +1190,78 @@ def secret_source(c, cwd):
                 files = files[1:]  # the first one is the pattern
         for f in files:
             if secret_path(f, cwd):
-                return name + " of secret file " + os.path.basename(f)
+                hint = " (use `kubectl config get-contexts`)" if re.search(r"\.kube/config$|kubeconfig$", f) else ""
+                return name + " of secret file " + os.path.basename(f) + hint
+    return None
+
+
+HELM_VALUE_OPTS = {"-n", "--namespace", "--kube-context", "--kubeconfig", "--revision", "-o", "--output",
+                   "--template"}
+COMPOSE_CONFIG_SAFE = {"--no-interpolate", "--services", "--volumes", "--images", "--profiles", "--networks",
+                       "-q", "--quiet", "--hash", "--variables"}
+
+
+def var_names(c):
+    """Variables `c` expands in its own words (not inside $(…), not `${#X}`
+    or `${X:+…}`)."""
+    text = c.text
+    for _ in range(4):
+        text = re.sub(r"\$\([^()]*\)|`[^`]*`", "", text)
+    text = re.sub(r"^(\s*[A-Za-z_]\w*=\S*\s+)*\S+", "", text)
+    if c.name in shellparse.INTERPRETERS:
+        text = code_of(c) or ""
+    text = re.sub(r"'[^']*'", "", text) if c.name not in ("awk", "gawk") else text
+    out = set(re.findall(r"\$([A-Za-z_]\w*)", text))
+    out |= set(re.findall(r"\$\{([A-Za-z_]\w*)(?!\w)(?!:?[+?])", text))
+    return out
+
+
+def grep_patterns(p):
+    args = p.argv[1:]
+    pats = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-e", "--regexp")]
+    if not pats:
+        pos = shellparse.positional(args, GREP_VALUE)
+        pats = pos[:1]
+    return pats
+
+
+def grep_filter(c):
+    """For a dump piped into grep: True when the grep keeps only lines that
+    can't be credentials (`| grep -i path`, names only), False when it looks
+    for them (`| grep -i token`), None when nothing filters it."""
+    for p in c.pipe_next:
+        if p.name in GREP_NAMES and not any(a in ("-v", "--invert-match") for a in p.argv[1:]):
+            if grep_names_only(p.argv[1:]):
+                return True
+            return not any(SECRET_WORDS.search(x) for x in grep_patterns(p))
+        if p.name == "cut" and (shellparse.opt(p.argv[1:], "-d") == "=" or "-d=" in p.argv) and (
+                shellparse.opt(p.argv[1:], "-f") == "1" or "-f1" in p.argv):
+            return True
+    return None
+
+
+def local_secret_print(c):
+    """Reason when `c` prints the agent's own credentials: an unfiltered
+    env/printenv dump, one grepped for token|key|secret|pass, `printenv
+    GH_TOKEN`, or `echo $GH_TOKEN`. Assumes stdout is not contained."""
+    name, args = c.name, c.argv[1:]
+    if name == "printenv" and shellparse.positional(args):
+        hit = [a for a in shellparse.positional(args) if SECRET_VAR.search(a)]
+        return ("printenv " + hit[0]) if hit else None
+    if name in shellparse.INTERPRETERS:
+        code = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"", "''", code_of(c) or "")  # text in literals is data
+        return "inline code printing the environment" if LOCAL_ENV_CODE.search(code) else None
+    if name in ("env", "printenv", "export", "set", "declare", "typeset"):
+        if not env_dump(c):
+            return None
+        f = grep_filter(c)
+        if f is True:
+            return None
+        return name + (" dump of the environment" if f is None else " of the environment grepped for credentials")
+    if prints_vars(c):
+        hit = sorted(n for n in var_names(c) if SECRET_VAR.search(n))
+        if hit:
+            return c.name + " of $" + hit[0]
     return None
 
 
@@ -1216,6 +1409,74 @@ def tunnel_write(c):
     return False
 
 
+def context_switch(c):
+    """`kubectl config use-context|set-context --current`, `kubectx <ctx>`,
+    `kubens <ns>`, `gcloud container clusters get-credentials`: after these,
+    later kubectl/helm calls in the same command talk to an unknown cluster."""
+    name, args = c.name, c.argv[1:]
+    if name == "kubectl":
+        verb, rest = kubectl_verb(args)
+        return verb == "config" and (rest[:1] in (["use-context"], ["use"]) or (
+            rest[:1] == ["set-context"] and "--current" in args))
+    if name in ("kubectx", "kubens"):
+        pos = [a for a in args if not a.startswith("-")]
+        return bool(pos) or "-" in args
+    if name == "gcloud":
+        pos = shellparse.positional(args, GCLOUD_VALUE_OPTS)
+        return pos[:3] == ["container", "clusters", "get-credentials"]
+    return False
+
+
+DB_WRITE = re.compile(
+    r"\b(insert|update|delete|alter|drop|truncate|create|grant|revoke)\b"
+    r"|\.(insert|update|delete|replace)(One|Many)\s*\(|\.drop(Database)?\s*\(|findOneAnd(Update|Delete|Replace)",
+    re.I)
+DB_URI = re.compile(r"(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://(?:[^@/\s]*@)?([^:/?\s,]+)", re.I)
+
+
+def db_prod_target(c, cfg):
+    """The prod host (or $PROD_* variable) a DB client connects to, else None."""
+    args = c.argv[1:]
+    hosts = []
+    for i, a in enumerate(args):
+        if a in ("-h", "--host") and i + 1 < len(args):
+            hosts.append(args[i + 1])
+        elif a.startswith("--host="):
+            hosts.append(a.split("=", 1)[1])
+        elif re.fullmatch(r"-h[A-Za-z0-9.-]+\.[A-Za-z0-9.-]+", a):
+            hosts.append(a[2:])  # mysql -hdb.example
+        hosts += DB_URI.findall(a)
+        hosts += re.findall(r"(?:^|\s)host=([^\s'\"]+)", a)
+    for h in hosts:
+        h = h.split(",")[0].split(":")[0]
+        if h and "$" not in h and is_prod_host(h, cfg):
+            return h
+    for a in args + list(c.assigns.values()):
+        for v in re.findall(r"\$\{?([A-Za-z_]\w*)", a):
+            if re.search(r"(^|_)PROD(UCTION)?(_|$)", v, re.I):
+                return "$" + v
+    return None
+
+
+def db_write(c, cwd):
+    """True when a DB client call carries a write statement (args, heredoc,
+    here-string, -f file or `<` file). An unreadable script counts as a write."""
+    args = c.argv[1:]
+    texts = [" ".join(args), c.heredoc() or "", c.herestring() or ""]
+    files = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-f", "--file")]
+    files += [a.split("=", 1)[1] for a in args if a.startswith("--file=")]
+    files += [t for op, _fd, t in c.redirects if op == "<"]
+    for f in files:
+        try:
+            with open(shellparse.resolve(f, cwd), errors="ignore") as fh:
+                texts.append(fh.read(500_000))
+        except OSError:
+            return True
+    if c.name == "pg_restore":
+        return True
+    return any(DB_WRITE.search(t) for t in texts)
+
+
 def prod_reason(c, cfg, cwd, shell_vars, tf, line=None):
     """(kind, reason) when `c` writes to prod/IAM or applies terraform, else None.
     `line` carries what earlier commands in the same line did (context switch,
@@ -1226,11 +1487,16 @@ def prod_reason(c, cfg, cwd, shell_vars, tf, line=None):
         return None
     if line.get("tunnel") and tunnel_write(c):
         return "prod", name + " write through " + line["tunnel"]
+    if context_switch(c):
+        line["ctx_switched"] = True
+        return None
+    if name in DB_CLIENTS:
+        host = db_prod_target(c, cfg)
+        if host and db_write(c, cwd):
+            return "prod", name + " write to " + host
+        return None
     if name == "kubectl":
         verb, rest = kubectl_verb(args)
-        if verb == "config" and rest[:1] in (["use-context"], ["use"]):
-            line["ctx_switched"] = True
-            return None
         if verb in ("port-forward", "proxy"):
             hit, why = kube_target(c, args, "--context", cfg, shell_vars, line)
             if hit:
@@ -1375,13 +1641,44 @@ def prints_vars(c):
     return False
 
 
-def evaluate(command, cfg, cwd=None):
+COPIERS = {"cp", "mv", "install", "ditto", "rsync", "gcp", "scp"}
+# Commands that show a file's content. A file that got a secret earlier (in
+# this command or this session) is a secret file for them.
+SHOWERS = FILE_READERS | VAR_PRINTERS | {"bat", "view", "vim", "vi", "nano", "emacs", "code", "open", "pbcopy"}
+
+
+def copy_dest(c, cwd):
+    """(sources, destination file) for a copy or move, else None."""
+    args = c.argv[1:]
+    if c.name == "dd":
+        src = [a[3:] for a in args if a.startswith("if=")]
+        dst = [a[3:] for a in args if a.startswith("of=")]
+        return (src, shellparse.resolve(dst[-1], cwd)) if src and dst else None
+    if c.name not in COPIERS:
+        return None
+    pos = shellparse.positional(args)
+    tdir = shellparse.opt(args, "-t", "--target-directory")
+    if tdir:
+        srcs, dest = pos, shellparse.resolve(tdir, cwd) + "/"
+    elif len(pos) > 1:
+        srcs, dest = pos[:-1], pos[-1]
+    else:
+        return None
+    dest_r = shellparse.resolve(dest, cwd)
+    if dest.endswith("/") or os.path.isdir(dest_r) or len(srcs) > 1:
+        return srcs, [os.path.join(dest_r, os.path.basename(f.rstrip("/"))) for f in srcs]
+    return srcs, dest_r
+
+
+def evaluate(command, cfg, cwd=None, tainted_files=None):
     """[(kind, reason)] for each offending simple command.
-    kind: self | secret | prod | prod-exec | terraform (logged only)."""
+    kind: self | secret | prod | prod-exec | terraform (logged only).
+    `tainted_files`: files that hold a secret (from earlier calls in the
+    session); files this command fills with a secret are added to it."""
     cmds = shellparse.all_commands(command)
     cwd = cwd or "/"
     found, shell_vars, tf, line = [], {}, {}, {}
-    tainted_files = set()
+    tainted_files = set() if tainted_files is None else tainted_files
     tainted_vars = {}       # NAME -> the $(…) text it was assigned
     env_tainted = False     # `source .env` loaded secrets into the shell
     upstream = {}           # id(command) -> commands piping into it
@@ -1400,7 +1697,8 @@ def evaluate(command, cfg, cwd=None):
             continue
         seg_text = " ".join([c.text] + c.argv + [t for _o, _f, t in c.redirects]
                             + [u.text for u in upstream.get(id(c), [])])
-        reason = self_reason(c, cwd, mentions_guard(seg_text)) or project_settings_bash(c, cwd, command)
+        reason = self_reason(c, cwd, mentions_guard(seg_text)) or project_settings_bash(
+            c, cwd, command, upstream.get(id(c), []))
         if reason:
             found.append(("self", reason))
             continue
@@ -1418,6 +1716,20 @@ def evaluate(command, cfg, cwd=None):
                 for k, v in c.parent.assigns.items():
                     if "$(" in v or "`" in v:
                         tainted_vars[k] = v
+            if c.captured == "arg" and c.parent is not None and c.parent.name in ASSIGNERS:
+                # `export $(grep -v '^#' .env | xargs)`, `export T=$(gh auth token)`
+                for a in c.parent.argv[1:]:
+                    m = re.match(r"([A-Za-z_]\w*)=", a)
+                    if m and ("$(" in a or "`" in a):
+                        tainted_vars[m.group(1)] = a.split("=", 1)[1]
+                    elif a.startswith("$(") or a.startswith("`"):
+                        srcs = [shellparse.resolve(f, cwd) for f in shellparse.positional(c.argv[1:])
+                                if secret_path(f, cwd)]
+                        names = sourced_names(srcs) if srcs else None
+                        if names is None:
+                            env_tainted = True
+                        else:
+                            tainted_vars.update({n: "" for n in names})
         elif c.name in ("source", ".") and any(secret_path(a, cwd) for a in c.argv[1:]):
             names = sourced_names([shellparse.resolve(a, cwd) for a in c.argv[1:] if secret_path(a, cwd)])
             if names is None:
@@ -1425,16 +1737,32 @@ def evaluate(command, cfg, cwd=None):
             else:
                 tainted_vars.update({n: "" for n in names})
             continue
-        elif tainted_files and not contained(c) and any(
+        elif copy_dest(c, cwd) and any(secret_path(f, cwd) or shellparse.resolve(f, cwd) in tainted_files
+                                       for f in copy_dest(c, cwd)[0]):
+            # `cp .env /tmp/e`: the copy holds the secret too
+            dest = copy_dest(c, cwd)[1]
+            if isinstance(dest, list):
+                tainted_files.update(dest)
+            elif TTY.match(dest):
+                found.append(("secret", c.name + " of a secret file to the terminal"))
+                continue
+            else:
+                tainted_files.add(dest)
+        elif tainted_files and c.name in SHOWERS and not contained(c) and any(
             shellparse.resolve(a, cwd) in tainted_files for a in shellparse.positional(c.argv[1:])
-        ) and c.name not in ("rm", "ls", "stat", "wc", "chmod", "test", "["):
-            found.append(("secret", c.name + " of a file holding a secret"))
+        ) | any(op == "<" and shellparse.resolve(t, cwd) in tainted_files for op, _fd, t in c.redirects):
+            found.append(("secret", c.name + " of a file holding a secret (copied or written earlier)"))
             continue
         elif (tainted_vars or env_tainted) and prints_vars(c) and not contained(c):
             dump = c.name in ("env", "printenv", "export", "set", "declare", "typeset") and env_dump(c)
             if dump or (env_tainted and uses_vars(c, [r"[A-Za-z_]\w*"], [], raw_names=True)) or uses_vars(
                     c, list(tainted_vars), list(tainted_vars.values())):
                 found.append(("secret", c.name + " of a variable holding a secret"))
+                continue
+        if not contained(c):
+            leak = local_secret_print(c)
+            if leak:
+                found.append(("secret", leak))
                 continue
         pr = prod_reason(c, cfg, cwd, shell_vars, tf, line)
         if pr:
@@ -1482,6 +1810,35 @@ def record(data, rec):
         os.makedirs(os.path.dirname(OBSERVE_LOG), exist_ok=True)
         with open(OBSERVE_LOG, "a") as f:
             f.write(json.dumps(base, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _taint_path(session):
+    if not session or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", str(session)):
+        return None
+    return os.path.join(STATE, "prod-guard", "tainted-" + str(session) + ".json")
+
+
+def load_tainted(session):
+    """Files that got a secret earlier in this session (`cp .env /tmp/e`,
+    `kubectl get secret … > /tmp/s.yaml`): printing them later is a secret print."""
+    p = _taint_path(session)
+    try:
+        with open(p) as f:
+            return {str(x) for x in json.load(f)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def save_tainted(session, files):
+    p = _taint_path(session)
+    if not p:
+        return
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            json.dump(sorted(files)[-500:], f)
     except OSError:
         pass
 
@@ -1563,10 +1920,15 @@ def main():
     command = shell_command(tool, inp)
     if command is None:
         return
+    session = data.get("session_id")
     try:
         if shellparse is None:
             raise RuntimeError("shellparse unavailable")
-        findings = evaluate(command, cfg, data.get("cwd"))
+        tainted = load_tainted(session)
+        before = set(tainted)
+        findings = evaluate(command, cfg, data.get("cwd"), tainted)
+        if tainted != before:
+            save_tainted(session, tainted)
     except Exception as exc:  # parser bug: keep the Never-tier floor only
         findings = coarse(command)
         record(data, {"would": "n/a", "kind": "error", "reason": repr(exc)[:200], "command": what(data)})
