@@ -30,9 +30,10 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/review-panel` | one or three read-only reviewers, JSON verdicts, one triaged list |
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
-| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, merges outside internal repos; denies `git add -A` and `gh pr merge --admin` |
-| `hooks/prod-guard.py` | PreToolUse: denies prod/IAM writes without an approved inbox item, and commands that print secrets |
-| `hooks/director-guard.py` | PreToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between delegations |
+| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, merges outside internal repos; denies `git add -A`, `--admin` next to `gh`, and API merges |
+| `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files (always), prod/IAM writes without an approved inbox item, and commands that print secrets |
+| `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations |
+| `hooks/lib/shellparse.py` | shared, quote-aware parsing of Bash commands for the guards (not linked into `~/.claude`) |
 | `skills/hands-on` | `/hands-on`: the user grants a director session 15 own-work calls |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread |
@@ -63,16 +64,17 @@ Then register the hooks in `~/.claude/settings.json`:
     ],
     "PreToolUse": [
       { "matcher": "Bash",
-        "hooks": [
-          { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/guard-git.py\"", "timeout": 5 },
-          { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/prod-guard.py\"", "timeout": 5 }
-        ] },
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/guard-git.py\"", "timeout": 5 }] },
+      { "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/prod-guard.py\"", "timeout": 5 }] },
       { "matcher": "*",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] }
     ],
     "PostToolUse": [
       { "matcher": "*",
-        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 }] }
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 }] },
+      { "matcher": "Agent|Task|SendMessage|mcp__t3-code__.*",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] }
     ]
   }
 }
@@ -92,10 +94,21 @@ Private values live outside the repo, in files `.gitignore` already excludes:
 
 New blocking hooks start in observe mode: until `guards.<hook>.enforce_from`
 (a date in `agent-framework.local.json`) they only append what they would deny
-to `~/.claude/hook-observe.jsonl`. Read that log before the date and tune the
-patterns. `prod-guard` reads `guards.prod_guard.prod_patterns`, `prod_hosts`,
-`non_prod_namespace_patterns` and `read_only_wrappers`; put your real prod
-context names there. The default only matches names containing "prod".
+to `~/.claude/hook-observe.jsonl`. A malformed date keeps observing and logs a
+warning. Read that log before the date and tune the patterns. `prod-guard`
+reads `guards.prod_guard.prod_patterns`, `prod_hosts`,
+`non_prod_namespace_patterns`, `terraform_prod_patterns`,
+`terraform_prod_backend_patterns` and `read_only_wrappers`; put your real prod
+context names there. By default a name is prod only when "prod" is its first or
+last part (`shop-prod`, `prod-cluster`, not `shop-prod-dev`). `kubectl exec` in
+prod is logged only until you set `exec_enforce_from`.
+
+Two rules ignore dates and are always on (Never tier): `guard-git` denies any
+command that mentions both `gh` and `--admin`, and API merges; `prod-guard`
+denies agent writes to `~/.claude/state/director/`, `agent-framework.local.json`,
+`~/.claude/hooks/` (and the files its links point to) and
+`~/.claude/settings*.json`. Once `prod-guard` is registered, edit those files
+yourself, outside an agent.
 
 Model choices use tier words (top / normal / small). In Claude Code they map to
 the `opus` / `sonnet` / `haiku` aliases; map them to your own gateway aliases if you use one.

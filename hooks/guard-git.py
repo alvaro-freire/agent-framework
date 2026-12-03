@@ -12,7 +12,13 @@ the rulesets, so for them this hook is the only thing between the agent and
           gh pr merge in a repo that is not internal
           (a person merges everything else; see policies/autonomy.md)
     deny  git add -A | --all | .   (add files by name)
-          gh pr merge --admin       (Never tier; the person types it themselves)
+          --admin anywhere in a command that also runs gh, through any
+          variable, pipe, xargs or wrapper (Never tier; the person types it)
+          gh api / curl merges: pulls/<n>/merge, GraphQL mergePullRequest
+          (Never tier; use gh pr merge, which this hook routes)
+
+Every simple command is checked (wrappers like bash -c, eval, timeout and
+xargs are unwrapped); deny wins over ask. gh's -R/--repo is read anywhere.
 
 Internal repos (agents may merge their PRs) are listed under "internal_repos" in
 ~/.claude/agent-framework.local.json (override the path with
@@ -20,7 +26,7 @@ AGENT_FRAMEWORK_CONFIG). A missing or unreadable file means no repo is internal,
 so every merge asks.
 
 Reads the hook JSON on stdin. Fails open: anything it cannot parse is allowed,
-except `gh pr merge --admin`, which a coarse regex still denies (Never tier).
+except the Never-tier checks, which run on the raw text first.
 """
 
 import json
@@ -31,9 +37,14 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+try:
+    import shellparse
+except Exception:  # never let a missing helper disable the Never-tier checks
+    shellparse = None
+
 GIT = shutil.which("git") or "git"
 PROTECTED = {"main", "master", "develop"}
-SEPARATORS = {";", "&&", "||", "|", "&"}
 FORCE_FLAGS = ("--force", "--force-with-lease", "--force-if-includes")
 OWNERSHIP = "needs the person's explicit OK (policies/autonomy.md, Never tier)."
 
@@ -70,25 +81,6 @@ def merge_repo(args, cwd):
         return None
     m = re.search(r"[:/]([^/:]+?)(?:\.git)?$", out.stdout.strip())
     return m.group(1) if m else None
-
-
-def tokenize(command):
-    lex = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=";&|")
-    lex.whitespace_split = True
-    return list(lex)
-
-
-def segments(tokens):
-    seg = []
-    for t in tokens:
-        if t in SEPARATORS:
-            if seg:
-                yield seg
-            seg = []
-        else:
-            seg.append(t)
-    if seg:
-        yield seg
 
 
 def current_branch(cwd):
@@ -169,47 +161,55 @@ def bulk_add(args):
     return False
 
 
-def evaluate(command, cwd):
-    """('ask'|'deny', reason) for the first offending segment, or None."""
-    cwd = cwd or os.getcwd()
-    try:
-        tokens = tokenize(command)
-    except ValueError:
-        return None
-    for seg in segments(tokens):
-        if seg[0] == "cd" and len(seg) > 1:
-            cwd = os.path.join(cwd, os.path.expanduser(seg[1]))
+GH_GLOBAL_VALUE = {"-R", "--repo", "--hostname"}
+
+
+def gh_args(argv):
+    """`gh` argv without global flags, so `gh -R o/r pr merge` reads as `pr merge`.
+    Returns (subcommand args, repo flag value or None)."""
+    out, repo, i = [], None, 1
+    while i < len(argv):
+        a = argv[i]
+        if a in GH_GLOBAL_VALUE and i + 1 < len(argv):
+            if a != "--hostname":
+                repo = argv[i + 1]
+            i += 2
             continue
-        while seg and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", seg[0]):
-            seg = seg[1:]
-        if not seg:
-            continue
-        if seg[0] == "git":
-            j, here = 1, cwd
-            while j < len(seg) and seg[j] in ("-C", "-c"):
-                if seg[j] == "-C" and j + 1 < len(seg):
-                    here = os.path.join(cwd, os.path.expanduser(seg[j + 1]))
-                j += 2
-            if j >= len(seg):
-                continue
-            sub, rest = seg[j], seg[j + 1 :]
-            if sub == "add" and bulk_add(rest):
-                return "deny", (
-                    "Blocked `git add -A/--all/.`: add files by name so local "
-                    "files (.omc/, .claude/settings.local.json, worktrees) stay "
-                    "out of commits."
-                )
-            if sub == "push":
-                reason = check_push(rest, here)
-                if reason:
-                    return "ask", reason.capitalize() + " " + OWNERSHIP
-        elif seg[0] == "gh" and seg[1:3] == ["pr", "merge"]:
-            if any(a == "--admin" or a.startswith("--admin=") for a in seg):
-                return "deny", (
-                    "`gh pr merge --admin` bypasses required checks and review. "
-                    "Never tier: the person runs it themselves. Fix the checks or ask in the inbox."
-                )
-            repo = merge_repo(seg[3:], cwd)
+        if a.startswith("--repo="):
+            repo = a.split("=", 1)[1]
+        else:
+            out.append(a)
+        i += 1
+    return out, repo
+
+
+def check_segment(argv, cwd):
+    """('ask'|'deny', reason) for one simple command, or None."""
+    name = os.path.basename(argv[0])
+    if name == "git":
+        j, here = 1, cwd
+        while j < len(argv) and argv[j] in ("-C", "-c"):
+            if argv[j] == "-C" and j + 1 < len(argv):
+                here = os.path.join(cwd, os.path.expanduser(argv[j + 1]))
+            j += 2
+        if j >= len(argv):
+            return None
+        sub, rest = argv[j], argv[j + 1 :]
+        if sub == "add" and bulk_add(rest):
+            return "deny", (
+                "Blocked `git add -A/--all/.`: add files by name so local "
+                "files (.omc/, .claude/settings.local.json, worktrees) stay "
+                "out of commits."
+            )
+        if sub == "push":
+            reason = check_push(rest, here)
+            if reason:
+                return "ask", reason.capitalize() + " " + OWNERSHIP
+    elif name == "gh":
+        args, repo_flag = gh_args(argv)
+        if args[:2] == ["pr", "merge"]:
+            rest = args[2:] + (["-R", repo_flag] if repo_flag else [])
+            repo = merge_repo(rest, cwd)
             if repo is None or repo not in internal_repos():
                 return "ask", (
                     "Merging in " + (repo or "an unidentified repo")
@@ -219,7 +219,85 @@ def evaluate(command, cwd):
     return None
 
 
-ADMIN_MERGE = re.compile(r"\bgh\s+pr\s+merge\b[^;&|]*\s--admin\b")
+def evaluate(command, cwd):
+    """The strongest verdict over every simple command: deny beats ask."""
+    cwd = cwd or os.getcwd()
+    hit = never_tier(command)
+    if hit:
+        return hit
+    if shellparse is None:
+        return None
+    try:
+        cmds = shellparse.all_commands(command)
+    except ValueError:
+        return None
+    verdicts = []
+    for c in cmds:
+        if not c.argv:
+            continue
+        if c.name == "cd" and len(c.argv) > 1:
+            cwd = os.path.join(cwd, c.argv[1])
+            continue
+        v = check_segment(c.argv, cwd)
+        if v:
+            verdicts.append(v)
+    for want in ("deny", "ask"):
+        for v in verdicts:
+            if v[0] == want:
+                return v
+    return None
+
+
+# ---------------------------------------------------------------- Never tier
+# Checked on the raw text, before and independent of parsing, so no quoting,
+# variable, pipe or wrapper can hide them. A false deny is cheap here: the
+# person runs the command themselves.
+
+GH_WORD = re.compile(r"(?<![\w.-])gh(?![\w.-])")
+ADMIN_FLAG = re.compile(r"--admin\b")
+ADMIN_WORD = re.compile(r"\badmin\b")
+INDIRECT = re.compile(r"[$`]|\bxargs\b|\beval\b")
+API_MERGE = re.compile(r"pulls/[^\s/]+/merge\b|\bmergePullRequest\b")
+ADMIN_MSG = (
+    "`gh pr merge --admin` bypasses required checks and review. Never tier: the "
+    "person runs it themselves. Fix the checks or ask in the inbox. (Any command "
+    "that mentions both gh and --admin is denied; write PR text with --body-file.)"
+)
+API_MSG = (
+    "Merging through the API (`pulls/<n>/merge`, GraphQL mergePullRequest) skips the "
+    "merge rules this hook applies. Never tier: use `gh pr merge` instead."
+)
+
+
+def _expand_assignments(text):
+    names = dict(re.findall(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)=(\S*)", text))
+    for _ in range(3):
+        text = re.sub(
+            r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?",
+            lambda m: names.get(m.group(1), m.group(0)), text,
+        )
+    return text
+
+
+def never_tier(command):
+    """('deny', reason) for --admin next to gh or an API merge, else None."""
+    text = command
+    if shellparse is not None:
+        try:
+            text = shellparse.strip_data_heredocs(command)
+        except Exception:
+            text = command
+    norm = re.sub(r"\\\n", " ", text)
+    norm = re.sub(r"[\"'\\]", "", norm)
+    norm = _expand_assignments(norm)
+    gh = GH_WORD.search(norm)
+    if gh and (ADMIN_FLAG.search(norm) or (ADMIN_WORD.search(norm) and INDIRECT.search(norm))):
+        return "deny", ADMIN_MSG
+    if API_MERGE.search(norm) and (
+        (gh and re.search(r"\bapi\b", norm)) or "api.github.com" in norm
+    ):
+        return "deny", API_MSG
+    return None
 
 
 def main():
@@ -234,8 +312,12 @@ def main():
         verdict = evaluate(command, data.get("cwd"))
     except Exception:
         verdict = None
-    if verdict is None and ADMIN_MERGE.search(command):
-        verdict = "deny", "`gh pr merge --admin` (unparsed command): Never tier."
+    if verdict is None or verdict[0] != "deny":
+        try:
+            verdict = never_tier(command) or verdict
+        except Exception:  # last resort: the plainest spelling
+            if "gh" in command and "--admin" in command:
+                verdict = "deny", ADMIN_MSG
     if verdict:
         decision, reason = verdict
         sys.stdout.write(

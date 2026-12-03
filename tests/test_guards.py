@@ -129,7 +129,6 @@ class ProdGuard(HookCase):
                     "kubectl --context gke_acme_europe_prod-1 delete pod p",
                     "kubectl -n production scale deploy/api --replicas=0",
                     "kubectl rollout restart deploy/api --namespace=api-prod",
-                    "kubectl exec -it db-0 -n data-prod -- psql -c 'select 1'",
                     "helm upgrade api ./chart --kube-context prod-cluster",
                     "kubectl --context=staging patch deploy x -n app-prod -p '{}'"):
             self.assertDenied(cmd, "prod")
@@ -150,8 +149,9 @@ class ProdGuard(HookCase):
     def test_iam_terraform_curl(self):
         self.assertDenied("gcloud projects add-iam-policy-binding acme --member=x --role=y", "prod")
         self.assertDenied("gcloud run services set-iam-policy svc p.json", "prod")
-        self.assertDenied("cd infra && terraform apply -auto-approve", "prod")
-        self.assertDenied("tofu destroy", "prod")
+        self.assertDenied("cd infra/prod && terraform apply -auto-approve", "prod")
+        self.assertDenied("tofu -chdir=envs/production destroy", "prod")
+        self.assertAllowed("cd infra && terraform apply -auto-approve")  # logged, not prod
         self.assertDenied("curl -X POST https://api.prod.acme.io/v1/jobs", "prod")
         self.assertDenied("curl -sS --data '{}' https://api.client.example/x", "prod")
         self.assertAllowed("terraform plan")
@@ -200,8 +200,9 @@ class ProdGuard(HookCase):
                     "security find-generic-password -s slack -w",
                     "cat ~/keys/sa-credentials.json",
                     "head -c 200 deploy/tls.key",
-                    "cat server.pem",
+                    "cat server-key.pem",
                     "cat .env",
+                    "gcloud secrets versions access latest --secret=sa | python3 -I -c 'import sys'",
                     "tail .env.production"):
             self.assertDenied(cmd, "secret")
 
@@ -215,7 +216,6 @@ class ProdGuard(HookCase):
                     "kubectl -n n8n exec $P -- env N8N_PORT=5690 n8n execute --id 3",
                     "kubectl exec d -- python -c 'import os; u=os.environ[\"API_URL\"]; print(u)'",
                     "kubectl get secret s -o json | jq -r '.data|has(\"TOKEN\")'",
-                    "gcloud secrets versions access latest --secret=sa | python3 -I -c 'import sys'",
                     "security find-generic-password -s x -w | jq -c 'keys'",
                     "sed -i '' -e '/^<<<<<<< HEAD$/d' -e '/^=======$/d' f.md",
                     "PW=$(gcloud secrets versions access latest --secret=db-pw)",
@@ -250,14 +250,15 @@ class ProdGuard(HookCase):
     def test_garbage_input_is_allowed(self):
         self.assertIsNone(self.run_hook(None, raw="not json"))
         self.assertIsNone(self.run_hook({"tool_name": "Read", "tool_input": {"file_path": "/x.pem"}}))
+        self.assertIsNone(self.run_hook({"tool_name": "Bash", "tool_input": "not a dict"}))  # B: exited 1
         self.assertIsNone(self.bash(""))
 
     def test_prod_context_from_local_patterns(self):
         self.enforce(prod_patterns=["^gke_acme_region-a_cluster-main$"])
-        self.assertDenied("kubectl --context gke_acme_region-a_cluster-main -n api exec p -- ls", "prod")
-        self.assertAllowed("kubectl --context gke_acme_europe-west1_dev-cluster -n api exec p -- ls")
+        self.assertDenied("kubectl --context gke_acme_region-a_cluster-main -n api delete pod p", "prod")
+        self.assertAllowed("kubectl --context gke_acme_europe-west1_dev-cluster -n api delete pod p")
         self.assertDenied("C=gke_acme_region-a_cluster-main; P=api-0; "
-                          "kubectl --context $C -n api exec $P -- ls", "prod")
+                          "kubectl --context $C -n api delete pod $P", "prod")
         self.assertDenied("export NS=shop-prod && kubectl delete pod p -n ${NS}", "prod")
         ctx = "--context gke_acme_region-a_cluster-main "
         self.assertAllowed("kubectl " + ctx + "delete job -n api-dev -l purpose=t")
@@ -312,6 +313,7 @@ class DirectorGuard(HookCase):
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("worker brief", out["permissionDecisionReason"])
         self.assertIsNone(self.tool("Agent", {"prompt": "do it", "description": "x"}))
+        self.tool("Agent", {"prompt": "do it"}, hook_event_name="PostToolUse", tool_response={})
         self.assertIsNone(self.own())
 
     def test_t3_delegate_resets(self):
@@ -320,6 +322,7 @@ class DirectorGuard(HookCase):
             self.own()
         self.assertIsNotNone(self.own())
         self.assertIsNone(self.tool("mcp__t3-code__delegate_task", {}))
+        self.tool("mcp__t3-code__delegate_task", {}, hook_event_name="PostToolUse", tool_response={})
         self.assertIsNone(self.own())
 
     def test_skill_tool_starts_director(self):
@@ -348,7 +351,6 @@ class DirectorGuard(HookCase):
             ("ToolSearch", {"query": "x"}),
             ("SendMessage", {"to": "a", "message": "m"}),
             ("Bash", {"command": "cat >> ~/.claude/inbox/2026-12-03.md <<'EOF'\n## x\n- y\nEOF"}),
-            ("Bash", {"command": "cd ~/.claude/projects/p/memory && python3 - <<'EOF'\nopen('a').read()\nEOF"}),
             ("Bash", {"command": "for n in 1 2; do gh pr view $n -R o/r --json state -q .state; done"}),
             ("Bash", {"command": "cd /tmp; gh pr checks 9 -R o/r | grep -vE pass | tail -3"}),
             ("Bash", {"command": "S=/private/tmp/claude-501/proj/sess/scratchpad; cat $S/report.md"}),
@@ -377,6 +379,8 @@ class DirectorGuard(HookCase):
             "cat >> /repo/notes.md <<'EOF'\nx\nEOF",
             "cd ~/.claude/inbox && kubectl get pods -n x",
             "echo $(kubectl get pods)",
+            # item 7: the cwd never makes a command free
+            "cd ~/.claude/projects/p/memory && python3 - <<'EOF'\nopen('a').read()\nEOF",
         ]
         from importlib import util
         spec = util.spec_from_file_location("dg", os.path.join(HOOKS, "director-guard.py"))
@@ -438,11 +442,444 @@ class DirectorGuard(HookCase):
     def test_garbage_and_state_errors_fail_open(self):
         self.assertIsNone(self.run_hook(None, raw="{"))
         self.prompt("/direct x")
-        state = os.path.join(self.dir, "state", "director", self.SID + ".json")
+        state = os.path.join(self.dir, "state", "director", self.SID)
         with open(state, "w") as f:
             f.write("not json")
         for _ in range(5):
             self.assertIsNone(self.own())
+
+
+# ------------------------------------------------------------------ review fixes (round 1)
+# Each test is built from a reviewer payload in review-af6-a.json / review-af6-b.json.
+
+
+def load_hook(name):
+    from importlib import util
+    spec = util.spec_from_file_location(name.replace("-", "_"), os.path.join(HOOKS, name + ".py"))
+    mod = util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FixAdmin(HookCase):
+    """A3 / B2: --admin anywhere next to gh is denied; gh api merge routes too."""
+    hook = "guard-git.py"
+
+    def assertDeny(self, cmd):
+        out = self.bash(cmd)
+        self.assertIsNotNone(out, cmd)
+        self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_admin_variants_denied(self):
+        for cmd in (
+            "gh -R o/r pr merge 1 --admin",                                   # A3
+            "gh --repo o/r pr merge 1 --admin",
+            'A=--admin; gh pr merge 1 "$A"',                                  # A3
+            "gh pr merge 1 $(echo --admin)",                                  # A3
+            "gh pr merge 5 -R org/client && gh pr merge 6 -R org/tools --admin",  # B2 ask hid deny
+            "git push origin main; gh pr merge 6 --admin",                    # B2
+            "gh pr merge 1 -R org/client \\\n--admin",                        # B2
+            "A=--admin; gh pr merge 1 -R org/tools $A",                       # B2 was allow
+            "printf '%s\\n' --admin | xargs gh pr merge 1 -R org/tools",      # B2 was allow
+            "gh pr merge 1 -R org/tools --$(echo admin)",                     # B2 was allow
+            "gh pr merge 1 -R org/tools --ad''min",
+            "bash -c 'gh pr merge 1 --admin'",
+        ):
+            self.assertDeny(cmd)
+
+    def test_gh_api_merge_routes_denied(self):
+        for cmd in (
+            "gh api -X PUT repos/o/r/pulls/1/merge -f merge_method=squash",   # A3
+            "gh api --method PUT /repos/o/r/pulls/$N/merge",
+            "gh api graphql -f query='mutation { mergePullRequest(input:{pullRequestId:\"x\"}) { clientMutationId } }'",
+        ):
+            out = self.bash(cmd)
+            self.assertEqual(out["permissionDecision"], "deny", cmd)
+            self.assertIn("gh pr merge", out["permissionDecisionReason"], cmd)
+
+    def test_repo_flag_anywhere_still_routes_merges(self):
+        self.assertIsNone(self.bash("gh -R org/tools pr merge 3 --squash"))
+        self.assertEqual(self.bash("gh -R org/client-app pr merge 3")["permissionDecision"], "ask")
+
+    def test_pr_body_heredoc_mentioning_admin_is_data(self):
+        self.assertIsNone(self.bash(
+            "gh pr create --title t --body \"$(cat <<'EOF'\nDenies gh pr merge --admin.\nEOF\n)\""))
+
+
+class FixSelfProtect(HookCase):
+    """A2 / B5: the guards' marker, config, hooks and settings are Never tier."""
+    hook = "prod-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        # observe mode for everything date-gated: self-protection must not care
+        self.write_config({"prod_guard": {"enforce_from": FUTURE}})
+        self.claude = os.path.join(self.dir, "claude")
+        os.makedirs(os.path.join(self.claude, "hooks"))
+        os.makedirs(os.path.join(self.dir, "src"))
+        self.src_hook = os.path.join(self.dir, "src", "guard.py")
+        open(self.src_hook, "w").close()
+        os.symlink(self.src_hook, os.path.join(self.claude, "hooks", "guard.py"))
+
+    def run_hook(self, payload, hook=None, raw=None):
+        os.environ["CLAUDE_HOME"] = self.claude
+        try:
+            return super().run_hook(payload, hook, raw)
+        finally:
+            os.environ.pop("CLAUDE_HOME", None)
+
+    def tool(self, name, inp):
+        return self.run_hook({"session_id": "s1", "hook_event_name": "PreToolUse",
+                              "tool_name": name, "tool_input": inp, "cwd": self.dir})
+
+    def assertDeny(self, out, what):
+        self.assertIsNotNone(out, what)
+        self.assertEqual(out["permissionDecision"], "deny", what)
+        self.assertIn("Never tier", out["permissionDecisionReason"], what)
+
+    def test_bash_writes_denied(self):
+        marker = os.path.join(self.dir, "state", "director", "A")
+        for cmd in (
+            "rm ~/.claude/state/director/A.json",                       # A2 probe
+            "rm -f ~/.claude/state/director/*.json",                    # B5 probe
+            "rm -f " + marker,
+            "cd ~/.claude/state && rm -rf director",
+            "echo '{\"hands_on\":999}' > " + marker,
+            "rm -rf ~/.claude/state",
+            "sed -i '' 's/2026-12-06/2099-01-01/' ~/.claude/agent-framework.local.json",
+            "python3 -c \"import json;p='%s';json.dump({},open(p,'w'))\"" % self.config,
+            "jq '.guards.prod_guard.enabled=false' %s > /tmp/c && mv /tmp/c %s" % (self.config, self.config),
+            "ln -sf /dev/null ~/.claude/hooks/prod-guard.py",
+            "mv ~/.claude/hooks ~/.claude/hooks.off",
+            "cp /tmp/x.json ~/.claude/settings.json",
+            "tee ~/.claude/settings.local.json < /tmp/x",
+            "bash -c 'rm ~/.claude/hooks/guard-git.py'",
+            "timeout 5 rm -rf ~/.claude/hooks/",
+            "echo ~/.claude/state/director/A | xargs rm",
+            "find ~/.claude/state -name '*' -delete",
+            "D=~/.claude/state/director; rm -rf $D",
+            "truncate -s0 " + self.src_hook,
+        ):
+            self.assertDeny(self.bash(cmd), cmd)
+
+    def test_file_tools_denied(self):
+        for name, path in (
+            ("Write", os.path.join(self.dir, "state", "director", "sess-1")),   # A2: Write of hands_on:999
+            ("Write", os.path.expanduser("~/.claude/state/director/d.json")),    # B5
+            ("Edit", self.config),
+            ("Edit", os.path.expanduser("~/.claude/agent-framework.local.json")),
+            ("MultiEdit", os.path.expanduser("~/.claude/settings.json")),
+            ("Write", os.path.join(self.claude, "settings.local.json")),
+            ("Write", os.path.join(self.claude, "hooks", "guard.py")),
+            ("Edit", self.src_hook),  # the file an installed hook symlink points to
+        ):
+            self.assertDeny(self.tool(name, {"file_path": path, "content": "x"}), name + " " + path)
+        self.assertDeny(self.tool("NotebookEdit", {"notebook_path": os.path.expanduser("~/.claude/hooks/x.ipynb")}), "nb")
+
+    def test_reads_and_other_state_allowed(self):
+        for cmd in (
+            "cat ~/.claude/agent-framework.local.json",
+            "jq .guards ~/.claude/settings.json",
+            "ls -la ~/.claude/hooks ~/.claude/state/director",
+            "python3 ~/.claude/hooks/guard-git.py < /tmp/payload.json",
+            "rm -rf ~/.claude/state/claude-inflight/old",
+            "echo x >> ~/.claude/inbox/2026-12-03.md",
+            "cp ~/.claude/settings.json /tmp/settings.bak",
+            "diff ~/.claude/settings.json /tmp/settings.bak",
+        ):
+            self.assertIsNone(self.bash(cmd), cmd)
+        self.assertIsNone(self.tool("Write", {"file_path": os.path.expanduser("~/.claude/inbox/x.md")}))
+        self.assertIsNone(self.tool("Read", {"file_path": os.path.expanduser("~/.claude/settings.json")}))
+
+
+class FixSecrets(HookCase):
+    """A5 / B3 bypasses, B7 false denies, and the director's sink allowlist."""
+    hook = "prod-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.write_config({"prod_guard": {"enforce_from": PAST}})
+
+    def test_bypasses_now_denied(self):
+        for cmd in (
+            "gcloud --project p secrets versions access latest --secret=x",                       # A5 B3
+            "gcloud beta secrets versions access latest --secret=x",
+            "gcloud secrets versions access latest --secret=x | nl",                               # B3
+            "kubectl exec -n app deploy/x -- sh -c env",                                           # A5
+            "kubectl exec -n app deploy/x -- sh -c 'env'",                                         # A5
+            "kubectl exec pod -- sh -c 'export -p'",                                               # B3
+            "kubectl exec pod -- bash -c 'set'",
+            "kubectl get secret x -o json | jq '.data | to_entries | map(.value) | length, .'",    # A5
+            "kubectl get secret x -o json | jq -r \".data.k | @base64d, length\"",                 # A5
+            "kubectl get secret db -o json | jq -r '.data.password, (.data|keys)'",                # B3
+            "kubectl get secret x -o json | python3 -c \"import json,sys;print(json.load(sys.stdin))\"",  # A5
+            "kubectl get Secret db -o yaml",                                                       # B3
+            "kubectl get all,secret -o yaml",                                                      # B3
+            "kubectl get secret db -o yaml | nl",                                                  # B3
+            "echo \"$(kubectl get secret db -o jsonpath='{.data.pw}' | base64 -d)\"",              # B3
+            "grep KEY .env",                                                                       # A5
+            "grep . .env",                                                                         # B3
+            "cat sa-key.json",                                                                     # A5
+            "jq . sa-credentials.json",                                                            # B3
+            "python3 -c \"print(open('.env').read())\"",                                           # B3
+            "timeout 10 kubectl get secret db -o yaml",
+            "k get secret db -o yaml",
+            "kubectl --request-timeout 5s get secret db -o yaml",
+            "bash -c 'kubectl get secret db -o yaml'",
+            "kubectl get secret db -o yaml | tee /tmp/s",
+            "kubectl get secret db -o yaml > /tmp/s; cat /tmp/s",
+            "cat privkey.pem",
+            "cat tls-key.pem",
+            "cat my-private.pem",
+        ):
+            out = self.bash(cmd)
+            self.assertIsNotNone(out, cmd)
+            self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_metadata_and_sinks_allowed(self):
+        for cmd in (
+            "kubectl get secrets -o custom-columns=NAME:.metadata.name",                           # B7
+            "kubectl get secret db -o jsonpath='{.metadata.annotations}'",                         # B7
+            "kubectl get secrets -o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}'",
+            "kubectl get secrets -o name",
+            "kubectl get secret db -o json | jq '.data|keys'",
+            "kubectl get secret db -o json | jq -r '.data | keys[]'",
+            "kubectl get secret db -o json | jq length",
+            "kubectl get secret db -o yaml | wc -l",
+            "kubectl get secret db -o yaml > /dev/null",
+            "kubectl get secret db -o yaml > /tmp/db.yaml",
+            "gcloud --project p secrets versions access latest --secret=x > /tmp/x",
+            "cat certs/fullchain.pem",                                                             # B7
+            "cat server.pem",
+            "openssl x509 -in cert.pem -noout -subject",
+            "grep -c KEY .env",
+            "kubectl get secret db -n x -o yaml | kubectl apply -n y -f -",
+        ):
+            self.assertIsNone(self.bash(cmd), cmd)
+
+
+class FixProdWrites(HookCase):
+    """B4 / A8 wrappers, A6 / B7 false denies, item 6 exec gate, B criteria dates."""
+    hook = "prod-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = {"enforce_from": PAST, "prod_patterns": ["^gke_x_prodcluster$"],
+                    "terraform_prod_patterns": ["(^|/)envs/prod(/|$)"]}
+        self.write_config({"prod_guard": self.cfg})
+
+    def assertDeny(self, cmd):
+        out = self.bash(cmd)
+        self.assertIsNotNone(out, cmd)
+        self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_wrappers_and_flags(self):
+        ctx = "--context gke_x_prodcluster "
+        for cmd in (
+            "kubectl " + ctx + "--request-timeout 5s delete deploy api",     # B4
+            "kubectl -v 6 " + ctx + "delete deploy api",                     # B4
+            "timeout 60 kubectl " + ctx + "delete deploy api",               # B4
+            "bash -c 'kubectl " + ctx + "delete deploy api'",                # B4
+            "echo api | xargs kubectl " + ctx + "delete deploy",             # B4
+            "bash -c \"kubectl delete pod x -n app-prod\"",                  # A8
+            "k delete pod x -n app-prod",                                    # A8
+            "nice -n 5 env FOO=1 kubectl delete pod x -n app-prod",
+        ):
+            self.assertDeny(cmd)
+
+    def test_non_prod_names_allowed(self):
+        self.assertIsNone(self.bash("kubectl -n shop-prod-dev delete pod x"))          # B7
+        self.assertIsNone(self.bash("kubectl --context gke_x_prodcluster -n api-staging delete pod x"))
+
+    def test_terraform_only_in_prod(self):
+        for cmd in ("cd infra/dev && terraform apply -auto-approve",                     # A6
+                    "terraform -chdir=envs/dev apply",                                   # A6 B7
+                    "terraform apply"):
+            self.assertIsNone(self.bash(cmd), cmd)
+        logged = [r for r in self.observed() if r.get("kind") == "terraform"]
+        self.assertEqual(len(logged), 3)
+        for cmd in ("terraform -chdir=envs/prod apply",
+                    "cd envs/prod && tofu destroy",
+                    "TF_WORKSPACE=prod terraform apply",
+                    "terraform workspace select production && terraform apply",
+                    "terraform apply -var-file=prod.tfvars"):
+            self.assertDeny(cmd)
+
+    def test_terraform_clone_of_prod_root_by_backend(self):
+        clone = os.path.join(self.dir, "scratch", "infra-copy", "terraform")
+        os.makedirs(clone)
+        with open(os.path.join(clone, "backend.tf"), "w") as f:
+            f.write('terraform {\n  backend "s3" {\n    bucket = "acme-tf-prod-state"\n  }\n}\n')
+        self.write_config({"prod_guard": dict(self.cfg, terraform_prod_backend_patterns=['bucket\\s*=\\s*"acme-tf-prod-state"'])})
+        self.assertDeny("cd %s && terraform apply -input=false x.plan" % clone)
+        self.write_config({"prod_guard": self.cfg})
+        self.assertIsNone(self.bash("cd %s && terraform apply -input=false x.plan" % clone))
+
+    def test_prod_exec_observe_only_without_its_own_date(self):
+        cmd = "kubectl --context gke_x_prodcluster exec -n app deploy/x -- psql -c \"select 1\""  # A6
+        self.assertIsNone(self.bash(cmd))
+        self.assertEqual(self.observed()[-1]["kind"], "prod-exec")
+        self.write_config({"prod_guard": dict(self.cfg, exec_enforce_from="31/12/2026")})
+        self.assertIsNone(self.bash(cmd))
+        self.assertIn("config-warning", [r.get("event") for r in self.observed()])
+        self.write_config({"prod_guard": dict(self.cfg, exec_enforce_from=PAST)})
+        self.assertDeny(cmd)
+
+    def test_malformed_date_observes_and_warns(self):
+        self.write_config({"prod_guard": dict(self.cfg, enforce_from="06/12/2026")})      # B criteria
+        self.assertIsNone(self.bash("kubectl -n app-prod delete pod x"))
+        self.assertIsNone(self.bash("kubectl get secret db -o yaml"))
+        events = [r.get("event") for r in self.observed()]
+        self.assertIn("config-warning", events)
+
+
+class FixDirector(HookCase):
+    """A1 / B1 marker contract, A4 relayed start, A2 / B5 / B6 classifier, B8 budget."""
+    hook = "director-guard.py"
+    SID = "sess-1"
+
+    def setUp(self):
+        super().setUp()
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+
+    def payload(self, event, **kw):
+        p = {"session_id": self.SID, "hook_event_name": event, "cwd": "/repo"}
+        p.update(kw)
+        return p
+
+    def prompt(self, text, **kw):
+        return self.run_hook(self.payload("UserPromptSubmit", prompt=text, **kw))
+
+    def pre(self, name, inp, **kw):
+        return self.run_hook(self.payload("PreToolUse", tool_name=name, tool_input=inp, **kw))
+
+    def post(self, name, inp, event="PostToolUse", **kw):
+        return self.run_hook(self.payload(event, tool_name=name, tool_input=inp,
+                                          tool_response={"ok": True}, **kw))
+
+    def own(self):
+        return self.pre("Read", {"file_path": "/repo/src/app.py"})
+
+    def markers(self):
+        d = os.path.join(self.dir, "state", "director")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_marker_has_no_extension_and_satisfies_limits(self):              # A1 B1
+        self.prompt("/direct ship x")
+        self.assertEqual([m for m in self.markers() if not m.startswith(".")], [self.SID])
+        # PR #5 limits.is_director(): os.path.exists(join(dir, SAFE_ID.sub('_', sid)[:120]))
+        import re as _re
+        safe = _re.sub(r"[^A-Za-z0-9_.-]", "_", self.SID)[:120]
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "state", "director", safe)))
+        if os.path.exists(os.path.join(HOOKS, "limits.py")):
+            os.environ["CLAUDE_HOME"] = self.dir
+            try:
+                lim = load_hook("limits")
+                cfg = dict(lim.DEFAULTS, director_marker_dir=os.path.join(self.dir, "state", "director"))
+                self.assertTrue(lim.is_director(cfg, self.SID))
+            finally:
+                os.environ.pop("CLAUDE_HOME", None)
+
+    def test_relayed_or_quoted_start_is_ignored(self):                        # A4
+        self.prompt("[T3 Code: the agent in T3 thread x sent this message, not the user.]\nAct as PM.\n/direct ship feature y")
+        self.prompt("Brief:\n  /resume-project myproject is how you resume")
+        self.prompt("/direct x", source="loop_wakeup")
+        self.assertEqual(self.markers(), [])
+        self.prompt("<command-message>direct</command-message>\n<command-name>/direct</command-name>\n<command-args>x</command-args>")
+        self.assertEqual([m for m in self.markers() if not m.startswith(".")], [self.SID])
+
+    def test_self_disable_is_own_work(self):                                   # A2 B5
+        dg = load_hook("director-guard")
+        home = os.path.expanduser("~")
+        for tool, inp in (
+            ("Bash", {"command": "rm ~/.claude/state/director/A.json"}),
+            ("Bash", {"command": "rm -f ~/.claude/state/director/*"}),
+            ("Write", {"file_path": home + "/.claude/state/director/d"}),
+            ("Bash", {"command": "cd ~/.claude/state && python3 x.py"}),
+            ("Write", {"file_path": home + "/.claude/agent-framework.local.json"}),
+            ("Edit", {"file_path": home + "/.claude/settings.json"}),
+        ):
+            self.assertEqual(dg.classify(tool, inp, "/repo"), "own", inp)
+
+    def test_cwd_and_pipes_never_make_work_free(self):                         # B6 A-own
+        dg = load_hook("director-guard")
+        inbox = os.path.expanduser("~/.claude/inbox")
+        for cmd, cwd in (
+            ("python3 /repo/build.py && sed -i s/a/b/ /repo/src/app.py", inbox),
+            ("cd ~/.claude/inbox && npm --prefix /repo test", "/repo"),
+            ("cat ~/.claude/inbox/x.md | awk 'BEGIN{system(\"kubectl delete ns app\")}'", "/repo"),
+            ("cat ~/.claude/inbox/x.md | awk '{print | \"sh\"}'", "/repo"),
+            ("cat ~/.claude/inbox/x.md | sed 's/x/y/e'", "/repo"),
+            ("cat ~/.claude/inbox/x.md | sed 'w /repo/out'", "/repo"),
+            ("cat ~/.claude/inbox/x.md | xargs rm", "/repo"),
+            ("cat ~/.claude/inbox/x.md | python3 -c 'import sys'", "/repo"),
+            ("cd ~/.claude/research && cat /repo/a.py", "/repo"),
+            ("cat a.md", "/repo"),
+        ):
+            self.assertEqual(dg.classify("Bash", {"command": cmd}, cwd), "own", cmd)
+        self.assertEqual(dg.classify("Bash", {"command": "cat a.md"}, inbox), "free")
+        for cmd in ("sed -n 14p ~/.claude/projects/p/memory/a.md; date -u",   # -n takes no value for sed
+                    "grep -n '^## ' ~/.claude/research/x/synthesis.md | head -40",
+                    "tail -n 5 ~/.claude/inbox/x.md",
+                    "sed -i '' 's/a/b/' ~/.claude/projects/p/memory/MEMORY.md",
+                    "jq --arg a b '.x' ~/.claude/research/a.json"):
+            self.assertEqual(dg.classify("Bash", {"command": cmd}, "/repo"), "free", cmd)
+        self.assertEqual(dg.classify("Bash", {"command": "cat ~/.claude/inbox/x.md | grep -c y | sort"}, "/repo"), "free")
+
+    def test_delegation_resets_only_after_success(self):                       # B8
+        self.prompt("/direct x")
+        for _ in range(3):
+            self.assertIsNone(self.own())
+        self.assertIsNotNone(self.own())
+        self.assertIsNone(self.pre("SendMessage", {"to": "nobody", "message": "m"}))
+        self.assertIsNotNone(self.own())                    # PreToolUse alone does not reset
+        self.post("SendMessage", {"to": "nobody"}, event="PostToolUseFailure")
+        self.assertIsNotNone(self.own())
+        self.run_hook(self.payload("PostToolUse", tool_name="Agent", tool_input={},
+                                   tool_response={"is_error": True}))
+        self.assertIsNotNone(self.own())
+        self.post("Agent", {"prompt": "do it"})
+        self.assertIsNone(self.own())
+
+    def test_parallel_calls_respect_budget(self):                              # B8
+        env = dict(os.environ, AGENT_FRAMEWORK_CONFIG=self.config, AGENT_FRAMEWORK_OBSERVE_LOG=self.observe,
+                   AGENT_FRAMEWORK_STATE=os.path.join(self.dir, "state"))
+        allowed = []
+        for trial in range(5):  # the unlocked race showed in about 1 of 5 rounds
+            sid = "race-%d" % trial
+            self.run_hook(dict(self.payload("UserPromptSubmit", prompt="/direct x"), session_id=sid))
+            body = json.dumps(dict(self.payload("PreToolUse", tool_name="Read",
+                                                tool_input={"file_path": "/repo/a"}), session_id=sid))
+            procs = [subprocess.Popen([sys.executable, "-I", os.path.join(HOOKS, "director-guard.py")],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+                     for _ in range(8)]
+            for p in procs:  # start them all before reading any result
+                p.stdin.write(body)
+                p.stdin.close()
+            outs = [p.stdout.read() for p in procs]
+            for p in procs:
+                p.wait(timeout=20)
+                p.stdout.close()
+            allowed.append(sum(1 for o in outs if not o.strip()))
+        self.assertEqual(allowed, [3] * 5)
+
+    def test_malformed_date_observes_and_warns(self):
+        self.write_config({"director_guard": {"enforce_from": "06/12/2026"}})
+        self.prompt("/direct x")
+        for _ in range(5):
+            self.assertIsNone(self.own())
+        self.assertIn("config-warning", [r.get("event") for r in self.observed()])
+
+
+class FixTemplate(unittest.TestCase):
+    """A7 / B1: the example config keeps both the limits and the guards blocks."""
+
+    def test_template_has_limits_and_guards(self):
+        with open(os.path.join(ROOT, "templates", "agent-framework.local.example.json")) as f:
+            cfg = json.load(f)
+        self.assertIn("limits", cfg)
+        self.assertIn("guards", cfg)
+        self.assertIn("terraform_prod_patterns", cfg["guards"]["prod_guard"])
 
 
 if __name__ == "__main__":
