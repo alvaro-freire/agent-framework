@@ -28,12 +28,13 @@ read only the block or blocks with the newest date.
 - Autonomy follows CLAUDE.md § Autonomy. Anything in the **Ask** tier goes to
   `~/.claude/inbox/<date>.md`, and you keep work moving around it.
 - Waiting on Slack: run `~/.claude/bin/slack-wait.sh <channel> <oldest_ts> [thread_ts]`
-  in the background, once per thread. Never use `/loop`, cron or watcher agents;
-  they go idle. For PRs, use a background `gh` loop that exits on a change.
+  in the background, once per thread. In a busy channel or DM, set
+  `SLACK_WAIT_FROM=<user_id>` and/or `SLACK_WAIT_MATCH=<regex>` so only the reply
+  you need wakes you. Never use `/loop`, cron or watcher agents; they go idle. For PRs, use a background `gh` loop that exits on a change.
 - Message the person only through the inbox: numbered questions, each with a
   default. Write it as soon as an item would block work.
 
-## End of day, or near 200k tokens
+## End of day, or at 150k tokens (the `limits` hook says when)
 
 1. Add a block of at most 15 lines to the top of the handoff: date, facts with SHA
    or link, tomorrow's steps, open threads with their last `ts`.

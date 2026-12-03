@@ -32,7 +32,10 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
 | `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, `--admin`, merges outside internal repos; denies `git add -A` |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
-| `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread |
+| `hooks/limits.py` | tells a session past its context limit (150k directors, 200k others) to hand off and stop; marks live Claude runs; writes usage-limit deaths to the inbox under "Limits hit". Never blocks |
+| `agents/` | pinned subagent definitions: `reviewer` (top, read-only), `implementer` (normal), `scout` (small, read-only) |
+| `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread (`SLACK_WAIT_FROM`, `SLACK_WAIT_MATCH` narrow it) |
+| `bin/claude-inflight` | counts live Claude runs against the cap; exits 1 when full |
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
 | `policies/review-verdict.schema.json` | the reviewer output contract |
 | `templates/` | examples of the private `*.local.*` files and a `CLAUDE.md` snippet |
@@ -46,7 +49,7 @@ cd ~/dev/agent-framework
 ./install.sh
 ```
 
-`install.sh` symlinks `skills/*`, `hooks/*` and `bin/*` into `~/.claude`, and the
+`install.sh` symlinks `skills/*`, `hooks/*`, `bin/*` and `agents/*.md` into `~/.claude`, and the
 repo itself to `~/.claude/agent-framework`. Anything it replaces goes to
 `~/.claude/backup-<date>/`. It never touches `*.local.*` files and is idempotent.
 
@@ -61,11 +64,22 @@ Then register the hooks in `~/.claude/settings.json`:
     ],
     "PostToolUse": [
       { "matcher": "*",
-        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 }] }
-    ]
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 },
+                  { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }
+    ],
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "StopFailure":      [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "SubagentStart":    [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "SubagentStop":     [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }]
   }
 }
 ```
+
+`limits.py` reads the context size from the transcript (hook input carries no
+token count) and keeps its state in `~/.claude/state/`. Tests: `python3 -m unittest discover -s tests`.
 
 ## Customise
 

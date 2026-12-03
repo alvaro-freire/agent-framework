@@ -10,8 +10,17 @@ Keep your context light: delegate reading, coding and review, and read verdicts,
 For a large spec, spawn a PM that prioritises and dispatches the work, and replace it when its context bloats.
 Pick the PMs' models yourself. Tell each PM to pick worker models by the work, not by price: well-defined,
 mechanical work on the normal tier; ill-defined work, design or hard debugging on the top tier, or a worker
-that spawns researchers first. Keep every chunk of work under about 200k tokens.
+that spawns researchers first. Keep every chunk of work under about 200k tokens: restart yourself at
+150k and PMs at 200k (the `limits` hook says when; write the handoff block, then stop).
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
+Claude workers started with `Agent` use a pinned `subagent_type`: `implementer` (well-defined work),
+`reviewer` (every `review-panel` reviewer), `scout` (live checks and greps, instead of doing them yourself).
+Don't pass `model` with them; it overrides the pinned one.
+Subscription headroom: run `~/.claude/bin/claude-inflight` before starting a Claude worker or PM. When it
+says FULL, send new well-defined work to Composer or Codex instead. Stagger PM starts. A child killed by
+a usage limit is re-dispatched without asking (model-routing § Rules, Rate limits).
+Wait on all in-flight workers with one `t3_background_wait` (list of ids), or have workers write to a
+report file. Never reply "Waiting." to a notification that changes nothing; end the turn silently.
 When a choice turns out wrong (model, chunk size, brief), correct it and save the lesson to memory.
 Review each PR separately with the `review-panel` skill: one reviewer by default, a panel on risky PRs.
 A new commit voids the verdicts. After two fix rounds, stop and escalate.
