@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Make agents clean up what they create before they finish.
 
+PreToolUse (Bash): when the command may create a container, compose project,
+cluster, worktree or clone, snapshot what already exists (container ids,
+`docker compose ps -aq`, kind/k3d/minikube cluster lists, whether the target
+path exists). Each lookup has a 2 s timeout inside a 2 s budget; a lookup that
+times out is skipped. The snapshot is keyed by tool_use_id.
+
 PostToolUse (Bash), only after the command succeeded (failures go to
 PostToolUseFailure, which this hook is not registered for): record what the
 command created in ~/.claude/state/leftovers/<session_id>.jsonl, or
@@ -21,13 +27,27 @@ command created in ~/.claude/state/leftovers/<session_id>.jsonl, or
     a dev server or docker run detached with
     & / nohup                                  process (pids this session started)
 
+Only resources the tool call created are recorded. A container whose id was in
+the snapshot, a compose project that already had containers, a cluster that was
+already listed, or a worktree/clone path that already existed is logged
+"pre-existing" and never recorded. A compose project or cluster with no
+snapshot (PreToolUse not registered, or the lookup timed out) is logged
+"unverified" and not recorded. A `docker run` container or a worktree/clone with
+no snapshot is still recorded: `docker run` always creates a container, and git
+refuses to clone or add a worktree into a non-empty directory.
+
 Processes: only processes this session started are ever flagged. A detached
 process outlives the Bash tool's shell and is re-parented to launchd/init, but
 it keeps the session's CLAUDE_CODE_SESSION_ID in its environment and the tool
 shell's process group. At PostToolUse the hook takes the processes that carry
 this session id, started during the tool call and run the recorded command (or
 the pid the command printed with `echo $!`), and records their pids, start
-times and process groups. It never searches by command line or by port across
+times and process groups. Subagents share the session id, so only one process
+group is taken: the group of the `echo $!` pid, or the only group that matches.
+When several groups match (a sibling started the same command), only the group
+whose working directory is the command's cwd is taken; if that is still not
+exactly one, the server is "unverified". Pids already recorded by any agent of
+the session are never taken again. It never searches by command line or by port across
 the machine. When no pid can be tied to the session, the server is logged as
 "unverified" and never blocks.
 
@@ -37,6 +57,9 @@ agent finishes, so the checks allow for resources still in use:
     worktree   a branch with an open PR is in use: not flagged. Flagged when its
                PR is merged or closed, or with no PR when it is clean and pushed
                (remove it) or dirty/unpushed (commit and push, or keep it).
+               Only an "open" answer from `gh pr list` is cached (pr_cache_s);
+               "none", "merged" and "closed" are asked again every Stop, so a
+               PR opened after a block is seen at the next Stop.
     clone, container, compose, cluster, process, task: must be gone or stopped.
 
 Keep notes: `~/.claude/bin/leftover keep <id> <reason>` (reason >= 15 chars).
@@ -96,6 +119,8 @@ DEFAULT_MAX_BLOCKS = 2
 DEFAULT_PR_CACHE_S = 300
 MIN_REASON = 15
 CMD_TIMEOUT = 4
+SNAP_TIMEOUT = 2   # PreToolUse: per lookup, and the whole snapshot budget
+SNAP_MAX_AGE = 86400
 STOP_BUDGET = 18
 RUN_ALARM = 25
 SAFE_ID = re.compile(r"[^A-Za-z0-9_.-]")
@@ -175,13 +200,28 @@ def cfg_int(cfg, key, default):
         return default
 
 
-def run(args, cwd=None, env=None):
-    """(returncode, stdout) or (None, "") when the tool is missing or slow."""
+def run(args, cwd=None, env=None, timeout=CMD_TIMEOUT):
+    """(returncode, stdout) or (None, "") when the tool is missing or slow. On
+    timeout the whole process group is killed, so a child the tool started (the
+    `docker compose` plugin, say) can't hold the pipe open past the timeout."""
     try:
-        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=CMD_TIMEOUT,
-                           env=dict(os.environ, **env) if env else None)
-        return p.returncode, p.stdout
-    except (OSError, subprocess.SubprocessError):
+        p = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, text=True, start_new_session=True,
+                             env=dict(os.environ, **env) if env else None)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, ""
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.communicate(timeout=1)
+        except subprocess.SubprocessError:
+            pass
         return None, ""
 
 
@@ -586,7 +626,7 @@ def repo_dir_name(repo):
     return re.sub(r"\.git$", "", repo.rstrip("/").split("/")[-1].split(":")[-1])
 
 
-def parse_created(command, cwd, response):
+def parse_created(command, cwd, response, quiet=False):
     """Items a successful Bash call created (without ids). Process items carry
     `tail`, the text their argv must contain, for pid capture."""
     items = []
@@ -703,7 +743,7 @@ def parse_created(command, cwd, response):
     unresolved = [i for i in items if "$" in (i.get("path") or "") + (i.get("ref") or "") + (i.get("project") or "")
                   + "".join(i.get("files") or []) + (i.get("project_dir") or "")]
     items = [i for i in items if i not in unresolved]
-    if unresolved:
+    if unresolved and not quiet:
         log({}, "unresolved", command=command[:300], items=[i["kind"] for i in unresolved])
     if bg_task and LONG_RUNNING.search(" " + command):
         items.append({"kind": "task", "task_id": str(bg_task), "command": command[:200],
@@ -772,26 +812,83 @@ def proc_table(refresh=False):
     return table
 
 
+def proc_cwds(pids):
+    """{pid: realpath of its working directory} for the pids that can be read."""
+    out = {}
+    if not pids:
+        return out
+    if os.path.isdir("/proc/self"):  # Linux
+        for p in pids:
+            try:
+                out[p] = os.path.realpath(os.readlink("/proc/%s/cwd" % p))
+            except OSError:
+                pass
+        return out
+    _, txt = run(["lsof", "-a", "-p", ",".join(pids), "-d", "cwd", "-Fn"], timeout=SNAP_TIMEOUT)
+    cur = None
+    for line in txt.splitlines():
+        if line.startswith("p"):
+            cur = line[1:]
+        elif line.startswith("n") and cur:
+            out[cur] = os.path.realpath(line[1:])
+    return out
+
+
 def capture_pids(item, sid, command, stdout, since, taken):
-    """Pids of this session's processes started since `since` that run the
-    item's command; or the pid printed by `echo $!`. Never matches processes
-    of other sessions or processes started before the tool call."""
+    """(pids, why). The processes of ONE tool call: this session's processes,
+    started since `since`, not recorded already, in a single process group (the
+    Bash tool shell's). The group is the one of the `echo $!` pid, else the only
+    group whose processes run the item's command; when several groups do (a
+    sibling subagent started the same command), the one whose cwd is the
+    item's cwd. Anything else is ([], why): unverified, never blocks."""
     if not sid:
-        return []
+        return [], "no session id"
     printed = re.findall(r"^\s*(\d+)\s*$", stdout, re.M) if "$!" in command else []
     tail = item.get("tail") or ""
+    why = "no process of this session matched"
     for attempt in range(2):  # a process may be mid-exec on the first look
         if attempt:
             time.sleep(0.3)
         table = proc_table(refresh=True)
         fresh = {p: r for p, r in table.items() if p not in taken and r["start"] is not None and r["start"] >= since}
+        cands = [p for p, r in fresh.items() if r["sid"] == sid and tail and tail in r["cmd"]]
         # `echo $!` names the pid; it still has to be this session's (or unreadable) and new.
         hit = [p for p in printed if p in fresh and fresh[p]["sid"] in (sid, None)]
-        if not hit:
-            hit = [p for p, r in fresh.items() if r["sid"] == sid and tail and tail in r["cmd"]]
-        if hit:
-            return sorted(hit, key=int)
-    return []
+        groups = {fresh[p]["pgid"] for p in hit}
+        if len(groups) == 1:
+            g = next(iter(groups))
+            return sorted(set(hit) | {p for p in cands if fresh[p]["pgid"] == g}, key=int), None
+        if not cands:
+            continue
+        by_group = {}
+        for p in cands:
+            by_group.setdefault(fresh[p]["pgid"], []).append(p)
+        if len(by_group) == 1:
+            return sorted(cands, key=int), None
+        want = os.path.realpath(item.get("cwd") or "/nonexistent")
+        cwds = proc_cwds(cands)
+        same = [g for g, ps in by_group.items() if any(cwds.get(p) == want for p in ps)]
+        if len(same) == 1:
+            return sorted(by_group[same[0]], key=int), None
+        return [], "%d process groups of this session match; %d in %s" % (len(by_group), len(same), want)
+    return [], why
+
+
+def session_pids(session_id):
+    """Pids recorded by any agent of the session (main thread and subagents)."""
+    base = file_name(session_id)[:-len(".jsonl")]
+    out = set()
+    for d in (STATE, INDEX):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            if n == base + ".jsonl" or (n.startswith(base + ".") and n.endswith(".jsonl")):
+                for rec in read_records(os.path.join(d, n)) or []:
+                    if rec.get("t") == "item":
+                        out.update(str(p) for p in rec.get("pids") or [])
+    return out
 
 
 def alive_pids(item, sid):
@@ -836,8 +933,12 @@ def git_worktree_state(path):
 
 
 class PRCache:
-    """Per-state-file cache of `gh pr list` answers, so each turn's Stop does
-    not call GitHub for every worktree."""
+    """Per-state-file cache of "open" `gh pr list` answers, so each turn's Stop
+    does not call GitHub for a worktree whose PR is in review. Only "open" is
+    cached: it is the answer that lets a stop through, so a stale one errs
+    lenient. "none" (and merged/closed) is what makes the hook block, so it is
+    always asked fresh; otherwise a PR opened right after a block would stay
+    invisible for pr_cache_s and the next stops would block again."""
 
     def __init__(self, state, ttl):
         self.path, self.ttl = state + ".prcache.json", ttl
@@ -850,13 +951,17 @@ class PRCache:
 
     def get(self, key):
         v = self.d.get(key)
-        if isinstance(v, list) and len(v) == 3 and time.time() - v[2] < self.ttl:
+        if isinstance(v, list) and len(v) == 3 and v[0] == "open" and time.time() - v[2] < self.ttl:
             return v[0], v[1]
         return None
 
     def put(self, key, state, num):
-        self.d[key] = [state, num, time.time()]
-        self.dirty = True
+        if state == "open":
+            self.d[key] = [state, num, time.time()]
+            self.dirty = True
+        elif key in self.d:
+            del self.d[key]
+            self.dirty = True
 
     def save(self):
         if not self.dirty:
@@ -991,6 +1096,176 @@ def check_item(item, data, cache=None):
     return None
 
 
+# ------------------------------------------------------------- PreToolUse snapshot
+
+def container_ids(engine, timeout):
+    rc, out = run([engine, "ps", "-aq", "--no-trunc"], timeout=timeout)
+    return sorted(set(out.split())) if rc == 0 else None
+
+
+def compose_key(item):
+    return "compose:" + json.dumps([item.get("project"), item.get("files") or [],
+                                    item.get("project_dir") or item.get("cwd")])
+
+
+def compose_ids(item, timeout):
+    """Ids of the project's containers, running or not; None if unknown."""
+    if item.get("project"):
+        args = ["docker", "ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=" + item["project"]]
+        d = item.get("cwd")
+    else:
+        d = item.get("project_dir") or item.get("cwd")
+        args = ["docker", "compose"]
+        for f in item.get("files") or []:
+            args += ["-f", f]
+        args += ["--project-directory", d, "ps", "-aq"]
+    rc, out = run(args, cwd=d if d and os.path.isdir(d) else None, timeout=timeout)
+    return sorted(set(out.split())) if rc == 0 else None
+
+
+def cluster_names(tool, timeout):
+    """Cluster / profile names that exist now; None if unknown."""
+    if tool == "kind":
+        rc, out = run(["kind", "get", "clusters"], timeout=timeout)
+        return sorted(set(out.split())) if rc == 0 else None
+    if tool == "k3d":
+        rc, out = run(["k3d", "cluster", "list", "--no-headers"], timeout=timeout)
+        return sorted({l.split()[0] for l in out.splitlines() if l.split()}) if rc == 0 else None
+    if tool == "minikube":
+        rc, out = run(["minikube", "profile", "list", "-o", "json"], timeout=timeout)
+        try:
+            d = json.loads(out or "{}")
+        except ValueError:
+            d = None
+        if isinstance(d, dict) and ("valid" in d or "invalid" in d):
+            return sorted({str(p.get("Name")) for k in ("valid", "invalid") for p in (d.get(k) or [])
+                           if isinstance(p, dict)})
+        # No profile at all: minikube may exit non-zero instead of printing JSON.
+        home = os.environ.get("MINIKUBE_HOME") or os.path.join(HOME, ".minikube")
+        profiles = os.path.join(home, "profiles")
+        if rc is not None and (not os.path.isdir(profiles) or not os.listdir(profiles)):
+            return []
+        return None
+    return None
+
+
+def snapshot_plan(command, cwd, bg):
+    """[(key, fn(timeout) -> value or None)] for what this command may create."""
+    plan, seen = [], set()
+
+    def add(key, fn):
+        if key not in seen:
+            seen.add(key)
+            plan.append((key, fn))
+    for it in parse_created(command, cwd, {"stdout": "", "backgroundTaskId": "pre" if bg else None}, quiet=True):
+        k = it["kind"]
+        if k in ("worktree", "clone"):
+            add("path:" + it["path"], lambda t, p=it["path"]: os.path.lexists(p))
+        elif k == "compose":
+            add(compose_key(it), lambda t, i=it: compose_ids(i, t))
+        elif k == "cluster":
+            add("cluster:" + it["tool"], lambda t, tool=it["tool"]: cluster_names(tool, t))
+        elif k == "container":
+            add("containers:" + it["engine"], lambda t, e=it["engine"]: container_ids(e, t))
+    for eng in ("docker", "podman"):
+        if re.search(r"(?:^|[\s;&|(])%s\s+(?:container\s+)?run\b" % eng, command):
+            add("containers:" + eng, lambda t, e=eng: container_ids(e, t))
+    # Instant checks first, so a slow docker never costs them.
+    plan.sort(key=lambda kv: not kv[0].startswith("path:"))
+    return plan
+
+
+def snap_path(state, tool_use_id):
+    return os.path.join(state + ".pre", SAFE_ID.sub("_", str(tool_use_id))[:120] + ".json")
+
+
+def on_pre_tool_use(data):
+    if data.get("tool_name") != "Bash" or not data.get("tool_use_id"):
+        return
+    inp = data.get("tool_input") or {}
+    if not isinstance(inp, dict):
+        return
+    command = str(inp.get("command") or "")
+    cwd = data.get("cwd") or os.getcwd()
+    plan = snapshot_plan(command, cwd, bool(inp.get("run_in_background")))
+    if not plan:
+        return
+    deadline = time.time() + SNAP_TIMEOUT
+    snap, skipped = {"ts": time.time()}, []
+    for key, fn in plan:
+        left = deadline - time.time()
+        if left < 0.05:
+            skipped.append(key)
+            continue
+        val = fn(min(SNAP_TIMEOUT, left))
+        if val is None:
+            skipped.append(key)
+        else:
+            snap[key] = val
+    if skipped:
+        log(data, "snapshot-skipped", keys=skipped)
+    path = snap_path(state_path(data.get("session_id"), data.get("agent_id")), data["tool_use_id"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    for n in os.listdir(os.path.dirname(path)):  # drop snapshots whose PostToolUse never came
+        q = os.path.join(os.path.dirname(path), n)
+        try:
+            if time.time() - os.path.getmtime(q) > SNAP_MAX_AGE:
+                os.remove(q)
+        except OSError:
+            pass
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(snap, f)
+    os.replace(tmp, path)
+
+
+def take_snapshot(data):
+    """The PreToolUse snapshot for this tool call (removed once read), or None."""
+    if not data.get("tool_use_id"):
+        return None
+    path = snap_path(state_path(data.get("session_id"), data.get("agent_id")), data["tool_use_id"])
+    try:
+        with open(path) as f:
+            snap = json.load(f)
+    except (OSError, ValueError):
+        return None
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return snap if isinstance(snap, dict) else None
+
+
+def created_by_call(it, snap):
+    """(True, None) to record; (False, event) to skip it: "pre-existing" when
+    the snapshot shows it existed before the call, "unverified" when there is
+    no snapshot to tell."""
+    k = it["kind"]
+    snap = snap or {}
+    if k in ("worktree", "clone"):
+        return (False, "pre-existing") if snap.get("path:" + it["path"]) is True else (True, None)
+    if k == "container":
+        before = snap.get("containers:" + it.get("engine", "docker"))
+        if before is None:
+            return True, None  # docker run always creates a container
+        rc, out = run([it.get("engine", "docker"), "inspect", "-f", "{{.Id}}", it["ref"]], timeout=SNAP_TIMEOUT)
+        cid = out.strip()
+        if rc == 0 and cid and any(b == cid or cid.startswith(b) or b.startswith(cid) for b in before):
+            return False, "pre-existing"
+        return True, None
+    if k == "compose":
+        before = snap.get(compose_key(it))
+        if before is None:
+            return False, "unverified"
+        return (False, "pre-existing") if before else (True, None)
+    if k == "cluster":
+        before = snap.get("cluster:" + it["tool"])
+        if before is None:
+            return False, "unverified"
+        return (False, "pre-existing") if it["name"] in before else (True, None)
+    return True, None
+
+
 # --------------------------------------------------------------------- handlers
 
 def on_post_tool_use(data):
@@ -1003,6 +1278,7 @@ def on_post_tool_use(data):
     resp = resp if isinstance(resp, dict) else {}
     command = str(inp.get("command") or "")
     cwd = data.get("cwd") or os.getcwd()
+    snap = take_snapshot(data)  # always consumed, even when nothing was created
     found = parse_created(command, cwd, resp)
     if not found:
         return
@@ -1013,16 +1289,20 @@ def on_post_tool_use(data):
         dur = 0.0
     since = time.time() - (dur if dur > 0 else 120) - 3
     with locked(path):
-        taken = set()
-        for it in (read_state(path, data)["items"].values()):
-            taken.update(it.get("pids") or [])
+        taken = session_pids(data.get("session_id"))
         for it in found:
             if it["kind"] in ("worktree", "clone") and is_t3_worktree(it["path"]):
                 continue
+            ok, why = created_by_call(it, snap)
+            if not ok:
+                log(data, why, kind=it["kind"], item={k: v for k, v in it.items() if k != "tail"},
+                    why="existed before the tool call" if why == "pre-existing"
+                    else "no PreToolUse snapshot to tell whether the call created it")
+                continue
             it.update({"t": "item", "id": new_id(it["kind"]), "ts": now(), "cmd": command[:300]})
             if it["kind"] == "process":
-                pids = capture_pids(it, data.get("session_id"), command, str(resp.get("stdout") or ""),
-                                    since, taken)
+                pids, why = capture_pids(it, data.get("session_id"), command, str(resp.get("stdout") or ""),
+                                         since, taken)
                 table = proc_table()
                 it["pids"] = pids
                 it["starts"] = {p: table[p]["start"] for p in pids if p in table}
@@ -1031,7 +1311,7 @@ def on_post_tool_use(data):
                 taken.update(pids)
                 if not pids:
                     log(data, "unverified", id=it["id"], kind="process", match=it.get("match"),
-                        why="no process of this session matched; not checked at Stop")
+                        why="%s; not checked at Stop" % why)
             it.pop("tail", None)
             append(path, it)
             append(index_path(path), it)
@@ -1107,7 +1387,10 @@ def main():
         if cfg.get("enabled") is False:
             return 0
         ev = data.get("hook_event_name")
-        if ev == "PostToolUse":
+        if ev == "PreToolUse":
+            signal.alarm(SNAP_TIMEOUT + 3)
+            on_pre_tool_use(data)
+        elif ev == "PostToolUse":
             on_post_tool_use(data)
         elif ev in ("Stop", "SubagentStop"):
             out = on_stop(data, cfg)

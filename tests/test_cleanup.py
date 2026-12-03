@@ -23,22 +23,68 @@ def read(path):
     with open(path) as f:
         return f.read()
 
+
+def write(path, text=""):
+    with open(path, "w") as f:
+        f.write(text)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOK = os.path.join(ROOT, "hooks", "cleanup.py")
 HELPER = os.path.join(ROOT, "bin", "leftover")
 
 FAKE_DOCKER = """#!/bin/sh
-# Fake docker: containers are files in $FAKE_DOCKER_DIR.
+# Fake docker. A container is a file $FAKE_DOCKER_DIR/c-<name or id12> holding
+# its full id; composedir-<basename of project dir> and composeproj-<project>
+# hold the ids of a compose project's containers.
 d="$FAKE_DOCKER_DIR"
+[ -n "$FAKE_DOCKER_SLOW" ] && sleep 6   # not exec: a grandchild holds the pipe
+last=""; prev=""; pd=""; filt=""
+for a in "$@"; do
+  [ "$prev" = "--project-directory" ] && pd="$a"
+  [ "$prev" = "--filter" ] && filt="$a"
+  prev="$a"; last="$a"
+done
 case "$1" in
-  run) id=4f2a9c0d1e3b4f2a9c0d1e3b4f2a9c0d1e3b4f2a9c0d1e3b4f2a9c0d1e3b4f2a
-       for a in "$@"; do [ "$prev" = "--name" ] && id="$a"; prev="$a"; done
-       touch "$d/$(printf %s "$id" | cut -c1-12)"; echo "$id";;
-  inspect) ref="$4"; [ -f "$d/$ref" ] && echo true && exit 0; echo "Error: No such object" >&2; exit 1;;
-  rm) rm -f "$d/$3";;
-  ps) for f in "$d"/compose-*; do [ -f "$f" ] && echo "$f" | grep -q "$(echo "$4" | cut -d= -f2)" && echo abc123; done; exit 0;;
-  compose) pd=""; prev=""; for a in "$@"; do [ "$prev" = "--project-directory" ] && pd="$a"; prev="$a"; done
-           case " $* " in *" ps -q "*) [ -f "$d/composedir-$(basename "$pd")" ] && echo abc123; exit 0;; esac;;
+  run) id="${FAKE_DOCKER_ID:-4f2a9c0d1e3b4f2a9c0d1e3b4f2a9c0d1e3b4f2a9c0d1e3b4f2a9c0d1e3b4f2a}"; name=""; prev=""
+       for a in "$@"; do [ "$prev" = "--name" ] && name="$a"; prev="$a"; done
+       [ -n "$name" ] && [ -z "$FAKE_DOCKER_ID" ] && id=$(printf %s "$name" | shasum -a 256 | cut -c1-64)
+       ref="${name:-$(printf %s "$id" | cut -c1-12)}"
+       echo "$id" > "$d/c-$ref"; echo "$id";;
+  inspect) f="$d/c-$last"
+       if [ ! -f "$f" ]; then f=$(grep -l "^$last" "$d"/c-* 2>/dev/null | head -1); fi
+       [ -n "$f" ] && [ -f "$f" ] || { echo "Error: No such object" >&2; exit 1; }
+       case "$3" in *Id*) cat "$f";; *) echo true;; esac;;
+  rm) rm -f "$d/c-$3";;
+  ps) case "$filt" in
+        label=com.docker.compose.project=*) p="${filt#label=com.docker.compose.project=}"
+            [ -f "$d/composeproj-$p" ] && cat "$d/composeproj-$p";;
+        *) for f in "$d"/c-*; do [ -f "$f" ] && cat "$f"; done;;
+      esac; exit 0;;
+  compose) case " $* " in *" ps "*) f="$d/composedir-$(basename "$pd")"; [ -f "$f" ] && cat "$f"; exit 0;; esac;;
+esac
+"""
+
+FAKE_MINIKUBE = """#!/bin/sh
+# Fake minikube: a profile is a file $FAKE_K8S_DIR/minikube-<name>.
+d="$FAKE_K8S_DIR"; name=minikube; prev=""
+for a in "$@"; do { [ "$prev" = "-p" ] || [ "$prev" = "--profile" ]; } && name="$a"; prev="$a"; done
+case "$1" in
+  start) [ -f "$d/minikube-$name" ] && echo "Updating the running docker \\"$name\\" container ..."
+         touch "$d/minikube-$name";;
+  status) [ -f "$d/minikube-$name" ];;
+  profile) printf '{"invalid":[],"valid":['; sep=""
+           for f in "$d"/minikube-*; do [ -f "$f" ] && printf '%s{"Name":"%s"}' "$sep" "${f##*/minikube-}" && sep=,; done
+           echo ']}';;
+esac
+"""
+
+FAKE_KIND = """#!/bin/sh
+# Fake kind: a cluster is a file $FAKE_K8S_DIR/kind-<name>.
+d="$FAKE_K8S_DIR"
+case "$1 $2" in
+  "get clusters") for f in "$d"/kind-*; do [ -f "$f" ] && echo "${f##*/kind-}"; done; exit 0;;
+  "create cluster") name=kind; prev=""; for a in "$@"; do [ "$prev" = "--name" ] && name="$a"; prev="$a"; done
+                    touch "$d/kind-$name";;
 esac
 """
 
@@ -59,7 +105,10 @@ exec python3 -c 'import time; time.sleep(120)' npm "$@"
 
 FAKE_LSOF = """#!/bin/sh
 # Fake lsof: listening ports are files $FAKE_LSOF_DIR/<port> holding a pid.
+# Anything else (the cwd lookup) goes to the real lsof.
+port=""
 for a in "$@"; do case "$a" in -iTCP:*) port="${a#-iTCP:}";; esac; done
+[ -z "$port" ] && exec /usr/sbin/lsof "$@"
 [ -f "$FAKE_LSOF_DIR/$port" ] && cat "$FAKE_LSOF_DIR/$port" && exit 0
 exit 1
 """
@@ -82,9 +131,45 @@ def load_module(claude_home):
     return mod
 
 
+CREATED_DIRS = []  # every temp dir the tests make; tearDownModule checks they are gone
+
+
+def tearDownModule():
+    left = [d for d in CREATED_DIRS if os.path.exists(d)]
+    if left:
+        raise AssertionError("temp dirs left behind after the run: %s" % left)
+
+
+def remove_tree(path):
+    """rmtree that does not give up silently: make read-only dirs writable and
+    retry, then fail loudly if anything is left."""
+    def onerror(func, p, exc):
+        try:
+            os.chmod(os.path.dirname(p), 0o700)
+            if os.path.isdir(p) and not os.path.islink(p):
+                os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
+    for _ in range(5):
+        if not os.path.lexists(path):
+            return
+        for root, dirs, _files in os.walk(path):
+            for d in dirs:
+                try:
+                    os.chmod(os.path.join(root, d), 0o700)
+                except OSError:
+                    pass
+        shutil.rmtree(path, onerror=onerror)
+        time.sleep(0.2)
+    if os.path.lexists(path):
+        raise AssertionError("could not remove %s" % path)
+
+
 class Env:
     def __init__(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="cleanup-test-"))
+        CREATED_DIRS.append(self.tmp)
         self.home = os.path.join(self.tmp, "home")
         self.claude = os.path.join(self.home, ".claude")
         self.t3 = os.path.join(self.home, ".t3")
@@ -92,9 +177,11 @@ class Env:
         self.docker_dir = os.path.join(self.tmp, "docker")
         self.lsof_dir = os.path.join(self.tmp, "lsof")
         self.gh_dir = os.path.join(self.tmp, "gh")
-        for d in (self.claude, self.t3, self.bin, self.docker_dir, self.lsof_dir, self.gh_dir):
+        self.k8s_dir = os.path.join(self.tmp, "k8s")
+        for d in (self.claude, self.t3, self.bin, self.docker_dir, self.lsof_dir, self.gh_dir, self.k8s_dir):
             os.makedirs(d)
-        for name, body in (("docker", FAKE_DOCKER), ("lsof", FAKE_LSOF), ("gh", FAKE_GH), ("npm", FAKE_NPM)):
+        for name, body in (("docker", FAKE_DOCKER), ("lsof", FAKE_LSOF), ("gh", FAKE_GH), ("npm", FAKE_NPM),
+                           ("minikube", FAKE_MINIKUBE), ("kind", FAKE_KIND)):
             p = os.path.join(self.bin, name)
             with open(p, "w") as f:
                 f.write(body)
@@ -109,6 +196,7 @@ class Env:
         self.env = dict(os.environ, HOME=self.home, CLAUDE_HOME=self.claude, T3_HOME=self.t3,
                         PATH=self.bin + os.pathsep + os.environ.get("PATH", ""),
                         FAKE_DOCKER_DIR=self.docker_dir, FAKE_LSOF_DIR=self.lsof_dir, FAKE_GH_DIR=self.gh_dir,
+                        FAKE_K8S_DIR=self.k8s_dir,
                         GIT_CONFIG_GLOBAL=gitcfg, GIT_CONFIG_NOSYSTEM="1")
         for k in ("COMPOSE_PROJECT_NAME", "CLAUDE_CODE_SESSION_ID", "FAKE_GH_FAIL", "FAKE_NPM_EXIT"):
             self.env.pop(k, None)
@@ -131,19 +219,25 @@ class Env:
         assert p.returncode == 0, p.stderr
         return json.loads(p.stdout) if p.stdout.strip() else None
 
-    def bash(self, command, cwd, session=None, agent=None, response=None, background=False, **env):
-        """Run the command for real (unless response is given), then feed PostToolUse."""
+    def bash(self, command, cwd, session=None, agent=None, response=None, background=False, pre=True,
+             during=None, **env):
+        """Feed PreToolUse (unless pre=False), run the command for real (unless
+        response is given; `during` runs in its place too), then PostToolUse."""
         session = session or self.sid
+        tool_input = {"command": command, "run_in_background": background} if background else {"command": command}
+        base = {"session_id": session, "cwd": cwd, "tool_name": "Bash", "tool_input": tool_input,
+                "tool_use_id": "toolu_" + os.urandom(6).hex()}
+        if agent:
+            base["agent_id"] = agent
+        if pre:
+            self.hook(dict(base, hook_event_name="PreToolUse"))
         t0 = time.time()
+        if during:
+            during()
         if response is None:
             response = {"stdout": self.sh(command, cwd, session=session, **env), "stderr": "", "interrupted": False}
-        payload = {"session_id": session, "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "Bash",
-                   "tool_input": {"command": command, "run_in_background": background} if background
-                   else {"command": command}, "tool_response": response, "tool_use_id": "toolu_x",
-                   "duration_ms": int((time.time() - t0) * 1000) + 1}
-        if agent:
-            payload["agent_id"] = agent
-        return self.hook(payload)
+        return self.hook(dict(base, hook_event_name="PostToolUse", tool_response=response,
+                              duration_ms=int((time.time() - t0) * 1000) + 1))
 
     def stop(self, session=None, agent=None, active=False, tasks=None):
         payload = {"session_id": session or self.sid, "cwd": self.tmp, "stop_hook_active": active,
@@ -199,12 +293,19 @@ class Env:
         return [p for p, r in c.proc_table().items() if r["sid"] in self.sids]
 
     def close(self):
-        for p in self.session_pids():
-            try:
-                os.kill(int(p), signal.SIGKILL)
-            except OSError:
-                pass
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        """Kill this test's processes, wait until they are gone (a live one can
+        still write into the temp dir), then remove the temp dir or fail."""
+        deadline = time.time() + 10
+        pids = self.session_pids()
+        while pids and time.time() < deadline:
+            for p in pids:
+                try:
+                    os.kill(int(p), signal.SIGKILL)
+                except OSError:
+                    pass
+            time.sleep(0.1)
+            pids = self.session_pids()
+        remove_tree(self.tmp)
 
 
 class Base(unittest.TestCase):
@@ -325,8 +426,8 @@ class Processes(Base):
         self.e.sh("npm run dev > /dev/null 2>&1 &")
         c = load_module(self.e.claude)
         item = {"tail": "run dev"}
-        self.assertEqual(c.capture_pids(item, self.e.sid, "npm run dev &", "", time.time() + 60, set()), [])
-        self.assertEqual(len(c.capture_pids(item, self.e.sid, "npm run dev &", "", time.time() - 60, set())), 1)
+        self.assertEqual(c.capture_pids(item, self.e.sid, "npm run dev &", "", time.time() + 60, set())[0], [])
+        self.assertEqual(len(c.capture_pids(item, self.e.sid, "npm run dev &", "", time.time() - 60, set())[0]), 1)
 
     def test_no_port_or_command_search(self):
         """A process item without pids never looks at ports or command lines."""
@@ -341,8 +442,8 @@ class Processes(Base):
         self.e.bash("docker run --rm --name pg -p 5432:5432 postgres:16 > /dev/null 2>&1 &", self.e.tmp,
                     response={"stdout": "", "interrupted": False})
         self.assertEqual([i["kind"] for i in self.e.items()], ["container"])
-        with open(os.path.join(self.e.docker_dir, "pg"), "w"):
-            pass
+        with open(os.path.join(self.e.docker_dir, "c-pg"), "w") as f:
+            f.write("9" * 64 + "\n")
         self.assertIn("docker rm -f pg", self.e.stop()["reason"])
 
 
@@ -489,8 +590,8 @@ class Rules(Base):
         self.assertIsNone(self.e.stop(active=True))
 
     def test_gh_repo_clone_recorded(self):
-        os.makedirs(os.path.join(self.e.tmp, "repo"))
-        self.e.bash("gh repo clone owner/repo", self.e.tmp, response={"stdout": "", "interrupted": False})
+        self.e.bash("gh repo clone owner/repo", self.e.tmp, response={"stdout": "", "interrupted": False},
+                    during=lambda: os.makedirs(os.path.join(self.e.tmp, "repo")))
         self.assertIn("rm -rf %s" % os.path.join(self.e.tmp, "repo"), self.e.stop()["reason"])
 
     def test_compose_by_file_when_name_unknown(self):
@@ -502,8 +603,8 @@ class Rules(Base):
         (it,) = self.e.items()
         self.assertEqual(it["files"], [os.path.join(proj, "compose.yaml")])
         self.assertIsNone(self.e.stop(), "nothing running yet")
-        with open(os.path.join(self.e.docker_dir, "composedir-svc"), "w"):
-            pass
+        with open(os.path.join(self.e.docker_dir, "composedir-svc"), "w") as f:
+            f.write("abc123\n")
         out = self.e.stop()
         self.assertIn("--project-directory %s down" % proj, out["reason"])
 
@@ -650,6 +751,194 @@ class Keeps(Base):
         self.assertEqual(self.e.stop()["decision"], "block")
 
 
+class PRCacheTests(Base):
+    """Round 2, finding 1: a cached "no PR" answer outlived the PR being opened."""
+
+    def setUp(self):
+        super().setUp()
+        raw = json.loads(read(os.path.join(ROOT, "templates", "agent-framework.local.example.json")))
+        self.shipped = raw["guards"]["cleanup"]["pr_cache_s"]
+        self.assertEqual(self.shipped, load_module(self.e.claude).DEFAULT_PR_CACHE_S)
+        self.assertGreater(self.shipped, 0)
+        self.e.enforce("2000-01-01", pr_cache_s=self.shipped)
+        self.repo = self.e.repo("cowtrol")
+        self.wt = os.path.join(self.e.tmp, "wt")
+        self.e.bash("git worktree add %s -b feat/x origin/main" % self.wt, self.repo)
+        self.e.sh("echo c > c && git add c && git commit -qm c && git push -q -u origin feat/x", cwd=self.wt)
+
+    def test_pr_opened_after_a_block_is_seen_at_the_next_stop(self):
+        self.assertIn("clean and pushed, no PR", self.e.stop()["reason"])
+        self.e.pr("feat/x", "OPEN")  # the agent opens the PR, as told
+        self.assertIsNone(self.e.stop(active=True), "a 'no PR' answer must not be cached")
+        self.assertIsNone(self.e.stop())
+        self.assertNotIn("Leftovers", self.e.inbox())
+
+    def test_open_answer_is_cached(self):
+        self.e.pr("feat/x", "OPEN")
+        self.assertIsNone(self.e.stop())
+        os.remove(os.path.join(self.e.gh_dir, "feat_x"))  # gh would now say "none"
+        self.assertIsNone(self.e.stop(), "an open PR is cached for pr_cache_s")
+
+    def test_old_cached_none_is_ignored(self):
+        """A cache file from an earlier version may hold 'none' answers."""
+        os.makedirs(os.path.dirname(self.e.state_file()), exist_ok=True)
+        key = "%s\0%s" % (os.path.realpath(self.wt), "feat/x")
+        with open(self.e.state_file() + ".prcache.json", "w") as f:
+            json.dump({key: ["none", None, time.time()]}, f)
+        self.e.pr("feat/x", "OPEN")
+        self.assertIsNone(self.e.stop())
+
+
+class Siblings(Base):
+    """Round 2, finding 2: subagents share the session id; one must not capture
+    (and be told to kill) a sibling's server."""
+
+    def dirs(self, *names):
+        out = []
+        for n in names:
+            d = os.path.join(self.e.tmp, n)
+            os.makedirs(d, exist_ok=True)
+            out.append(d)
+        return out
+
+    def test_sibling_in_another_dir_is_not_captured(self):
+        a, b = self.dirs("a", "b")
+        self.e.sh("npm run dev > /dev/null 2>&1 &", cwd=b)  # subagent B, before its PostToolUse
+        self.e.bash("npm run dev > /dev/null 2>&1 &", a, agent="A")
+        (it,) = self.e.items(agent="A")
+        self.assertEqual(len(it["pids"]), 1, it)
+        c = load_module(self.e.claude)
+        self.assertEqual(c.proc_cwds(it["pids"]), {it["pids"][0]: a})
+        self.assertEqual(len(it["pgids"]), 1)
+        out = self.e.stop(agent="A")
+        self.assertIn("kill %s\n" % it["pids"][0], out["reason"] + "\n")
+
+    def test_sibling_in_the_same_dir_is_unverified(self):
+        (a,) = self.dirs("a")
+        self.e.sh("npm run dev > /dev/null 2>&1 &", cwd=a)
+        self.e.bash("npm run dev > /dev/null 2>&1 &", a, agent="A")
+        (it,) = self.e.items(agent="A")
+        self.assertEqual(it["pids"], [])
+        unv = [l for l in self.e.observe_lines() if l["event"] == "unverified"]
+        self.assertIn("process groups", unv[-1]["why"])
+        self.assertIsNone(self.e.stop(agent="A"))
+
+    def test_pids_another_agent_recorded_are_not_taken(self):
+        (a,) = self.dirs("a")
+        self.e.bash("npm run dev > /dev/null 2>&1 &", a, agent="B")
+        (b_it,) = self.e.items(agent="B")
+        self.assertEqual(len(b_it["pids"]), 1)
+        self.e.bash("npm run dev > /dev/null 2>&1 &", a, agent="A")
+        (a_it,) = self.e.items(agent="A")
+        self.assertEqual(len(a_it["pids"]), 1, a_it)
+        self.assertNotEqual(a_it["pids"], b_it["pids"])
+
+
+class PreExisting(Base):
+    """Round 2, finding 3: only resources the tool call created are recorded."""
+
+    def compose_project(self, running):
+        proj = os.path.join(self.e.tmp, "svc")
+        os.makedirs(proj)
+        with open(os.path.join(proj, "compose.yaml"), "w") as f:
+            f.write("services: {}\n")
+        if running:
+            with open(os.path.join(self.e.docker_dir, "composedir-svc"), "w") as f:
+                f.write("abc123\n")
+        return proj
+
+    def events(self):
+        return [l["event"] for l in self.e.observe_lines()]
+
+    def test_compose_up_on_a_stack_that_was_up_is_not_recorded(self):
+        proj = self.compose_project(running=True)
+        self.e.bash("docker compose up -d", proj, response={"stdout": "", "interrupted": False})
+        self.assertEqual(self.e.items(), [])
+        self.assertIn("pre-existing", self.events())
+        self.assertIsNone(self.e.stop())
+
+    def test_compose_up_of_a_new_stack_is_recorded(self):
+        proj = self.compose_project(running=False)
+        self.e.bash("docker compose up -d", proj, response={"stdout": "", "interrupted": False},
+                    during=lambda: write(os.path.join(self.e.docker_dir, "composedir-svc"), "new1\n"))
+        self.assertEqual([i["kind"] for i in self.e.items()], ["compose"])
+        self.assertIn("down", self.e.stop()["reason"])
+
+    def test_compose_without_a_snapshot_is_unverified(self):
+        proj = self.compose_project(running=False)
+        self.e.bash("docker compose up -d", proj, response={"stdout": "", "interrupted": False}, pre=False)
+        self.assertEqual(self.e.items(), [])
+        self.assertIn("unverified", self.events())
+
+    def test_minikube_start_on_a_running_profile_is_not_recorded(self):
+        open(os.path.join(self.e.k8s_dir, "minikube-minikube"), "w").close()
+        self.e.bash("minikube start", self.e.tmp)
+        self.assertEqual(self.e.items(), [])
+        self.assertIsNone(self.e.stop())
+        self.e.bash("minikube start -p fresh", self.e.tmp)
+        self.assertEqual([i["name"] for i in self.e.items()], ["fresh"])
+        self.assertIn("minikube delete -p fresh", self.e.stop()["reason"])
+
+    def test_kind_cluster_that_existed_is_not_recorded(self):
+        open(os.path.join(self.e.k8s_dir, "kind-dev"), "w").close()
+        self.e.bash("kind create cluster --name dev", self.e.tmp)
+        self.assertEqual(self.e.items(), [])
+        self.e.bash("kind create cluster --name t2", self.e.tmp)
+        self.assertEqual([i["name"] for i in self.e.items()], ["t2"])
+
+    def test_container_id_in_the_snapshot_is_not_recorded(self):
+        old = "7" * 64
+        with open(os.path.join(self.e.docker_dir, "c-old"), "w") as f:
+            f.write(old + "\n")
+        self.e.bash("docker run -d postgres:16", self.e.tmp, response={"stdout": old + "\n", "interrupted": False})
+        self.assertEqual(self.e.items(), [])
+        self.e.bash("docker run -d postgres:16", self.e.tmp)  # a new id
+        self.assertEqual([i["kind"] for i in self.e.items()], ["container"])
+
+    def test_clone_or_worktree_into_a_path_that_existed_is_not_recorded(self):
+        src = self.e.repo("ayudas")
+        os.makedirs(os.path.join(self.e.tmp, "spot"))
+        self.e.bash("git clone -q %s spot" % src, self.e.tmp)  # git accepts an empty dir
+        empty = os.path.join(self.e.tmp, "wt-empty")
+        os.makedirs(empty)
+        self.e.bash("git worktree add %s origin/main" % empty, src)
+        self.assertEqual(self.e.items(), [])
+        self.e.bash("git clone -q %s fresh" % src, self.e.tmp)
+        self.assertEqual([i["kind"] for i in self.e.items()], ["clone"])
+
+    def test_slow_snapshot_is_skipped_within_the_budget(self):
+        proj = self.compose_project(running=False)
+        payload = {"session_id": self.e.sid, "cwd": proj, "tool_name": "Bash", "hook_event_name": "PreToolUse",
+                   "tool_input": {"command": "docker compose up -d"}, "tool_use_id": "toolu_slow"}
+        self.e.env["FAKE_DOCKER_SLOW"] = "1"
+        t0 = time.time()
+        self.assertIsNone(self.e.hook(payload))
+        self.assertLess(time.time() - t0, 4.0, "PreToolUse must stay within the 2 s snapshot budget")
+        self.assertIn("snapshot-skipped", self.events())
+
+
+class Teardown(unittest.TestCase):
+    """Round 2, finding 4: a full run leaves no temp dirs (tearDownModule checks
+    every Env; this checks the hard cases directly)."""
+
+    def test_env_close_removes_everything(self):
+        e = Env()
+        repo = e.repo("budget")
+        e.bash("git worktree add %s/wt -b feat/y origin/main" % e.tmp, repo)
+        e.bash("npm run dev > dev.log 2>&1 &", e.tmp)
+        pids = [p for i in e.items() for p in i.get("pids") or []]
+        self.assertEqual(len(pids), 1)
+        ro = os.path.join(e.tmp, "readonly")
+        os.makedirs(os.path.join(ro, "sub"))
+        open(os.path.join(ro, "sub", "f"), "w").close()
+        os.chmod(os.path.join(ro, "sub"), 0o555)
+        os.chmod(ro, 0o555)
+        e.close()
+        self.assertFalse(os.path.exists(e.tmp), "Env.close must remove its temp dir")
+        with self.assertRaises(OSError):
+            os.kill(int(pids[0]), 0)  # the test's server is gone too
+
+
 class Template(unittest.TestCase):
     def test_one_combined_guards_object(self):
         raw = read(os.path.join(ROOT, "templates", "agent-framework.local.example.json"))
@@ -663,11 +952,12 @@ class Parse(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="cleanup-parse-")
+        CREATED_DIRS.append(cls.tmp)
         cls.c = load_module(cls.tmp)
 
     @classmethod
     def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)
+        remove_tree(cls.tmp)
 
     def kinds(self, cmd, cwd="/w", resp=None):
         return [(i["kind"], i.get("path") or i.get("ref") or i.get("project") or i.get("name"))
