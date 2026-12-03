@@ -3,21 +3,24 @@
 
 Author ownership lets an agent push feature branches and open PRs on its own.
 The person still confirms, every time: a push to a protected branch, a force
-push, deleting a protected branch, and `gh pr merge --admin`. Org admins bypass
+push and deleting a protected branch. `gh pr merge --admin` is denied outright:
+it is in the Never tier, so the person runs it themselves. Org admins bypass
 the rulesets, so for them this hook is the only thing between the agent and
 `main`.
 
     ask   push to main/master/develop, force push, delete a protected branch,
-          gh pr merge --admin, gh pr merge in a repo that is not internal
+          gh pr merge in a repo that is not internal
           (a person merges everything else; see policies/autonomy.md)
     deny  git add -A | --all | .   (add files by name)
+          gh pr merge --admin       (Never tier; the person types it themselves)
 
 Internal repos (agents may merge their PRs) are listed under "internal_repos" in
 ~/.claude/agent-framework.local.json (override the path with
 AGENT_FRAMEWORK_CONFIG). A missing or unreadable file means no repo is internal,
 so every merge asks.
 
-Reads the hook JSON on stdin. Fails open: anything it cannot parse is allowed.
+Reads the hook JSON on stdin. Fails open: anything it cannot parse is allowed,
+except `gh pr merge --admin`, which a coarse regex still denies (Never tier).
 """
 
 import json
@@ -201,10 +204,10 @@ def evaluate(command, cwd):
                 if reason:
                     return "ask", reason.capitalize() + " " + OWNERSHIP
         elif seg[0] == "gh" and seg[1:3] == ["pr", "merge"]:
-            if "--admin" in seg:
-                return "ask", (
-                    "`gh pr merge --admin` bypasses required checks and review; it "
-                    + OWNERSHIP
+            if any(a == "--admin" or a.startswith("--admin=") for a in seg):
+                return "deny", (
+                    "`gh pr merge --admin` bypasses required checks and review. "
+                    "Never tier: the person runs it themselves. Fix the checks or ask in the inbox."
                 )
             repo = merge_repo(seg[3:], cwd)
             if repo is None or repo not in internal_repos():
@@ -216,15 +219,23 @@ def evaluate(command, cwd):
     return None
 
 
+ADMIN_MERGE = re.compile(r"\bgh\s+pr\s+merge\b[^;&|]*\s--admin\b")
+
+
 def main():
     try:
         data = json.load(sys.stdin)
         if data.get("tool_name") != "Bash":
             return
         command = (data.get("tool_input") or {}).get("command") or ""
-        verdict = evaluate(command, data.get("cwd"))
     except Exception:
         return
+    try:
+        verdict = evaluate(command, data.get("cwd"))
+    except Exception:
+        verdict = None
+    if verdict is None and ADMIN_MERGE.search(command):
+        verdict = "deny", "`gh pr merge --admin` (unparsed command): Never tier."
     if verdict:
         decision, reason = verdict
         sys.stdout.write(
