@@ -1,7 +1,7 @@
 # agent-framework
 
 A small personal framework for working with Claude Code agents: a handful of
-skills, two hooks, a Slack wait script and a trust policy. It is a reference I
+skills, a few hooks, a Slack wait script and a trust policy. It is a reference I
 keep improving, not a product. Take what is useful.
 
 ## Principles
@@ -30,7 +30,10 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/review-panel` | one or three read-only reviewers, JSON verdicts, one triaged list |
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
-| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, `--admin`, merges outside internal repos; denies `git add -A` |
+| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, merges outside internal repos; denies `git add -A` and `gh pr merge --admin` |
+| `hooks/prod-guard.py` | PreToolUse: denies prod/IAM writes without an approved inbox item, and commands that print secrets |
+| `hooks/director-guard.py` | PreToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between delegations |
+| `skills/hands-on` | `/hands-on`: the user grants a director session 15 own-work calls |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread |
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
@@ -55,9 +58,17 @@ Then register the hooks in `~/.claude/settings.json`:
 ```json
 {
   "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] }
+    ],
     "PreToolUse": [
       { "matcher": "Bash",
-        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/guard-git.py\"", "timeout": 5 }] }
+        "hooks": [
+          { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/guard-git.py\"", "timeout": 5 },
+          { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/prod-guard.py\"", "timeout": 5 }
+        ] },
+      { "matcher": "*",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] }
     ],
     "PostToolUse": [
       { "matcher": "*",
@@ -79,6 +90,13 @@ Private values live outside the repo, in files `.gitignore` already excludes:
 - `~/.claude/CLAUDE.md`: paste `policies/autonomy.md` and
   `templates/CLAUDE.snippet.md`, then fill in the placeholders.
 
+New blocking hooks start in observe mode: until `guards.<hook>.enforce_from`
+(a date in `agent-framework.local.json`) they only append what they would deny
+to `~/.claude/hook-observe.jsonl`. Read that log before the date and tune the
+patterns. `prod-guard` reads `guards.prod_guard.prod_patterns`, `prod_hosts`,
+`non_prod_namespace_patterns` and `read_only_wrappers`; put your real prod
+context names there. The default only matches names containing "prod".
+
 Model choices use tier words (top / normal / small). In Claude Code they map to
 the `opus` / `sonnet` / `haiku` aliases; map them to your own gateway aliases if you use one.
 
@@ -88,6 +106,8 @@ Check a hook by feeding it the JSON Claude Code would send:
 echo '{"tool_name":"Bash","tool_input":{"command":"git add -A"},"cwd":"'"$PWD"'"}' \
   | python3 hooks/guard-git.py
 ```
+
+Run the hook tests with `python3 -m unittest discover -s tests -v`.
 
 ## License
 
