@@ -2,6 +2,9 @@
 # Wait for a new Slack message from someone other than the token owner.
 # Usage: slack-wait.sh <channel_id> <oldest_ts> [thread_ts] [max_hours=8] [interval_s=10]
 # Prints "author · ts · text" for each new message and exits 0, or prints "timeout" and exits 8.
+# Optional filters; a message that fails them is skipped and polling goes on:
+#   SLACK_WAIT_FROM=<user_id>[,<user_id>…]   only messages from these users
+#   SLACK_WAIT_MATCH=<regex>                 only messages whose text matches (Python re, case-insensitive)
 # Token (a read-only Slack user token; never printed), first match wins:
 #   1. $SLACK_WAIT_TOKEN
 #   2. macOS Keychain generic password whose service is $SLACK_WAIT_KEYCHAIN_SERVICE, or
@@ -25,13 +28,19 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   if [ -n "$thread" ]; then out=$(api "conversations.replies?channel=$ch&ts=$thread&oldest=$oldest&limit=50")
   else out=$(api "conversations.history?channel=$ch&oldest=$oldest&limit=50"); fi
   hit=$(printf '%s' "$out" | ME="$me" OLDEST="$oldest" python3 -c '
-import sys,json,os
+import sys,json,os,re
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(0)
 if not d.get("ok"): print("error: "+str(d.get("error"))); sys.exit(0)
 me=os.environ["ME"]; o=float(os.environ["OLDEST"])
+who={u.strip() for u in os.environ.get("SLACK_WAIT_FROM","").split(",") if u.strip()}
+pat=os.environ.get("SLACK_WAIT_MATCH","")
+try: rx=re.compile(pat, re.I) if pat else None
+except re.error as e: print("error: bad SLACK_WAIT_MATCH: %s" % e); sys.exit(0)
 for m in sorted(d.get("messages",[]), key=lambda m: float(m["ts"])):
     if float(m["ts"])<=o or m.get("user")==me or m.get("subtype"): continue
+    if who and m.get("user") not in who: continue
+    if rx and not rx.search(m.get("text","")): continue
     print("%s · %s · %s" % (m.get("user"), m["ts"], m.get("text","")[:300]))
 ')
   case "$hit" in
