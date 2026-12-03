@@ -1,4 +1,17 @@
 {
   "internal_repos": ["example-internal-tool", "example-docs-site"],
-  "slack_wait": { "keychain_service": "slack-wait-token" }
+  "slack_wait": { "keychain_service": "slack-wait-token" },
+  "guards": {
+    "director_guard": {
+      "enforce_from": "2026-12-06",
+      "budget": 3,
+      "hands_on_calls": 15
+    },
+    "prod_guard": {
+      "enforce_from": "2026-12-06",
+      "prod_patterns": ["^gke_example-project_.*", "^example-cluster$"],
+      "prod_hosts": ["api.example.com"],
+      "read_only_wrappers": ["prod-ro.sh"]
+    }
+  }
 }
