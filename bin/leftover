@@ -5,43 +5,66 @@
     leftover list [<session_id>]     show recorded items (all sessions if omitted)
 
 The id is the one in the hook's block message (wt-1a2b3c4d, ct-..., bg-...).
-The note is appended as `keep <id> <reason>` to the state file that recorded it.
-"""
-import glob, json, os, sys
+The reason must be at least 15 characters and say why the item stays
+(e.g. "PR #12 waiting on review", "dev server Álvaro is testing").
 
-CLAUDE = os.environ.get("CLAUDE_HOME") or os.path.expanduser("~/.claude")
-STATE = os.path.join(CLAUDE, "state", "leftovers")
+Each keep is a signed line in the state file that recorded the item (the hook
+ignores keep lines it can't verify, so write them only through this command),
+a line under "## Leftovers kept" in ~/.claude/inbox/<date>.md and an event in
+~/.claude/hook-observe.jsonl.
+"""
+import glob
+import importlib.util
+import os
+import sys
+
+
+def load_hook():
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(os.path.dirname(here), "hooks", "cleanup.py")
+    spec = importlib.util.spec_from_file_location("agent_framework_cleanup", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+C = load_hook()
 
 
 def files():
-    return sorted(glob.glob(os.path.join(STATE, "*.jsonl")), key=os.path.getmtime, reverse=True)
+    paths = set(glob.glob(os.path.join(C.STATE, "*.jsonl")))
+    paths |= {os.path.join(C.STATE, os.path.basename(p)) for p in glob.glob(os.path.join(C.INDEX, "*.jsonl"))}
+    return sorted(paths, key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
 
 
-def items(path):
-    out = []
-    try:
-        for line in open(path):
-            if line.startswith("{"):
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("t") == "item":
-                    out.append(rec)
-    except OSError:
-        pass
-    return out
+def what(r):
+    return (r.get("path") or r.get("ref") or r.get("project") or r.get("project_dir") or r.get("name")
+            or r.get("task_id") or r.get("match") or "")
 
 
 def keep(iid, reason):
-    if not reason.strip():
-        sys.exit("leftover: give a reason, e.g. leftover keep %s 'PR #12 still open'" % iid)
+    reason = C.norm_reason(reason)
+    if len(reason) < C.MIN_REASON:
+        sys.exit("leftover: give a reason of at least %d characters, e.g. "
+                 "leftover keep %s 'PR #12 waiting on review'" % (C.MIN_REASON, iid))
     for path in files():
-        if any(r.get("id") == iid for r in items(path)):
-            with open(path, "a") as f:
-                f.write("keep %s %s\n" % (iid, " ".join(reason.split())))
-            print("kept %s (%s)" % (iid, os.path.basename(path)))
-            return
+        with C.locked(path):
+            st = C.read_state(path)
+            rec = st["items"].get(iid)
+            if not rec:
+                continue
+            fname = os.path.basename(path)
+            if st["missing"]:
+                for it in st["items"].values():
+                    C.append(path, it)
+            C.append(path, C.keep_record(fname, iid, reason))
+        session = fname[:-len(".jsonl")]
+        C.log({"session_id": session.split(".")[0], "agent_id": session.split(".", 1)[1] if "." in session else None},
+              "keep", id=iid, kind=rec.get("kind"), what=what(rec), reason=reason)
+        C.inbox_append("Leftovers kept", ["- kept [%s] %s %s (session %s): %s"
+                                          % (iid, rec.get("kind"), what(rec), session, reason)])
+        print("kept %s (%s)" % (iid, fname))
+        return
     sys.exit("leftover: no recorded item %s" % iid)
 
 
@@ -50,13 +73,10 @@ def show(session=None):
         name = os.path.basename(path)
         if session and not name.startswith(session):
             continue
-        kept = set()
-        for line in open(path):
-            if line.startswith("keep "):
-                kept.add(line.split()[1])
-        for r in items(path):
-            what = r.get("path") or r.get("ref") or r.get("project") or r.get("name") or r.get("task_id") or r.get("match")
-            print("%s\t%s\t%s\t%s%s" % (name[:-6], r["id"], r["kind"], what, "\t(kept)" if r["id"] in kept else ""))
+        st = C.read_state(path)
+        for r in st["items"].values():
+            print("%s\t%s\t%s\t%s%s" % (name[:-6], r["id"], r.get("kind"), what(r),
+                                        "\t(kept: %s)" % st["keeps"][r["id"]] if r["id"] in st["keeps"] else ""))
 
 
 def main(argv):

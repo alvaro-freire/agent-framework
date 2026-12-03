@@ -1,7 +1,32 @@
 {
   "internal_repos": ["example-internal-tool", "example-docs-site"],
   "slack_wait": { "keychain_service": "slack-wait-token" },
+  "limits": {
+    "context_k": { "director": 150, "default": 200 },
+    "context_repeat_k": 50,
+    "inflight_max": 6,
+    "inflight_stale_min": 30,
+    "limit_errors": ["rate_limit", "billing_error"]
+  },
   "guards": {
-    "cleanup": { "enforce_from": "2026-12-06", "max_blocks": 2 }
+    "director_guard": {
+      "enforce_from": "2026-12-06",
+      "budget": 3,
+      "hands_on_calls": 15
+    },
+    "prod_guard": {
+      "enforce_from": "2026-12-06",
+      "exec_enforce_from": null,
+      "prod_patterns": ["^gke_example-project_.*_prod-cluster$", "^example-prod-cluster$"],
+      "prod_hosts": ["api.example.com"],
+      "terraform_prod_patterns": ["(^|/)envs/prod(/|$)", "(^|/)example-infra/terraform$"],
+      "terraform_prod_backend_patterns": ["bucket\\s*=\\s*\"example-tf-prod-state\""],
+      "read_only_wrappers": ["prod-ro.sh"]
+    },
+    "cleanup": {
+      "enforce_from": "2026-12-06",
+      "max_blocks": 2,
+      "pr_cache_s": 300
+    }
   }
 }

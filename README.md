@@ -32,7 +32,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
 | `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, `--admin`, merges outside internal repos; denies `git add -A` |
 | `hooks/cleanup.py` | PostToolUse + Stop + SubagentStop: records worktrees, clones, containers, clusters and servers an agent creates; blocks the stop until they're removed or kept with `leftover keep` |
-| `bin/leftover` | `leftover keep <id> <reason>`: keep a recorded item on purpose; `leftover list` |
+| `bin/leftover` | `leftover keep <id> <reason>`: keep a recorded item on purpose (signed, logged to the inbox); `leftover list` |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread |
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
@@ -91,10 +91,30 @@ Private values live outside the repo, in files `.gitignore` already excludes:
 
 `cleanup.py` starts in observe mode too: until `guards.cleanup.enforce_from`
 (default 2026-12-06) it only logs the stops it would block to
-`~/.claude/hook-observe.jsonl`. It blocks at most `guards.cleanup.max_blocks` (2)
-times per session or subagent, then lets the stop through and adds a line under
-"## Leftovers" in `~/.claude/inbox/<date>.md`. It only checks what it recorded,
-never deletes anything, and ignores T3 Code worktrees and main checkouts.
+`~/.claude/hook-observe.jsonl`. Stop fires at the end of every turn, so:
+
+- A worktree whose branch has an open PR is in use and isn't flagged. It's
+  flagged once the PR is merged or closed, or, with no PR, when it's clean and
+  pushed (remove it) or dirty/unpushed (push it, or keep it). PR state comes
+  from `gh pr list`, cached for `guards.cleanup.pr_cache_s` (300) seconds.
+- Processes: only the ones this session started (the pid from `echo $!`, or
+  this session's `CLAUDE_CODE_SESSION_ID` in the process environment plus a start
+  time inside the tool call). It never searches by command line or port. A
+  server it can't tie to the session is logged as `unverified` and never blocks.
+- It blocks at most `guards.cleanup.max_blocks` (2) times per set of unresolved
+  items; the count resets when the set changes. Past the cap the stop goes
+  through and each new unresolved item gets one line under "## Leftovers" in
+  `~/.claude/inbox/<date>.md`.
+- `leftover keep <id> <reason>` needs a reason of 15+ characters. Each keep is
+  signed with a per-install key (`~/.claude/state/leftover.key`), logged to
+  `hook-observe.jsonl` and added under "## Leftovers kept" in the inbox. The hook
+  ignores keep lines it can't verify. Items are also copied to
+  `~/.claude/state/leftovers-index/`, so a deleted state file loses its keeps,
+  not its items.
+- Inbox writes are appends under `flock`; the file is never rewritten.
+
+It only checks what it recorded, never deletes anything, and ignores T3 Code
+worktrees and main checkouts.
 
 Model choices use tier words (top / normal / small). In Claude Code they map to
 the `opus` / `sonnet` / `haiku` aliases; map them to your own gateway aliases if you use one.
