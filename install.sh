@@ -12,8 +12,7 @@
 #
 # It refuses to run from a git worktree (a checkout whose .git is a file):
 # that would point the live hooks at unreviewed code. Install from the main
-# checkout. A person who really means to install a worktree passes
-# --from-worktree; the guards deny that flag to agents (Never tier).
+# checkout after the change is merged.
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"

@@ -21,8 +21,9 @@ scope; the floor for those is server-side (a ruleset with no admin bypass).
                 ~/.claude/settings*.json. Paths compare case-insensitively on
                 macOS. git checkout/stash/reset/restore/apply/am/pull/... inside
                 the install checkout (a separate worktree is fine).
-                `install.sh --from-worktree` (unless HOME= points at a scratch
-                home). A project's
+                `install.sh --from-worktree`, however it is started (`bash -x
+                ./install.sh`), unless HOME= points at a scratch home and
+                CLAUDE_HOME, if set anywhere, points away too. A project's
                 .claude/settings*.json when the change adds disableAllHooks,
                 changes `hooks`, or sets AGENT_FRAMEWORK_* / CLAUDE_*HOOK* env.
     secret      denied from `enforce_from`. A command that reads a secret is
@@ -59,10 +60,17 @@ scope; the floor for those is server-side (a ruleset with no admin bypass).
                 `tee` to the terminal and `md5 -p|-s` print. A secret as an
                 argument (`$(…)`) is fine only for an allow-list of consumers:
                 curl/wget/httpie without -v/--trace/-d/--debug, DB clients, `gh
-                api` (not --verbose), registry logins, `docker run -e X=$(…)`,
+                api` -H values only (not --verbose), registry logins, `docker
+                run -e X=$(…)` whose container command doesn't print X, and
+                credential slots (token in a git remote URL, kubectl --token,
+                argocd login --auth-token, npm config set …_authToken),
                 export/declare, test. A `NAME=$(…)` argument (`awk -v`) is text.
-                Anything else prints or publishes it (gh pr/issue bodies, `git
-                commit -m`, envsubst). After `set -x` / `bash -x` every expansion
+                Anything else prints or publishes it (gh pr/issue bodies, gh api
+                -f/-F/--field values, `git commit -m`, envsubst). `gh api -F
+                k=@<secret file>` / `--input <secret file>` post it. `terraform
+                -var` / `docker build --build-arg` with a secret are denied as
+                storing it (state, image layers). `sed -i` with no print command
+                is an edit, not a read. After `set -x` / `bash -x` every expansion
                 of a secret prints. Piping to `--password-stdin` / `--with-token`
                 and `export $(grep -v '^#' .env | xargs)` are fine.
     prod        denied from `enforce_from` without an approved inbox item:
@@ -71,10 +79,14 @@ scope; the floor for those is server-side (a ruleset with no admin bypass).
                 hosts, and terraform/tofu apply|destroy whose dir, workspace or
                 var-file matches a prod pattern. Other applies are logged only.
                 psql/mysql/mongosh/redis-cli write statements (in args, files,
-                heredocs, or piped in) to a host in `prod_hosts` (or a prod
+                heredocs, or piped in; SQL incl. copy…from, vacuum, reindex,
+                replace/merge into; redis SET/DEL/EXPIRE/RENAME/HSET/FLUSH*…)
+                to a host in `prod_hosts` (or a prod
                 pattern), set by -h/URL/PGHOST=/MYSQL_HOST=/DATABASE_URL=, or
                 through a $PROD_* URL. `cloud-sql-proxy` and `gcloud sql
                 connect` to a prod instance, unless through prod-ro.sh.
+                `gh api` / curl writes to branch protection or rulesets
+                (`…/branches/<b>/protection…`, `…/rulesets…`).
                 A context switched earlier in the command (`kubectl config
                 use-context|set-context --current`, kubectx, kubens, `gcloud
                 container clusters get-credentials`), --kubeconfig,
@@ -621,18 +633,36 @@ def archive_dest(c, cwd):
     return None
 
 
-def fake_home(c):
-    """`HOME=/tmp/fh bash install.sh …`: it links into a scratch home, not the live one."""
-    for k in ("CLAUDE_HOME", "HOME"):
-        v = c.assigns.get(k)
-        if v and not re.fullmatch(r"~/?|\$\{?HOME\}?/?(\.claude/?)?", v):
-            try:
-                if fold(os.path.realpath(os.path.expanduser(v))) not in (fold(os.path.realpath(HOME)),
-                                                                          fold(os.path.realpath(REAL_CLAUDE))):
-                    return True
-            except (OSError, ValueError):
-                continue
-    return False
+def _points_away(v):
+    if not v or "$" in v or "`" in v or re.fullmatch(r"~(/.*)?", v):
+        return False
+    try:
+        r = fold(os.path.realpath(os.path.expanduser(v)))
+    except (OSError, ValueError):
+        return False
+    live = (fold(os.path.realpath(HOME)), fold(os.path.realpath(REAL_CLAUDE)))
+    return r not in live and not r.startswith(live[1] + os.sep)
+
+
+def fake_home(c, shell_vars=None):
+    """`HOME=/tmp/fh bash install.sh …`: it links into a scratch home, not the
+    live one. install.sh uses $CLAUDE_HOME first, then $HOME/.claude, so both
+    must point away: HOME set on the call (or earlier in the line), and
+    CLAUDE_HOME, wherever it is set (the call, the line, or this environment)."""
+    env = dict(shell_vars or {}, **c.assigns)
+    if not _points_away(env.get("HOME")):
+        return False
+    ch = env.get("CLAUDE_HOME", os.environ.get("CLAUDE_HOME"))
+    return ch is None or _points_away(ch)
+
+
+def install_from_worktree(c):
+    """`install.sh --from-worktree` however it is started: `./install.sh`,
+    `bash -x install.sh`, `sh -e ./install.sh`, `env bash …`."""
+    if "--from-worktree" not in c.argv[1:]:
+        return False
+    stop = c.argv.index("--from-worktree")
+    return any(os.path.basename(a) == "install.sh" for a in c.argv[:stop])
 
 
 def self_reason(c, cwd, mention):
@@ -651,7 +681,7 @@ def self_reason(c, cwd, mention):
     unresolved = any("$" in a or "`" in a for a in pos)
     if name == "git":
         return git_reason(c, cwd)
-    if "--from-worktree" in args and any(os.path.basename(a) == "install.sh" for a in c.argv[:2]) and not fake_home(c):
+    if install_from_worktree(c) and not fake_home(c, getattr(c, "line_vars", None)):
         return "install.sh --from-worktree (re-points the live hooks at unreviewed code)"
     if name in ARCHIVERS:
         dest = archive_dest(c, cwd)
@@ -898,6 +928,45 @@ def sed_unsafe(script):
     return False
 
 
+SED_PRINTS = re.compile(r"(?:^|[;\n{}])\s*(?:\d+|\$|/[^/]*/)?(?:,(?:\d+|\$|/[^/]*/))?\s*!?\s*[pPl=](?:\s|;|}|$)")
+
+
+def sed_in_place_quiet(c):
+    """`sed -i` whose script has no p/P/l/= command, no s///p flag and no
+    w/e/r: everything it writes goes back into the file."""
+    if c.name not in ("sed", "gsed") or not in_place(c.name, c.argv[1:]):
+        return False
+    args, scripts, files, i = c.argv[1:], [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-e", "--expression") and i + 1 < len(args):
+            scripts.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("--expression="):
+            scripts.append(a.split("=", 1)[1])
+        elif a in ("-f", "--file"):
+            return False  # script from a file: can't see it
+        elif a == "-i" and i + 1 < len(args) and args[i + 1] == "":
+            i += 1  # BSD `-i ''`
+        elif not a.startswith("-") or a == "-":
+            files.append(a)
+        i += 1
+    if not scripts:
+        if not files:
+            return False
+        scripts, files = files[:1], files[1:]
+    if not files:
+        return False  # no file: it filters stdin to stdout
+    for sc in scripts:
+        if sed_unsafe(sc) or SED_PRINTS.search(sc):
+            return False
+        for m in re.finditer(r"s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1([A-Za-z0-9]*)", sc):
+            if "p" in m.group(2):
+                return False
+    return True
+
+
 def awk_unsafe(prog):
     return bool(re.search(r"\bsystem\s*\(|\bgetline\b|(?<!\|)\|(?!\|)", prog or ""))
 
@@ -937,7 +1006,7 @@ def contained(c):
         return False
     if (c.captured == "assign" and assign_contained(c)) or c.stdout_to():
         return True  # the whole pipeline inside `X=$(…)` ends in the variable
-    if c.captured == "arg" and c.parent is not None and arg_consumer(c.parent):
+    if c.captured == "arg" and c.parent is not None and arg_consumer(c.parent, c):
         return True  # `curl -H "Bearer $(gcloud auth print-access-token)"`
     for p in c.pipe_next:
         if is_sink(p) or p.stdout_to():
@@ -965,7 +1034,7 @@ HTTP_CLIENTS = {"curl", "wget", "http", "https", "xh", "xhs"}
 REGISTRY_LOGIN = {"docker", "podman", "nerdctl", "buildah", "skopeo", "crane", "oras", "helm"}
 
 
-def arg_consumer(parent):
+def arg_consumer(parent, child=None):
     """True when a command given a secret as an argument (`$(…)`) uses it
     without printing or publishing it. An allow-list: HTTP clients without a
     verbose/debug flag, DB clients, `gh api` (not --verbose), registry logins,
@@ -983,13 +1052,89 @@ def arg_consumer(parent):
     if name in HTTP_CLIENTS or name in DB_CLIENTS or name in ("test", "[", "[["):
         return True  # verbose clients are printers (prints_vars, above)
     if name == "gh":
-        return gh_sub(parent.argv)[:1] == ["api"]
+        # gh brings its own auth: the only place a secret belongs is a header
+        # for another API. A secret in -f/-F/--field/--raw-field is posted.
+        return gh_sub(parent.argv)[:1] == ["api"] and subs_in_slots(args, GH_HEADER_SLOT, child)
     if name in REGISTRY_LOGIN:
         pos = shellparse.positional(args, {"-u", "--username", "-p", "--password"})
         if "login" in pos[:3]:
             return True
         return container_env_only(args)
+    return credential_slot(name, args)
+
+
+GH_HEADER_SLOT = ({"-H", "--header"}, re.compile(r"(--header=|-H)\S"))
+CRED_URL = re.compile(r"^[A-Za-z][\w+.-]*://[^/@\s]*(\$\(|`)[^@]*@")
+GIT_URL_SUBS = {"clone", "fetch", "push", "pull", "ls-remote", "submodule"}
+NPM_AUTH_KEY = re.compile(r"_auth(Token)?\b|_password\b|:_auth", re.I)
+
+
+def sub_indices(args):
+    return [i for i, a in enumerate(args) if "$(" in a or "`" in a]
+
+
+def subs_in_slots(args, slot, child=None):
+    """True when every `$(…)` argument (or, given the inner command `child`,
+    every argument holding it) is the value of one of slot's options."""
+    opts, joined = slot
+    subs = sub_indices(args)
+    if child is not None and child.text:
+        mine = [i for i in subs if child.text in args[i]]
+        subs = mine or subs
+    if not subs:
+        return False
+    for i in subs:
+        if joined.match(args[i]) or (i > 0 and args[i - 1] in opts):
+            continue
+        return False
+    return True
+
+
+def credential_slot(name, args):
+    """A secret handed to a credential option that stores or sends it and
+    prints nothing: a token in a git remote URL, `kubectl --token`,
+    `argocd login --auth-token`, `npm config set …:_authToken`."""
+    subs = sub_indices(args)
+    if not subs:
+        return False
+    if name == "git":
+        pos = shellparse.positional(args, {"-C", "-c"})
+        if not (pos[:1] and (pos[0] in GIT_URL_SUBS or pos[:2] in (["remote", "set-url"], ["remote", "add"]))):
+            return False
+        return all(CRED_URL.match(args[i]) for i in subs)
+    if name in ("kubectl", "oc"):
+        return kubectl_verbosity(args) < 6 and subs_in_slots(args, ({"--token"}, re.compile(r"--token=\S")))
+    if name == "argocd" and "login" in args:
+        return subs_in_slots(args, ({"--auth-token", "--password"}, re.compile(r"--(auth-token|password)=\S")))
+    if name in ("npm", "pnpm", "yarn") and args[:2] == ["config", "set"]:
+        return any(NPM_AUTH_KEY.search(a.split("=", 1)[0]) for a in args[2:])
     return False
+
+
+STORE_OPTS = {
+    "terraform": ({"-var", "--var"}, re.compile(r"--?var=")),
+    "tofu": ({"-var", "--var"}, re.compile(r"--?var=")),
+    "terragrunt": ({"-var", "--var"}, re.compile(r"--?var=")),
+    "docker": ({"--build-arg"}, re.compile(r"--build-arg=")),
+    "podman": ({"--build-arg"}, re.compile(r"--build-arg=")),
+    "buildah": ({"--build-arg"}, re.compile(r"--build-arg=")),
+    "nerdctl": ({"--build-arg"}, re.compile(r"--build-arg=")),
+}
+STORE_HINT = (
+    "Never tier: this would store the secret in state or image layers. Use a file "
+    "(-var-file, `docker build --secret`) or an env var (`TF_VAR_name=$(…) terraform …`)."
+)
+
+
+def stores_secret(c):
+    """`terraform -var t=$(…)`, `docker build --build-arg T=$(…)`: the value is
+    not printed, but it lands in plan/state files or the image history."""
+    p = c.parent
+    if c.captured not in ("arg", "assign") or p is None or not p.argv or p.name not in STORE_OPTS:
+        return None
+    if subs_in_slots(p.argv[1:], STORE_OPTS[p.name]):
+        return p.name + (" -var" if p.name not in ("docker", "podman", "buildah", "nerdctl") else " --build-arg")
+    return None
 
 
 def container_env_only(args):
@@ -1001,13 +1146,21 @@ def container_env_only(args):
     subs = [i for i, a in enumerate(args) if "$(" in a or "`" in a]
     if not subs:
         return False
+    names = []
     for i in subs:
         a = args[i]
-        if re.match(r"(--env=|-e)[A-Za-z_]\w*=", a):
-            continue
-        if i > 0 and args[i - 1] in ("-e", "--env") and re.match(r"[A-Za-z_]\w*=", a):
-            continue
-        return False
+        m = re.match(r"(?:--env=|-e)([A-Za-z_]\w*)=", a) or (
+            i > 0 and args[i - 1] in ("-e", "--env") and re.match(r"([A-Za-z_]\w*)=", a))
+        if not m:
+            return False
+        names.append(m.group(1))
+    # the container command must not print it: `… alpine env`, `sh -c 'echo $T'`
+    rest = [a for i, a in enumerate(args) if i not in subs]
+    for a in rest:
+        if re.search(r"(?:^|[\s;&|(/])(?:env|printenv|set)(?:$|[\s;&|)])", a):
+            return False
+        if any(re.search(r"\$\{?" + re.escape(n) + r"\b", a) for n in names):
+            return False
     return True
 
 
@@ -1168,6 +1321,29 @@ def gh_sub(argv):
     return out
 
 
+def gh_api_posts_file(c, cwd, tainted_files=()):
+    """`gh api … -F body=@.env` / `--input .env`: gh reads the file and posts it."""
+    if c.name != "gh" or gh_sub(c.argv)[:1] != ["api"]:
+        return None
+    args, files = c.argv[1:], []
+    for i, a in enumerate(args):
+        val = None
+        if a in ("-F", "--field") and i + 1 < len(args):
+            val = args[i + 1]
+        elif a.startswith("--field=") or (a.startswith("-F") and len(a) > 2):
+            val = a.split("=", 1)[1] if a.startswith("--field=") else a[2:]
+        if val and "=@" in val:
+            files.append(val.split("=@", 1)[1])
+        if a == "--input" and i + 1 < len(args):
+            files.append(args[i + 1])
+        elif a.startswith("--input="):
+            files.append(a.split("=", 1)[1])
+    for f in files:
+        if f and f != "-" and (secret_path(f, cwd) or shellparse.resolve(f, cwd) in tainted_files):
+            return "gh api posting secret file " + os.path.basename(f) + " (it publishes it)"
+    return None
+
+
 def token_printer(c):
     """Commands whose only job is to print a credential."""
     name, args = c.name, c.argv[1:]
@@ -1274,6 +1450,8 @@ def secret_source(c, cwd):
         if TTY.match(pos[-1]) and any(secret_path(f, cwd) for f in pos[:-1]):
             return name + " of a secret file to the terminal"
     if name in FILE_READERS:
+        if sed_in_place_quiet(c):
+            return None  # `sed -i 's/^DEBUG=.*/DEBUG=1/' .env` edits, prints nothing
         if name in ("grep", "egrep", "fgrep", "rg") and (grep_quiet(args) or grep_names_only(args)):
             return None
         if name == "openssl" and not (args[:1] and args[0] in ("rsa", "pkey", "ec", "pkcs8", "pkcs12")
@@ -1555,9 +1733,38 @@ def kube_target(c, args, ctx_flag, cfg, shell_vars, line):
     return False, None
 
 
-SQL_WRITE = re.compile(
-    r"\b(insert|update|delete|drop|alter|truncate|create|grant|revoke|copy|vacuum|reindex"
-    r"|flushall|flushdb|del|hset|set|expire)\b", re.I)
+# One list of write statements for every SQL/Mongo client (DB_WRITE) and for
+# anything sent through a tunnel (SQL_WRITE adds the redis verbs as words).
+# `copy … from` / `\copy … from` load data; `copy … to` is an export (a read).
+DB_WRITE = re.compile(
+    r"\b(insert|update|delete|alter|drop|truncate|create|grant|revoke|vacuum|reindex|cluster|upsert)\b"
+    r"|\\?\bcopy\s+[\w.\"]+(?:\s*\([^)]*\))?\s+from\b|\brefresh\s+materialized\b|\b(replace|merge)\s+into\b|\bload\s+data\b"
+    r"|\.(insert|update|delete|replace)(One|Many)\s*\(|\.drop(Database)?\s*\(|findOneAnd(Update|Delete|Replace)",
+    re.I)
+REDIS_WRITE = {
+    "set", "setex", "setnx", "psetex", "mset", "msetnx", "getset", "getdel", "getex", "append", "setrange",
+    "incr", "incrby", "incrbyfloat", "decr", "decrby", "del", "unlink", "expire", "pexpire", "expireat",
+    "pexpireat", "persist", "rename", "renamenx", "move", "copy", "restore", "migrate", "flushall", "flushdb",
+    "swapdb", "hset", "hsetnx", "hmset", "hdel", "hincrby", "hincrbyfloat", "lpush", "rpush", "lpushx",
+    "rpushx", "lpop", "rpop", "lset", "lrem", "ltrim", "linsert", "lmove", "blmove", "rpoplpush", "brpoplpush",
+    "blpop", "brpop", "lmpop", "blmpop", "sadd", "srem", "spop", "smove", "sinterstore", "sunionstore",
+    "sdiffstore", "zadd", "zrem", "zincrby", "zpopmin", "zpopmax", "bzpopmin", "bzpopmax", "zmpop", "bzmpop",
+    "zremrangebyscore", "zremrangebyrank", "zremrangebylex", "zunionstore", "zinterstore", "zdiffstore",
+    "zrangestore", "xadd", "xdel", "xtrim", "xgroup", "xack", "xclaim", "xautoclaim", "pfadd", "pfmerge",
+    "geoadd", "setbit", "bitop", "bitfield", "eval", "evalsha", "eval_ro", "fcall", "function", "publish",
+    "spublish", "shutdown", "replicaof", "slaveof", "failover", "debug", "module", "bgrewriteaof", "save",
+    "bgsave", "sort",
+}
+REDIS_WRITE_SUB = {"config": {"set", "rewrite", "resetstat"}, "script": {"flush", "load", "kill"},
+                   "acl": {"setuser", "deluser", "load", "save"}, "client": {"kill", "pause", "no-evict"},
+                   "cluster": {"reset", "failover", "forget", "addslots", "delslots", "meet", "setslot",
+                               "flushslots", "replicate"}}
+REDIS_VALUE_OPTS = {"-h", "-p", "-s", "-a", "-u", "-n", "-r", "-i", "-d", "--user", "--pass", "--askpass",
+                    "--cacert", "--cacertdir", "--cert", "--key", "--sni", "--tls-ciphers", "--tls-ciphersuites",
+                    "-e", "--rdb", "--functions-rdb", "--pattern", "--count", "--quoted-pattern", "--memkeys-samples",
+                    "--eval", "--hotkeys", "-t", "--pipe-timeout", "--resp"}
+SQL_WRITE = re.compile(DB_WRITE.pattern + r"|\b(" + "|".join(sorted(REDIS_WRITE | set(REDIS_WRITE_SUB))) + r")\b",
+                       re.I)
 DB_CLIENTS = {"psql", "mysql", "mariadb", "mongosh", "mongo", "redis-cli", "pg_restore", "sqlcmd", "cqlsh"}
 
 
@@ -1593,10 +1800,6 @@ def context_switch(c):
     return False
 
 
-DB_WRITE = re.compile(
-    r"\b(insert|update|delete|alter|drop|truncate|create|grant|revoke)\b"
-    r"|\.(insert|update|delete|replace)(One|Many)\s*\(|\.drop(Database)?\s*\(|findOneAnd(Update|Delete|Replace)",
-    re.I)
 DB_URI = re.compile(r"(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://(?:[^@/\s]*@)?([^:/?\s,]+)", re.I)
 
 
@@ -1636,6 +1839,36 @@ def db_prod_target(c, cfg, shell_vars=None):
     return None
 
 
+def redis_line_write(words):
+    """True when a redis command (its words) writes."""
+    if not words:
+        return False
+    cmd = words[0].lower()
+    if cmd in REDIS_WRITE:
+        return cmd != "sort" or any(w.lower() == "store" for w in words[1:])
+    subs = REDIS_WRITE_SUB.get(cmd)
+    return bool(subs) and len(words) > 1 and words[1].lower() in subs
+
+
+def redis_write(c, texts):
+    """redis-cli: the command in its arguments, or each line fed on stdin."""
+    args = c.argv[1:]
+    if "--pipe" in args or "--eval" in args or any(a.startswith("--eval=") for a in args):
+        return True
+    pos = shellparse.positional(args, REDIS_VALUE_OPTS)
+    if pos:
+        return redis_line_write(pos)
+    for t in texts:
+        for ln in t.splitlines():
+            try:
+                words = shlex.split(ln, comments=False)
+            except ValueError:
+                words = ln.split()
+            if redis_line_write(words):
+                return True
+    return False
+
+
 def db_write(c, cwd, upstream=()):
     """True when a DB client call carries a write statement (args, heredoc,
     here-string, -f file, `<` file, or SQL piped in by echo/printf/cat). An
@@ -1669,6 +1902,8 @@ def db_write(c, cwd, upstream=()):
             return True
     if c.name == "pg_restore":
         return True
+    if c.name == "redis-cli":
+        return redis_write(c, texts[1:])
     return any(DB_WRITE.search(t) for t in texts)
 
 
@@ -1746,6 +1981,10 @@ def prod_reason(c, cfg, cwd, shell_vars, tf, line=None, upstream=()):
     if name == "gcloud":
         hit = next((a for a in args if IAM_WRITE.match(a)), None)
         return ("prod", "gcloud " + hit) if hit else None
+    if name == "gh" or name == "curl":
+        hit = repo_rules_write(c)
+        if hit:
+            return "prod", hit
     if name in ("terraform", "tofu", "terragrunt"):
         chdir = next((a.split("=", 1)[1] for a in args if a.startswith("-chdir=")), None)
         pos = shellparse.positional([a for a in args if not a.startswith("-chdir=")], {"-var-file", "-var", "-target"})
@@ -1785,6 +2024,48 @@ def prod_reason(c, cfg, cwd, shell_vars, tf, line=None, upstream=()):
                 if m and not a.startswith("-") and is_prod_host(m.group(1), cfg):
                     return "prod", "curl " + (method or "POST") + " to " + m.group(1)
         return None
+    return None
+
+
+# Branch protection and rulesets are the server-side floor the merge guards
+# rely on: changing or removing them is an Ask-tier change (inbox token).
+REPO_RULES = re.compile(
+    r"(?:^|/)(repos/[^/\s]+/[^/\s]+/branches/[^/\s]+/protection(?:/[^\s?]*)?"
+    r"|(?:repos/[^/\s]+/[^/\s]+|orgs/[^/\s]+|enterprises/[^/\s]+)/rulesets(?:/[^\s?]*)?)(?:\?|$)")
+
+
+def repo_rules_write(c):
+    """`gh api -X DELETE repos/o/r/branches/main/protection`, PATCH/DELETE on
+    rulesets, or the same through curl to api.github.com."""
+    args = c.argv[1:]
+    if c.name == "gh":
+        if gh_sub(c.argv)[:1] != ["api"]:
+            return None
+        method = ""
+        for i, a in enumerate(args):
+            if a in ("-X", "--method") and i + 1 < len(args):
+                method = args[i + 1]
+            elif a.startswith("--method="):
+                method = a.split("=", 1)[1]
+            elif a.startswith("-X") and len(a) > 2:
+                method = a[2:]
+        fields = any(re.match(r"-[fF]$|-[fF].|--(raw-)?field\b|--input\b", a) for a in args)
+        method = method.upper() or ("POST" if fields else "GET")
+        endpoints = shellparse.positional(args, {"-X", "--method", "-H", "--header", "-f", "-F", "--field",
+                                                 "--raw-field", "--input", "-q", "--jq", "-t", "--template",
+                                                 "--hostname", "-p", "--preview", "--cache"})
+    else:
+        method = (shellparse.opt(args, "-X", "--request") or "").upper()
+        data = any(re.match(r"-(d|F|T)$|--(data|json|form|upload-file)", a) for a in args)
+        method = method or ("POST" if data else "GET")
+        endpoints = [re.sub(r"^https?://api\.github\.com/", "", a) for a in args if "api.github.com/" in a]
+    if method in ("GET", "HEAD"):
+        return None
+    for e in endpoints:
+        m = REPO_RULES.search(e.strip("/"))
+        if m:
+            return c.name + " " + method + " " + m.group(1) + (
+                " (branch protection and rulesets are repo settings: Ask tier)")
     return None
 
 
@@ -2073,10 +2354,15 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
         fed_secret = any(id(u) in secret_flow for u in upstream.get(id(c), []))
         seg_text = " ".join([c.text] + c.argv + [t for _o, _f, t in c.redirects]
                             + [u.text for u in upstream.get(id(c), [])])
+        c.line_vars = shell_vars
         reason = self_reason(c, cwd, mentions_guard(seg_text)) or project_settings_bash(
             c, cwd, command, upstream.get(id(c), []))
         if reason:
             found.append(("self", reason))
+            continue
+        posted = gh_api_posts_file(c, cwd, tainted_files)
+        if posted:
+            found.append(("secret", posted))
             continue
         src = secret_source(c, cwd)
         if src:
@@ -2088,7 +2374,11 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
             elif out_file:
                 tainted_files.add(out_file)
             elif not contained(c):
-                found.append(("secret", src))
+                stored = stores_secret(c)
+                if stored:
+                    found.append(("store", src + " passed to " + stored))
+                else:
+                    found.append(("secret", src))
                 continue
             if xtrace and c.captured in ("assign", "arg"):
                 found.append(("secret", src + " under set -x (xtrace prints the expanded value)"))
@@ -2135,7 +2425,7 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
                 for f in srcs:
                     tainted_files.discard(shellparse.resolve(f, cwd), tree=True)
             continue
-        elif tainted_files and c.name in SHOWERS and reads_tainted(c, cwd, tainted_files):
+        elif tainted_files and c.name in SHOWERS and reads_tainted(c, cwd, tainted_files) and not sed_in_place_quiet(c):
             if not contained(c):
                 found.append(("secret", c.name + " of a file holding a secret (copied or written earlier)"))
                 continue
@@ -2291,7 +2581,7 @@ def decide(data, cfg, findings):
     for kind, reason in findings:
         if kind == "self":
             on = True
-        elif kind in ("secret", "prod"):
+        elif kind in ("secret", "store", "prod"):
             on = gates.setdefault("main", gate(cfg, "enforce_from", DEFAULT_ENFORCE_FROM, data))
         elif kind == "prod-exec":
             on = gates.setdefault("exec", gate(cfg, "exec_enforce_from", None, data))
@@ -2309,6 +2599,8 @@ def decide(data, cfg, findings):
         hint = SELF_HINT
     elif "secret" in kinds:
         hint = "Never tier: this prints a secret. " + SECRET_HINT
+    elif "store" in kinds:
+        hint = STORE_HINT
     elif kinds == {"prod-exec"}:
         hint = EXEC_HINT
     else:

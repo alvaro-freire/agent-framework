@@ -52,8 +52,10 @@ cd ~/dev/agent-framework
 
 Run it from the main checkout. From a git worktree it refuses (that would point
 the live hooks at unreviewed code). A person who means it passes
-`--from-worktree`; `prod-guard` denies that flag to agents (Never tier) unless
-`HOME=`/`CLAUDE_HOME=` points the install at a scratch home.
+`--from-worktree`; `prod-guard` denies that flag to agents (Never tier), however
+the script is started (`bash -x ./install.sh`, `sh -e …`), unless `HOME=` points
+the install at a scratch home and `CLAUDE_HOME` (on the call, earlier in the
+line or in the environment), if set, points away from the live `~/.claude` too.
 
 `install.sh` symlinks `skills/*`, `hooks/*` and `bin/*` into `~/.claude`, and the
 repo itself to `~/.claude/agent-framework`. Anything it replaces goes to
@@ -131,7 +133,13 @@ from a terminal (`git pull` there is denied to agents; worktrees are fine).
 The guard hooks use the `*` matcher on purpose: every tool whose input has a
 `command` string is checked like Bash (in Claude Code 2.1.335 that is Bash,
 Monitor and PowerShell, plus any MCP tool with a `command` field), so a new
-shell-running tool can't skip them. Env
+shell-running tool can't skip them.
+
+Branch protection and rulesets are the server-side floor the merge rules rely
+on, so changing them is Ask tier: a `gh api` (or curl to api.github.com) write
+(`-X DELETE|PUT|PATCH|POST`, or fields) to `repos/<o>/<r>/branches/<b>/protection…`
+or `repos|orgs/…/rulesets…` needs `PROD_WRITE_OK=inbox/<date>.md#<id>`, like a
+prod write. Reads stay free. Env
 overrides of the config, state and inbox paths (`AGENT_FRAMEWORK_*`) are
 honoured only when they point inside `~/.claude`.
 
@@ -172,12 +180,23 @@ scope on purpose (each was a reviewer payload):
   is taken as the agent narrowing to non-secret lines.
 - **A secret passed as an argument** (`$(gh auth token)`) is fine only for a
   short list of consumers that use it without echoing it: curl/wget/httpie
-  without a verbose or debug flag, DB clients, `gh api`, registry logins,
-  `docker|podman run|create|exec -e NAME=$(…)`, `export`/`declare` and `test`. Anything else that gets it as text prints or
-  publishes it (`gh pr comment --body`, `git commit -m`, envsubst, `kubectl
-  create secret --from-literal=…`; use `--from-file` or stdin there). A `gh api
-  -f field=$(…)` is trusted as a consumer; the API call decides where it lands.
-  `set -x` (or `bash -x`) makes every later expansion a print.
+  without a verbose or debug flag, DB clients, `gh api` **headers only**
+  (`-H "X: $(…)"`), registry logins, `docker|podman run|create|exec -e
+  NAME=$(…)` when the container command doesn't print it (`env`, `printenv`,
+  `set` or `$NAME` in it is a print), credential slots (a token in a git remote
+  URL for clone/fetch/push/`remote set-url`, `kubectl --token`, `argocd login
+  --auth-token|--password`, `npm config set …:_authToken`),
+  `export`/`declare` and `test`. Anything else that gets it as text prints or
+  publishes it (`gh pr comment --body`, `git commit -m`, `gh api -f|-F|--field|
+  --raw-field body=$(…)`, envsubst, `kubectl create secret --from-literal=…`;
+  use `--from-file` or stdin there). `gh api -F k=@<secret file>` and `--input
+  <secret file>` (or a copy that holds a secret) post the file and are denied.
+  `terraform -var k=$(…)` and `docker build --build-arg K=$(…)` are denied with
+  their own reason: they store the value in plan/state files or image layers
+  (use `-var-file`, `TF_VAR_k=…`, or `docker build --secret`).
+  `set -x` (or `bash -x`) makes every later expansion a print. A `sed -i` edit
+  of `.env` without a `p`/`l`/`=` command, `s///p` or `w` prints nothing and is
+  allowed.
 - **`helm get manifest`** is allowed: it is the normal way to debug a release.
   Secret manifests in it are base64, not hidden; `helm get values|all` is denied.
 - **Copies across sessions**: a file that got a secret (`cp .env /tmp/e`,
@@ -198,10 +217,16 @@ scope on purpose (each was a reviewer payload):
   update, send) are outside these guards; they belong to the inbox rules in
   `policies/autonomy.md`. Only GitHub merges and protected-branch pushes are
   checked. A k8s or database MCP server would need its own rules.
-- **DB writes**: a psql/mysql/mongosh write counts as prod only when the host is
+- **DB writes**: a psql/mysql/mongosh/redis-cli write counts as prod only when the host is
   in `prod_hosts` (or matches a prod pattern), set by `-h`, a URL, `host=`,
   `PGHOST=`/`MYSQL_HOST=`/`DATABASE_URL=` in the same command, or the URL comes
-  from a `$PROD_*` variable. SQL piped in by echo/printf/cat/heredoc is read;
+  from a `$PROD_*` variable (`REDIS_HOST=`/`REDIS_URL=` and `redis://` for
+  redis-cli). Writes are insert/update/delete/alter/drop/truncate/create/grant/
+  revoke, `copy|\copy … from`, vacuum/reindex/cluster, `refresh materialized
+  view`, `replace|merge into`, `load data`, the mongo write methods, and for
+  redis-cli its write commands (SET, DEL, UNLINK, EXPIRE, RENAME, HSET,
+  FLUSHALL, FLUSHDB, list/set/zset/stream writes, EVAL, `CONFIG SET`, `--pipe`,
+  …). `copy (select …) to` is an export and stays a read. SQL piped in by echo/printf/cat/heredoc is read;
   SQL from any other producer counts as a write. A prod host reached through an
   alias, a variable exported in an earlier call, or a local
   `~/.pg_service.conf` entry is not seen. `cloud-sql-proxy` / `gcloud sql
