@@ -1,3 +1,4 @@
 *.local.*
 !templates/*.local.example.*
 .DS_Store
+__pycache__/

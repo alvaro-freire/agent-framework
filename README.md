@@ -1,7 +1,7 @@
 # agent-framework
 
 A small personal framework for working with Claude Code agents: a handful of
-skills, two hooks, a Slack wait script and a trust policy. It is a reference I
+skills, a few hooks, a Slack wait script and a trust policy. It is a reference I
 keep improving, not a product. Take what is useful.
 
 ## Principles
@@ -30,7 +30,11 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/review-panel` | one or three read-only reviewers, JSON verdicts, one triaged list |
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
-| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, `--admin`, merges outside internal repos; denies `git add -A` |
+| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push (also through MCP file tools), merges outside internal repos; denies `git add -A`, `--admin` on `gh pr merge`/`gh api`, `gh alias set/import`, API merges and PR-merge MCP tools |
+| `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, and commands that print secrets or tokens |
+| `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations |
+| `hooks/lib/shellparse.py` | shared, quote-aware parsing of Bash commands for the guards (not linked into `~/.claude`) |
+| `skills/hands-on` | `/hands-on`: the user grants a director session 15 own-work calls |
 | `hooks/cleanup.py` | PreToolUse + PostToolUse + Stop + SubagentStop: records worktrees, clones, containers, clusters and servers an agent creates; blocks the stop until they're removed or kept with `leftover keep` |
 | `bin/leftover` | `leftover keep <id> <reason>`: keep a recorded item on purpose (signed, logged to the inbox); `leftover list` |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
@@ -52,29 +56,49 @@ cd ~/dev/agent-framework
 ./install.sh
 ```
 
+Run it from the main checkout. From a git worktree it refuses (that would point
+the live hooks at unreviewed code). A person who means it passes
+`--from-worktree`; `prod-guard` denies that flag to agents (Never tier), however
+the script is started (`bash -x ./install.sh`, `sh -e …`), unless `HOME=` points
+the install at a scratch home and `CLAUDE_HOME` (on the call, earlier in the
+line or in the environment), if set, points away from the live `~/.claude` too.
+
 `install.sh` symlinks `skills/*`, `hooks/*`, `bin/*` and `agents/*.md` into `~/.claude`, and the
 repo itself to `~/.claude/agent-framework`. Anything it replaces goes to
 `~/.claude/backup-<date>/`. It never touches `*.local.*` files and is idempotent.
 
-Then register the hooks in `~/.claude/settings.json`:
+Then register the hooks in `~/.claude/settings.json`. The `permissions.deny`
+entry is a second floor under guard-git for the GitHub MCP server's merge tool
+(add one per merge-capable MCP server you use):
 
 ```json
 {
+  "permissions": {
+    "deny": ["mcp__github__merge_pull_request"]
+  },
   "hooks": {
     "PreToolUse": [
+      { "matcher": "*",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/guard-git.py\"", "timeout": 5 }] },
+      { "matcher": "*",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/prod-guard.py\"", "timeout": 5 }] },
+      { "matcher": "*",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] },
       { "matcher": "Bash",
-        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/guard-git.py\"", "timeout": 5 },
-                  { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 5 }] }
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 5 }] }
     ],
     "PostToolUse": [
       { "matcher": "*",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 },
                   { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] },
+      { "matcher": "Agent|Task|SendMessage|mcp__t3-code__.*",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] },
       { "matcher": "Bash",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 10 }] }
     ],
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 },
+                                     { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
     "StopFailure": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
     "SessionEnd": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
     "SubagentStart": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
@@ -118,6 +142,135 @@ Private values live outside the repo, in files `.gitignore` already excludes:
   from `templates/projects.local.example.md`.
 - `~/.claude/CLAUDE.md`: paste `policies/autonomy.md` and
   `templates/CLAUDE.snippet.md`, then fill in the placeholders.
+
+New blocking hooks start in observe mode: until `guards.<hook>.enforce_from`
+(a date in `agent-framework.local.json`) they only append what they would deny
+to `~/.claude/hook-observe.jsonl`. A malformed date keeps observing and logs a
+warning. Read that log before the date and tune the patterns. `prod-guard`
+reads `guards.prod_guard.prod_patterns`, `prod_hosts`,
+`non_prod_namespace_patterns`, `terraform_prod_patterns`,
+`terraform_prod_backend_patterns` and `read_only_wrappers`; put your real prod
+context names there. By default a name is prod only when "prod" is its first or
+last part (`shop-prod`, `prod-cluster`, not `shop-prod-dev`). `kubectl exec` in
+prod is logged only until you set `exec_enforce_from`.
+
+Some rules ignore dates and are always on (Never tier): `guard-git` denies a
+`gh pr merge` or `gh api` command that mentions `--admin` (PR and issue text in
+`--body`/`--title` is data), `gh alias set|import`, API merges (`pulls/<n>/merge`,
+`repos/<o>/<r>/merges`, writes to `git/refs/heads/main|master|develop`) and PR-merge MCP
+tools (`mcp__github__merge_pull_request` and alike); `prod-guard` denies
+`install.sh --from-worktree`, and agent writes (including links, `sed -i`, `plutil`,
+archive extraction and git checkouts) to `~/.claude/state/director/`,
+`agent-framework.local.json`, `~/.claude/hooks/` and `~/.claude/bin/` (and the
+files their links point to), the install checkout's `hooks/` and `bin/`, and
+`~/.claude/settings*.json`, and any change to a project's
+`.claude/settings*.json` that adds `disableAllHooks`, changes `hooks` or sets
+`AGENT_FRAMEWORK_*` / `CLAUDE_*HOOK*` env. Once `prod-guard` is registered,
+edit those files yourself, outside an agent, and update the install checkout
+from a terminal (`git pull` there is denied to agents; worktrees are fine).
+
+The guard hooks use the `*` matcher on purpose: every tool whose input has a
+`command` string is checked like Bash (in Claude Code 2.1.335 that is Bash,
+Monitor and PowerShell, plus any MCP tool with a `command` field), so a new
+shell-running tool can't skip them.
+
+Branch protection and rulesets are the server-side floor the merge rules rely
+on, so changing them is Ask tier: a `gh api` (or curl to api.github.com) write
+(`-X DELETE|PUT|PATCH|POST`, or fields) to `repos/<o>/<r>/branches/<b>/protection…`
+or `repos|orgs/…/rulesets…` needs `PROD_WRITE_OK=inbox/<date>.md#<id>`, like a
+prod write. Reads stay free. Env
+overrides of the config, state and inbox paths (`AGENT_FRAMEWORK_*`) are
+honoured only when they point inside `~/.claude`.
+
+## Threat model and known limits
+
+The guards stop **mistakes by well-meaning agents**: the commands an agent
+plausibly types. They are not a sandbox against a model that deliberately
+obfuscates. The floor for that is server-side: a GitHub ruleset with no admin
+bypass, so `--admin` can't merge whatever the client does. These are out of
+scope on purpose (each was a reviewer payload):
+
+- **Shell quoting and expansion tricks** that build `gh`, `--admin` or a path at
+  run time: `--admi$'n'`, `--adm${X:-i}n`, `--adm$(printf i)n`, `g[h]`,
+  `$(echo g)h`, `x=g; ${x}h`, a base64-decoded flag, `cat $(echo .env)`,
+  `gh api …/pulls/1/merg$'e'`.
+- **Flags read from files**: `gh pr merge 1 $(cat /tmp/flag)`,
+  `xargs gh pr merge 1 < /tmp/flag`, `gh api …/pulls/1/$(cat /tmp/m)`.
+- **GraphQL queries read from files**: `gh api graphql -F query=@/tmp/q.graphql`.
+- **Scripts written and then run**: `cat > m.sh <<EOF … EOF; bash m.sh`, any
+  script file, `osascript -e 'do shell script …'`, an interpreter building a
+  guard path from pieces at run time. Only inline code with the path in a
+  string literal is checked.
+- **Hard links made earlier** (outside the command): writes are compared by
+  path, not inode. Making a link to or onto a guard file is denied.
+- **Git plumbing pointed at the checkout** (`GIT_DIR=…`, `--git-dir`), and
+  project settings changed by a sync script or by checking out a branch.
+- **In-pod single variables**: `kubectl exec … -- sh -c 'echo $X'` or
+  `print(os.environ["X"])` print one variable; only whole-environment dumps are
+  denied, because naming a non-secret variable is normal work.
+- **Context names aliased in a kubeconfig**, `gcloud … delete`, and writes to
+  prod hosts through wget/httpie/python (only curl is parsed).
+- **The REPL tool** (JavaScript that calls other tools) is not enabled in
+  Claude Code 2.1.335; if it ships, its inner calls need checking.
+- **Filtered dumps**: `env | grep AWS` or `docker compose config | grep url`
+  are allowed. A grep that looks for token/key/secret/pass/auth is a print,
+  unless a later stage keeps names or counts only (`cut -d= -f1`,
+  `sed 's/=.*//'`, `awk -F= '{print $1}'`, `grep -c|-l`, `wc`); any other grep
+  is taken as the agent narrowing to non-secret lines.
+- **A secret passed as an argument** (`$(gh auth token)`) is fine only for a
+  short list of consumers that use it without echoing it: curl/wget/httpie
+  without a verbose or debug flag, DB clients, `gh api` **headers only**
+  (`-H "X: $(…)"`), registry logins, `docker|podman run|create|exec -e
+  NAME=$(…)` when the container command doesn't print it (`env`, `printenv`,
+  `set` or `$NAME` in it is a print), credential slots (a token in a git remote
+  URL for clone/fetch/push/`remote set-url`, `kubectl --token`, `argocd login
+  --auth-token|--password`, `npm config set …:_authToken`),
+  `export`/`declare` and `test`. Anything else that gets it as text prints or
+  publishes it (`gh pr comment --body`, `git commit -m`, `gh api -f|-F|--field|
+  --raw-field body=$(…)`, envsubst, `kubectl create secret --from-literal=…`;
+  use `--from-file` or stdin there). `gh api -F k=@<secret file>` and `--input
+  <secret file>` (or a copy that holds a secret) post the file and are denied.
+  `terraform -var k=$(…)` and `docker build --build-arg K=$(…)` are denied with
+  their own reason: they store the value in plan/state files or image layers
+  (use `-var-file`, `TF_VAR_k=…`, or `docker build --secret`).
+  `set -x` (or `bash -x`) makes every later expansion a print. A `sed -i` edit
+  of `.env` without a `p`/`l`/`=` command, `s///p` or `w` prints nothing and is
+  allowed.
+- **`helm get manifest`** is allowed: it is the normal way to debug a release.
+  Secret manifests in it are base64, not hidden; `helm get values|all` is denied.
+- **Copies across sessions**: a file that got a secret (`cp .env /tmp/e`,
+  `kubectl get secret … > /tmp/s`, `--out-file=`) is remembered for the session
+  that wrote it (`~/.claude/state/prod-guard/`, the newest 500 paths, files
+  pruned after 7 days), not for others. Overwriting it with `>` or deleting it
+  clears it; `>>` keeps it. A secret written by a program the hook doesn't
+  follow (a script, an editor) is not tracked.
+- **Variables named for what they hold**: `echo $GH_TOKEN` is denied by name: the
+  last `_` part is TOKEN, SECRET, PASSWORD, PASS or KEY, or the whole name is
+  TOKEN, SECRET or PASSWORD. Names that end in what they aren't
+  (`*_PATH`, `*_FILE`, `*_URL`, `*_ID`, `*_CREDENTIALS`) pass, and so does a
+  `for X in a b` loop variable. `echo $CREDS`, `$GH_PAT` or a secret in an
+  innocently named variable that wasn't read in the same command is not caught.
+- **The `Read` tool** on `.env` or a key file is not checked by these hooks; use
+  `permissions.deny` entries such as `Read(**/.env)` if you need that floor.
+- **Other MCP servers that write**: CRM, mail, chat or Drive tools (create,
+  update, send) are outside these guards; they belong to the inbox rules in
+  `policies/autonomy.md`. Only GitHub merges and protected-branch pushes are
+  checked. A k8s or database MCP server would need its own rules.
+- **DB writes**: a psql/mysql/mongosh/redis-cli write counts as prod only when the host is
+  in `prod_hosts` (or matches a prod pattern), set by `-h`, a URL, `host=`,
+  `PGHOST=`/`MYSQL_HOST=`/`DATABASE_URL=` in the same command, or the URL comes
+  from a `$PROD_*` variable (`REDIS_HOST=`/`REDIS_URL=` and `redis://` for
+  redis-cli). Writes are insert/update/delete/alter/drop/truncate/create/grant/
+  revoke, `copy|\copy … from`, vacuum/reindex/cluster, `refresh materialized
+  view`, `replace|merge into`, `load data`, the mongo write methods, and for
+  redis-cli its write commands (SET, DEL, UNLINK, EXPIRE, RENAME, HSET,
+  FLUSHALL, FLUSHDB, list/set/zset/stream writes, EVAL, `CONFIG SET`, `--pipe`,
+  …). `copy (select …) to` is an export and stays a read. SQL piped in by echo/printf/cat/heredoc is read;
+  SQL from any other producer counts as a write. A prod host reached through an
+  alias, a variable exported in an earlier call, or a local
+  `~/.pg_service.conf` entry is not seen. `cloud-sql-proxy` / `gcloud sql
+  connect` to a prod-named instance is Ask tier unless the command goes through
+  `prod-ro.sh`.
 
 `cleanup.py` starts in observe mode too: until `guards.cleanup.enforce_from`
 (default 2026-12-06) it only logs the stops it would block to
@@ -167,6 +320,8 @@ Check a hook by feeding it the JSON Claude Code would send:
 echo '{"tool_name":"Bash","tool_input":{"command":"git add -A"},"cwd":"'"$PWD"'"}' \
   | python3 hooks/guard-git.py
 ```
+
+Run the hook tests with `python3 -m unittest discover -s tests -v`.
 
 ## License
 

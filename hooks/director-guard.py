@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""Director guard: a director session delegates instead of doing the work.
+
+Register on UserPromptSubmit, on PreToolUse with matcher "*", and on
+PostToolUse with matcher "Agent|Task|SendMessage|mcp__t3-code__.*".
+
+A session becomes a director when the user types /direct or /resume-project
+as the prompt itself (UserPromptSubmit; relayed T3 messages and injected
+prompts don't count, as for /hands-on) or the model calls the Skill tool with
+one of them (PreToolUse). The marker is ~/.claude/state/director/<session_id>
+with no extension (JSON inside); limits.py reads that exact path
+(AGENT_FRAMEWORK_STATE overrides ~/.claude/state when it points inside
+~/.claude). prod-guard denies any agent
+write to that directory (Never tier).
+
+Only the main thread is checked: hook input that carries `agent_id` (present
+only inside a subagent) is skipped. Children started through T3
+`delegate_task` are separate sessions with no marker.
+
+Every tool call in a director session is one of three kinds:
+
+    delegate  Agent/Task, SendMessage, T3 delegate_task / thread send/launch /
+              create_threads. Free; resets the own-work counter on PostToolUse,
+              that is, only once the delegation succeeded.
+    free      bookkeeping: gh pr|issue|run view/list/checks/status, gh search,
+              git status/log/branch/fetch, ls, wc, date; Read/Write/Edit under
+              ~/.claude/{inbox,spend,research,reports} or a project memory
+              dir (not ~/.claude/state); Slack and Artifact reads; other T3 tools
+              except preview/device; ToolSearch, Skill, TodoWrite,
+              AskUserQuestion, waits. Every tool with a `command` (Bash,
+              Monitor, PowerShell) is classified like Bash; ~/.claude/bin
+              scripts are not free. A Bash line is free only when every
+              command in it is: the cwd never makes a command free, and a pipe
+              filter must be on an allowlist (never awk with system/|/getline,
+              sed with e/w, or xargs).
+    own work  everything else (repo Read/Grep/Edit, kubectl, gh pr diff/merge,
+              preview tools, ...).
+
+The budget is `budget` own-work calls since the last delegation (default 3).
+The next one would be denied with a pointer to delegate. Typing /hands-on
+grants `hands_on_calls` (default 15) more, logged.
+
+Rollout: until `guards.director_guard.enforce_from` (a date in
+~/.claude/agent-framework.local.json) it only logs would-deny events to
+~/.claude/hook-observe.jsonl. A malformed date observes and logs a warning.
+The counter is updated under fcntl.flock, so parallel calls can't overrun it.
+Fails open: any error allows the call.
+"""
+
+import datetime
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+try:
+    import shellparse
+except Exception:
+    shellparse = None  # every Bash call then counts as own work
+
+HOME = os.path.expanduser("~")
+CLAUDE = os.path.join(HOME, ".claude")
+
+
+def _env_path(var, default):
+    """Env overrides are honoured only inside ~/.claude (a project's settings
+    `env` must not point the guard at an agent-owned file)."""
+    v = os.environ.get(var)
+    if not v:
+        return default
+    try:
+        rp = os.path.realpath(os.path.expanduser(v)).lower()
+        ok = rp.startswith(os.path.realpath(CLAUDE).lower() + os.sep)
+    except (OSError, ValueError):
+        ok = False
+    return v if ok else default
+
+
+CONFIG = _env_path("AGENT_FRAMEWORK_CONFIG", os.path.join(CLAUDE, "agent-framework.local.json"))
+STATE = os.path.join(_env_path("AGENT_FRAMEWORK_STATE", os.path.join(CLAUDE, "state")), "director")
+OBSERVE_LOG = os.environ.get("AGENT_FRAMEWORK_OBSERVE_LOG", os.path.join(CLAUDE, "hook-observe.jsonl"))
+DEFAULT_ENFORCE_FROM = "2026-12-06"
+DIRECTOR_SKILLS = {"direct", "resume-project"}
+MARKER_MAX_AGE = 7 * 86400
+
+# Only the prompt itself: `/direct …` as its first line, or the slash-command
+# tags Claude Code writes for it. A line further down (a brief, a quote) is not.
+def _command(names):
+    return re.compile(
+        r"^\s*(?:/(?:%s)\b|(?:<command-message>[^<]*</command-message>\s*)?"
+        r"<command-name>/?(?:%s)</command-name>)" % (names, names)
+    )
+
+
+START = _command("direct|resume-project")
+HANDS_ON = _command("hands-on")
+MENTION_START = re.compile(r"(^|\n)\s*/(direct|resume-project)\b|<command-name>/?(direct|resume-project)<")
+MENTION_HANDS_ON = re.compile(r"(^|\n)\s*/hands-on\b|<command-name>/?hands-on<")
+SAFE_ID = re.compile(r"[^A-Za-z0-9_.-]")  # the same as limits.py
+INJECTED = {"system", "loop_wakeup", "schedule_wakeup", "poll_event"}
+RELAYED = re.compile(r"^\s*\[T3 Code: the agent", re.I)
+
+DELEGATE_TOOLS = {"Agent", "Task", "SendMessage"}
+DELEGATE_T3 = re.compile(r"^mcp__t3-code__(delegate_task|t3_thread_send|t3_thread_launch|create_threads)$")
+OWN_T3 = re.compile(r"^mcp__t3-code__(preview_|device_)")
+FREE_TOOLS = {
+    "ToolSearch", "Skill", "TodoWrite", "AskUserQuestion", "ListAgents", "TaskOutput",
+    "TaskStop", "ScheduleWakeup", "CronCreate", "CronList", "CronDelete",
+    "EnterPlanMode", "ExitPlanMode", "ArtifactComments",
+}
+FREE_MCP = re.compile(
+    r"^mcp__.*[Ss]lack.*__slack_(read|search|send|schedule|add_reaction|get)"
+)
+FILE_TOOLS = {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep"}
+FREE_DIRS = [os.path.join(CLAUDE, d) for d in ("inbox", "spend", "research", "reports")]
+# The session's own scratchpad and background-task output: briefs, worker reports.
+SCRATCH_DIR = re.compile(r"^/(private/)?tmp/claude-\d+/[^/]+/[^/]+/(scratchpad|tasks)(/|$)")
+MEMORY_DIR = re.compile(re.escape(os.path.join(CLAUDE, "projects")) + r"/[^/]+/memory(/|$)")
+FREE_BASH = re.compile(
+    r"^(gh (pr|issue|run) (view|list|checks|status)\b"
+    r"|gh search\b"
+    r"|git (-C \S+ )?(status|log|branch|fetch|worktree list)\b"
+    r"|(ls|wc|date|pwd|echo|printf|true|sleep|mkdir -p)\b"
+    r"|grep -n '\^## '"
+    r")"
+)
+# Commands that are free when every file they touch is in a free dir.
+FREE_FILE_CMDS = {
+    "cat", "head", "tail", "sed", "grep", "egrep", "awk", "jq", "tee", "cp", "mv", "rm",
+    "sort", "uniq", "cut", "tr", "column", "wc", "nl", "touch", "mkdir",
+}
+# Pure filters, free on the output of a free command.
+FREE_FILTERS = {
+    "head", "tail", "grep", "egrep", "fgrep", "wc", "sort", "uniq", "cut", "tr", "column",
+    "nl", "jq", "sed", "awk", "cat", "tee", "rev", "fold", "base64",
+}
+# The first argument is a pattern or program, not a file.
+PATTERN_FIRST = {"grep", "egrep", "fgrep", "sed", "awk", "jq"}
+# Flags that take a value, per command (number of values).
+VALUE_FLAGS = {
+    "grep": {"-A": 1, "-B": 1, "-C": 1, "-m": 1, "-e": 1, "-f": 1, "--max-count": 1},
+    "egrep": {"-A": 1, "-B": 1, "-C": 1, "-m": 1, "-e": 1, "-f": 1},
+    "sed": {"-e": 1, "-f": 1},
+    "awk": {"-F": 1, "-v": 1, "-f": 1},
+    "jq": {"--arg": 2, "--argjson": 2, "--slurpfile": 2, "--rawfile": 2, "-f": 1, "--indent": 1},
+    "head": {"-n": 1, "-c": 1},
+    "tail": {"-n": 1, "-c": 1},
+    "cut": {"-d": 1, "-f": 1, "-c": 1, "-b": 1},
+    "sort": {"-k": 1, "-t": 1, "-o": 1},
+    "column": {"-t": 0, "-s": 1, "-c": 1},
+    "tr": {},
+    "nl": {"-w": 1, "-s": 1},
+    "cp": {"-t": 1},
+    "mv": {"-t": 1},
+}
+
+DENY_MSG = (
+    "Director: put this in a worker brief (small tier for live checks) instead of "
+    "doing it here. Free: gh view/checks, inbox, memory, research files. "
+    "The user can type /hands-on for {n} more calls."
+)
+
+
+# ---------------------------------------------------------------- config/state
+
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            cfg = (json.load(f).get("guards") or {}).get("director_guard") or {}
+            return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def enforcing(cfg, today=None, data=None):
+    today = today or datetime.date.today()
+    raw = str(cfg.get("enforce_from") or DEFAULT_ENFORCE_FROM)
+    try:
+        return today >= datetime.date.fromisoformat(raw)
+    except ValueError:  # not Never tier: an unreadable date keeps observing
+        log(data or {}, "config-warning", key="enforce_from", value=raw[:40],
+            effect="observe (malformed date)")
+        return False
+
+
+def marker_path(session_id):
+    safe = SAFE_ID.sub("_", str(session_id))[:120]
+    if safe in ("", ".", ".."):
+        safe = "_" + safe
+    return os.path.join(STATE, safe)
+
+
+class locked:
+    """Serialise read-modify-write of markers across parallel hook processes."""
+
+    def __enter__(self):
+        os.makedirs(STATE, exist_ok=True)
+        self.f = open(os.path.join(STATE, ".lock"), "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        finally:
+            self.f.close()
+
+
+def load_state(session_id):
+    try:
+        with open(marker_path(session_id)) as f:
+            st = json.load(f)
+            return st if isinstance(st, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_state(session_id, st):
+    os.makedirs(STATE, exist_ok=True)
+    path = marker_path(session_id)
+    tmp = os.path.join(STATE, ".tmp.%d" % os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, path)
+
+
+def prune_markers(now=None):
+    now = now or time.time()
+    try:
+        for name in os.listdir(STATE):
+            if name.startswith("."):
+                continue
+            p = os.path.join(STATE, name)
+            if now - os.path.getmtime(p) > MARKER_MAX_AGE:
+                os.remove(p)
+    except OSError:
+        pass
+
+
+def start_director(session_id, how):
+    st = load_state(session_id) or {
+        "since": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "own": 0,
+        "hands_on": 0,
+        "started_by": how,
+    }
+    save_state(session_id, st)
+    prune_markers()
+    return st
+
+
+def log(data, event, **extra):
+    rec = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "hook": "director-guard",
+        "event": event,
+        "session": data.get("session_id"),
+        "cwd": data.get("cwd"),
+    }
+    rec.update(extra)
+    try:
+        os.makedirs(os.path.dirname(OBSERVE_LOG), exist_ok=True)
+        with open(OBSERVE_LOG, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- classifier
+
+
+def free_path(path):
+    if not path:
+        return False
+    p = os.path.realpath(os.path.expanduser(str(path)))
+    for d in FREE_DIRS:
+        d = os.path.realpath(d)
+        if p == d or p.startswith(d + os.sep):
+            return True
+    return bool(MEMORY_DIR.search(p) or SCRATCH_DIR.search(p))
+
+
+def free_path_word(word, cwd):
+    if word in ("/dev/null", "/dev/stdout", "/dev/stderr") or word.startswith("&") or re.fullmatch(r"\d+", word):
+        return True
+    return free_path(shellparse.resolve(word, cwd))
+
+
+def awk_unsafe(prog):
+    return bool(re.search(r"\bsystem\s*\(|\bgetline\b|(?<!\|)\|(?!\|)", prog or ""))
+
+
+def sed_unsafe(script):
+    if re.search(r"(?:^|[;\n{}])\s*(?:\d+|\$|/[^/]*/)?\s*[ewWrR](?:\s|$)", script):
+        return True
+    for m in re.finditer(r"s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1([A-Za-z0-9]*)", script):
+        if set(m.group(2)) & set("ewW"):
+            return True
+    return False
+
+
+def file_args(c):
+    """(pattern/program, files) for a FREE_FILE_CMDS command."""
+    args, files, program, i = c.argv[1:], [], None, 0
+    explicit = any(a in ("-e", "-f", "--regexp", "--file") for a in args)
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            files.extend(args[i + 1 :])
+            break
+        if a == "-i" and c.name == "sed" and i + 1 < len(args) and args[i + 1] == "":
+            i += 2  # BSD `sed -i ''`: the empty suffix is not the script
+            continue
+        if a.startswith("-") and len(a) > 1:
+            n = VALUE_FLAGS.get(c.name, {}).get(a)
+            if n:
+                if a in ("-e", "-f") and c.name in ("sed", "awk", "grep", "egrep"):
+                    if a == "-e":
+                        program = (program or "") + "\n" + (args[i + 1] if i + 1 < len(args) else "")
+                if a == "-f" and c.name in ("sed", "awk", "jq", "grep", "egrep"):
+                    files.append(args[i + 1] if i + 1 < len(args) else "")
+                if a == "-o" and c.name == "sort":
+                    files.append(args[i + 1] if i + 1 < len(args) else "")
+                i += 1 + n
+                continue
+            i += 1
+            continue
+        if c.name in PATTERN_FIRST and program is None and not explicit:
+            program = a
+        else:
+            files.append(a)
+        i += 1
+    return program or "", files
+
+
+def free_command(c, cwd):
+    """True when one simple command is bookkeeping."""
+    for op, _fd, t in c.redirects:
+        if op in ("<<", "<<-", "<<<"):
+            continue
+        if not free_path_word(t, cwd):
+            return False  # writes or reads a non-free file
+    if not c.argv:
+        return True
+    if "xargs" in c.via or c.name == "xargs":
+        return False
+    line = " ".join(c.argv)
+    if FREE_BASH.match(line):
+        return True
+    if re.match(r"^(sleep|true|false|test|\[)\b", line):
+        return True
+    if c.name not in FREE_FILE_CMDS:
+        return False
+    program, files = file_args(c)
+    if c.name in ("awk",) and awk_unsafe(program):
+        return False
+    if c.name == "sed" and sed_unsafe(program):
+        return False
+    if files:
+        return all(free_path_word(f, cwd) for f in files)
+    if c.piped_in:
+        return c.name in FREE_FILTERS
+    return any(op in (">", ">>") for op, _fd, _t in c.redirects)  # `cat >> inbox <<EOF`
+
+
+def free_bash(command, cwd=None):
+    """True when every simple command in the line is bookkeeping. The cwd
+    never makes a command free; it only resolves relative paths."""
+    if shellparse is None:
+        return False
+    cwd = cwd or "/"
+    try:
+        cmds = shellparse.all_commands(command)
+    except ValueError:
+        return False
+    for c in cmds:
+        if c.argv and c.name == "cd":
+            cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
+            continue
+        if not free_command(c, cwd):
+            return False
+    return True
+
+
+def classify(tool, inp, cwd=None):
+    """'delegate' | 'free' | 'own'."""
+    inp = inp if isinstance(inp, dict) else {}
+    if tool in DELEGATE_TOOLS or DELEGATE_T3.match(tool):
+        return "delegate"
+    if tool.startswith("mcp__t3-code__"):
+        return "own" if OWN_T3.match(tool) else "free"
+    if (tool in FREE_TOOLS and not isinstance(inp.get("command"), str)) or FREE_MCP.match(tool):
+        return "free"
+    if tool == "Artifact":
+        return "free" if inp.get("action") in ("read", "list", "open", "quickstart") else "own"
+    if tool in FILE_TOOLS:
+        path = inp.get("file_path") or inp.get("notebook_path") or inp.get("path")
+        return "free" if free_path(path) else "own"
+    if isinstance(inp.get("command"), str):  # Bash, Monitor, PowerShell, any shell runner
+        return "free" if free_bash(inp.get("command") or "", cwd) else "own"
+    return "own"
+
+
+# ---------------------------------------------------------------- events
+
+
+def typed_by_user(data, prompt):
+    return not RELAYED.search(prompt) and data.get("source") not in INJECTED
+
+
+def on_prompt(data, cfg):
+    sid = data.get("session_id")
+    prompt = data.get("prompt") or ""
+    user = typed_by_user(data, prompt)
+    if START.search(prompt) and user:
+        with locked():
+            start_director(sid, "prompt")
+        log(data, "director-start", how="prompt")
+    elif MENTION_START.search(prompt):
+        log(data, "director-start-refused", why="not the user's own prompt line")
+    if HANDS_ON.search(prompt) and user:
+        with locked():
+            st = load_state(sid)
+            if st is None:
+                return
+            st["hands_on"] = int(cfg.get("hands_on_calls", 15))
+            save_state(sid, st)
+        log(data, "hands-on", calls=st["hands_on"])
+    elif MENTION_HANDS_ON.search(prompt):
+        log(data, "hands-on-refused", why="not typed by the user")
+
+
+def failed(response):
+    """True when a PostToolUse tool_response still reports an error."""
+    if isinstance(response, dict):
+        if response.get("is_error") or response.get("isError") or response.get("error"):
+            return True
+        status = str(response.get("status") or "").lower()
+        return status in ("error", "failed", "failure")
+    if isinstance(response, str):
+        return response.lstrip().startswith(("Error", "<tool_use_error>"))
+    return False
+
+
+def on_post(data, cfg):
+    """A delegation that succeeded resets the own-work counter."""
+    sid = data.get("session_id")
+    tool = data.get("tool_name") or ""
+    if classify(tool, data.get("tool_input") or {}) != "delegate" or failed(data.get("tool_response")):
+        return
+    with locked():
+        st = load_state(sid)
+        if st is not None and st.get("own"):
+            st["own"] = 0
+            save_state(sid, st)
+
+
+def on_tool(data, cfg):
+    sid = data.get("session_id")
+    tool = data.get("tool_name") or ""
+    inp = data.get("tool_input") or {}
+    if tool == "Skill" and isinstance(inp, dict) and str(inp.get("skill", "")).split(":")[-1] in DIRECTOR_SKILLS:
+        with locked():
+            start_director(sid, "skill")
+        log(data, "director-start", how="skill")
+        return None
+    if not os.path.exists(marker_path(sid)):
+        return None
+    kind = classify(tool, inp, data.get("cwd"))
+    if kind in ("free", "delegate"):  # a delegation resets on PostToolUse
+        return None
+    enforced = enforcing(cfg, data=data)
+    with locked():
+        st = load_state(sid)
+        if st is None:
+            return None
+        return count_own(data, cfg, st, sid, tool, inp, enforced)
+
+
+def count_own(data, cfg, st, sid, tool, inp, enforced):
+    budget = int(cfg.get("budget", 3))
+    if st.get("hands_on", 0) > 0:
+        st["hands_on"] -= 1
+        save_state(sid, st)
+        log(data, "hands-on-call", tool=tool, left=st["hands_on"])
+        return None
+    if st.get("own", 0) < budget:
+        st["own"] = st.get("own", 0) + 1
+        save_state(sid, st)
+        return None
+    what = (inp.get("command") or inp.get("file_path") or "") if isinstance(inp, dict) else ""
+    if enforced:
+        log(data, "would-deny", tool=tool, what=str(what)[:300], enforced=True)
+        return DENY_MSG.format(n=int(cfg.get("hands_on_calls", 15)))
+    st["own"] = st.get("own", 0) + 1
+    save_state(sid, st)
+    log(data, "would-deny", tool=tool, what=str(what)[:300], own=st["own"], enforced=False)
+    return None
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+        if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):
+            return
+        cfg = load_config()
+        if cfg.get("enabled") is False:
+            return
+        event = data.get("hook_event_name")
+        if event == "UserPromptSubmit":
+            on_prompt(data, cfg)
+            return
+        if event == "PostToolUse":
+            on_post(data, cfg)
+            return
+        if event != "PreToolUse":
+            return
+        reason = on_tool(data, cfg)
+    except Exception:
+        return
+    if reason:
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }}) + "\n")
+
+
+if __name__ == "__main__":
+    main()
