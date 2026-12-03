@@ -29,7 +29,7 @@ Every tool call in a director session is one of three kinds:
               except preview/device; ToolSearch, Skill, TodoWrite,
               AskUserQuestion, waits. Every tool with a `command` (Bash,
               Monitor, PowerShell) is classified like Bash; ~/.claude/bin
-              scripts are not free. A Bash line is free only when every
+              scripts are not free, except ~/.claude/bin/slack-wait.sh. A Bash line is free only when every
               command in it is: the cwd never makes a command free, and a pipe
               filter must be on an allowlist (never awk with system/|/getline,
               sed with e/w, or xargs).
@@ -125,6 +125,7 @@ FREE_BASH = re.compile(
     r"|git (-C \S+ )?(status|log|branch|fetch|worktree list)\b"
     r"|(ls|wc|date|pwd|echo|printf|true|sleep|mkdir -p)\b"
     r"|grep -n '\^## '"
+    r"|(~|\$HOME|" + re.escape(HOME) + r")/\.claude/bin/slack-wait\.sh(\s|$)"
     r")"
 )
 # Commands that are free when every file they touch is in a free dir.

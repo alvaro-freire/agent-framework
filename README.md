@@ -161,7 +161,7 @@ Some rules ignore dates and are always on (Never tier): `guard-git` denies a
 tools (`mcp__github__merge_pull_request` and alike); `prod-guard` denies
 `install.sh --from-worktree`, and agent writes (including links, `sed -i`, `plutil`,
 archive extraction and git checkouts) to `~/.claude/state/director/`,
-`agent-framework.local.json`, `~/.claude/hooks/` and `~/.claude/bin/` (and the
+`~/.claude/state/leftovers/`, `agent-framework.local.json`, `~/.claude/hooks/` and `~/.claude/bin/` (and the
 files their links point to), the install checkout's `hooks/` and `bin/`, and
 `~/.claude/settings*.json`, and any change to a project's
 `.claude/settings*.json` that adds `disableAllHooks`, changes `hooks` or sets

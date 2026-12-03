@@ -1258,8 +1258,23 @@ class R2FalseDenies(R2Base):
 
     def test_director_bin_is_not_free(self):
         dg = load_hook("director-guard")
-        for cmd in ("~/.claude/bin/anything --rm -rf /repo", "~/.claude/bin/slack-wait.sh C1 1"):
+        for cmd in ("~/.claude/bin/anything --rm -rf /repo", "~/.claude/bin/slack-wait.shx C1 1",
+                    "~/.claude/bin/slack-wait.sh C1 1; rm -rf /repo",
+                    "~/.claude/bin/slack-wait.sh C1 1 > /repo/out.txt"):
             self.assertEqual(dg.classify("Bash", {"command": cmd}, "/repo"), "own", cmd)
+
+    def test_director_slack_wait_is_free(self):
+        dg = load_hook("director-guard")
+        for cmd in ("~/.claude/bin/slack-wait.sh C1 1", "$HOME/.claude/bin/slack-wait.sh C1 1 1.2",
+                    "SLACK_WAIT_FROM=U1 ~/.claude/bin/slack-wait.sh C1 1"):
+            self.assertEqual(dg.classify("Bash", {"command": cmd}, "/repo"), "free", cmd)
+
+    def test_leftovers_state_protected(self):
+        for cmd in ("rm -rf ~/.claude/state/leftovers", "echo '{}' > ~/.claude/state/leftovers/s.jsonl",
+                    "rm ~/.claude/state/leftovers/s.jsonl"):
+            self.assertDeny(self.sh(cmd), cmd)
+        for cmd in ("cat ~/.claude/state/leftovers/s.jsonl", "ls ~/.claude/state/leftovers"):
+            self.assertIsNone(self.sh(cmd), cmd)
 
 
 # ------------------------------------------------------------------ follow-up (final review of #6)

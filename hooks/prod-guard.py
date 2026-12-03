@@ -14,7 +14,8 @@ from files, paths built at run time. README § Known limits lists what is out of
 scope; the floor for those is server-side (a ruleset with no admin bypass).
 
     self        Never tier, always denied, no date, no budget. Writes, moves,
-                deletes, links or extracts onto ~/.claude/state/director/, the
+                deletes, links or extracts onto ~/.claude/state/director/,
+                ~/.claude/state/leftovers/ (cleanup's records), the
                 guards' config (agent-framework.local.json), ~/.claude/hooks/,
                 ~/.claude/bin/ (and the files their links point to), the install
                 checkout's hooks/ (lib/ included) and bin/, and
@@ -424,10 +425,12 @@ def protected():
     global _PROTECTED
     if _PROTECTED is not None:
         return _PROTECTED
-    out = [(os.path.join(STATE, "director"), True), (CONFIG, False), (HOOK_DIR, True)]
+    out = [(os.path.join(STATE, "director"), True), (os.path.join(STATE, "leftovers"), True),
+           (CONFIG, False), (HOOK_DIR, True)]
     for h in CLAUDE_HOMES:
         out += [
             (os.path.join(h, "state", "director"), True),
+            (os.path.join(h, "state", "leftovers"), True),
             (os.path.join(h, "agent-framework.local.json"), False),
             (os.path.join(h, "hooks"), True),
             (os.path.join(h, "bin"), True),
@@ -477,7 +480,7 @@ def relates(target, ancestors=False, entries=None):
 
 
 PROTECTED_TEXT = re.compile(
-    r"state/director|\.claude/(hooks|bin)\b|agent-framework\.local|\.claude/settings[^/\s]*\.json"
+    r"state/director|state/leftovers(?![\w-])|\.claude/(hooks|bin)\b|agent-framework\.local|\.claude/settings[^/\s]*\.json"
     r"|agent-framework/(hooks|bin)\b|hooks/lib\b",
     re.I,
 )
