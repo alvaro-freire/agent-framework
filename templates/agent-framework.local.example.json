@@ -1,4 +1,7 @@
 {
   "internal_repos": ["example-internal-tool", "example-docs-site"],
-  "slack_wait": { "keychain_service": "slack-wait-token" }
+  "slack_wait": { "keychain_service": "slack-wait-token" },
+  "guards": {
+    "cleanup": { "enforce_from": "2026-12-06", "max_blocks": 2 }
+  }
 }

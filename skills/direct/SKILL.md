@@ -16,3 +16,4 @@ When a choice turns out wrong (model, chunk size, brief), correct it and save th
 Review each PR separately with the `review-panel` skill: one reviewer by default, a panel on risky PRs.
 A new commit voids the verdicts. After two fix rounds, stop and escalate.
 Finish with a check of the whole result against the spec.
+Before you report, remove what you created (worktrees, clones, containers, servers); the cleanup hook will block otherwise. Put the same line in every worker brief.

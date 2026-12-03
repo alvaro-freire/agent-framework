@@ -31,6 +31,8 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
 | `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push, `--admin`, merges outside internal repos; denies `git add -A` |
+| `hooks/cleanup.py` | PostToolUse + Stop + SubagentStop: records worktrees, clones, containers, clusters and servers an agent creates; blocks the stop until they're removed or kept with `leftover keep` |
+| `bin/leftover` | `leftover keep <id> <reason>`: keep a recorded item on purpose; `leftover list` |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread |
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
@@ -61,7 +63,15 @@ Then register the hooks in `~/.claude/settings.json`:
     ],
     "PostToolUse": [
       { "matcher": "*",
-        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 }] }
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/action-log.py\"", "timeout": 5 }] },
+      { "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 30 }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 30 }] }
     ]
   }
 }
@@ -78,6 +88,13 @@ Private values live outside the repo, in files `.gitignore` already excludes:
   from `templates/projects.local.example.md`.
 - `~/.claude/CLAUDE.md`: paste `policies/autonomy.md` and
   `templates/CLAUDE.snippet.md`, then fill in the placeholders.
+
+`cleanup.py` starts in observe mode too: until `guards.cleanup.enforce_from`
+(default 2026-12-06) it only logs the stops it would block to
+`~/.claude/hook-observe.jsonl`. It blocks at most `guards.cleanup.max_blocks` (2)
+times per session or subagent, then lets the stop through and adds a line under
+"## Leftovers" in `~/.claude/inbox/<date>.md`. It only checks what it recorded,
+never deletes anything, and ignores T3 Code worktrees and main checkouts.
 
 Model choices use tier words (top / normal / small). In Claude Code they map to
 the `opus` / `sonnet` / `haiku` aliases; map them to your own gateway aliases if you use one.
