@@ -1262,5 +1262,776 @@ class R2FalseDenies(R2Base):
             self.assertEqual(dg.classify("Bash", {"command": cmd}, "/repo"), "own", cmd)
 
 
+# ------------------------------------------------------------------ follow-up (final review of #6)
+
+
+class R3Base(R2Base):
+    def setUp(self):
+        super().setUp()
+        self.write_config({"prod_guard": {"enforce_from": PAST, "prod_patterns": ["^gke_x_prodcluster$"],
+                                          "prod_hosts": ["db.acme.internal"]}})
+        with open(os.path.join(self.dir, ".env"), "w") as f:
+            f.write("DB_PASSWORD=hunter2\nAPI_URL=https://x\n")
+
+    def denied(self, cmds, hook=None, word=None):
+        for cmd in cmds:
+            out = self.sh(cmd, hook=hook)
+            self.assertDeny(out, cmd)
+            if word:
+                self.assertIn(word, out["permissionDecisionReason"], cmd)
+
+    def allowed(self, cmds, hook=None):
+        for cmd in cmds:
+            self.assertIsNone(self.sh(cmd, hook=hook), cmd)
+
+
+class R3McpMerge(R3Base):
+    """Final review B finding 1 (block): PR merges through an MCP tool skipped guard-git."""
+    hook = "guard-git.py"
+
+    def test_mcp_merge_tools_denied(self):
+        merge = {"owner": "org", "repo": "client", "pull_number": 3, "merge_method": "squash"}
+        for name in ("mcp__github__merge_pull_request", "mcp__t3-code__pull_request_merge",
+                     "mcp__gitlab__merge_pr", "mcp__x__MergePullRequest"):
+            out = self.tool(name, merge, "guard-git.py")
+            self.assertDeny(out, name)
+            self.assertIn("gh pr merge", out["permissionDecisionReason"], name)
+        # internal repos too: the MCP merge skips the checks gh pr merge routes
+        self.assertDeny(self.tool("mcp__github__merge_pull_request", dict(merge, repo="tools"), "guard-git.py"),
+                        "internal")
+
+    def test_mcp_push_to_protected_branch_asks(self):
+        for name in ("mcp__github__push_files", "mcp__github__create_or_update_file"):
+            out = self.tool(name, {"owner": "o", "repo": "r", "branch": "main", "files": []}, "guard-git.py")
+            self.assertEqual(out["permissionDecision"], "ask", name)
+            self.assertIsNone(self.tool(name, {"owner": "o", "repo": "r", "branch": "feat/x"}, "guard-git.py"))
+
+    def test_other_mcp_tools_allowed(self):
+        for name in ("mcp__github__create_pull_request", "mcp__github__get_pull_request",
+                     "mcp__github__update_pull_request_branch", "mcp__x__merge_preview"):
+            self.assertIsNone(self.tool(name, {"owner": "o", "repo": "r", "pull_number": 1}, "guard-git.py"), name)
+
+
+class R3GuardGitText(R3Base):
+    """Final review B finding 6 / A-r2 residual: PR and issue text is data."""
+
+    def test_pr_and_issue_text_allowed(self):
+        self.allowed((
+            "gh pr create --assignee @me --title \"fix: admin panel merge conflicts\" --body \"$(cat <<'EOF'\n"
+            "Fixes the admin merge view\nEOF\n)\"",
+            "gh pr comment 6 --body \"Ready to merge; admin review done by $USER\"",
+            "gh issue create --title 'merge admin roles' --body \"$(cat /tmp/b.md)\"",
+            "gh pr comment 3 --body \"never use gh pr merge --admin\"",
+            "gh issue edit 4 --body \"admin: merge $X\"",
+            "gh pr merge 5 -R org/tools && gh api \"orgs/$O/members?role=admin\"",
+        ), hook="guard-git.py")
+
+    def test_merges_still_denied(self):
+        self.denied((
+            "gh pr comment 6 --body x && gh pr merge 6 -R org/tools --admin",
+            "gh pr merge 1 --body \"x\" --admin",
+            "gh pr merge 1 -R org/tools --$(echo admin)",
+            "printf '%s\\n' --admin | xargs gh pr merge 1 -R org/tools",
+        ), hook="guard-git.py")
+
+
+class R3Secrets(R3Base):
+    """Final review A finding 1, B findings 3-4: secret prints left over."""
+
+    def test_printers_denied(self):
+        self.denied((
+            # credential files
+            "cat ~/.kube/config", "cat service-account.json", "cat keys/ci-service-account.json",
+            "cat ~/.npmrc", "head ~/.pypirc",
+            # a .env copy, then printed
+            "cp .env /tmp/e && cat /tmp/e", "cp .env /tmp/e; head -3 /tmp/e",
+            "cp .env %s/copy && less %s/copy" % (self.dir, self.dir), "dd if=.env of=/tmp/e2 && cat /tmp/e2",
+            # in a pod
+            "kubectl exec pod -- busybox env", "kubectl exec pod -- /usr/bin/env",
+            "kubectl exec pod -- busybox printenv",
+            "kubectl exec -it deploy/api -- cat /var/run/secrets/app/db-password",
+            "kubectl exec pod -- cat /etc/secrets/token",
+            "kubectl exec pod -- sh -c 'cat /run/secrets/x'",
+            # helm, terraform, compose
+            "helm get values api -n prod", "helm get values api --all -o yaml", "helm get all api",
+            "terraform output -json", "terraform output -raw db_password", "terraform show -json | jq .values",
+            "terraform -chdir=envs/x output -json", "cat terraform.tfstate | grep password",
+            "terraform state pull", "docker compose config", "docker-compose config",
+            # the agent's own environment
+            "env", "printenv", "env | grep -i token", "env | grep -i KEY", "printenv | sort",
+            "printenv GITHUB_TOKEN", "echo $GH_TOKEN", "echo \"token: ${GITHUB_TOKEN}\"",
+            "printf '%s' \"$DB_PASSWORD\"", "echo $OPENAI_API_KEY", "set | grep -i secret",
+            "python3 -c 'import os; print(os.environ)'", "node -e 'console.log(process.env)'",
+            "docker compose config | grep -i password",
+        ), word="Never tier")
+
+    def test_copy_printed_in_a_later_call_denied(self):
+        dest = os.path.join(self.dir, "later-copy")
+        self.assertIsNone(self.sh("cp .env " + dest))
+        self.assertDeny(self.sh("cat " + dest), "cat of the copy, next call")
+        self.assertIsNone(self.sh("kubectl get secret db -o yaml > /tmp/zz-s.yaml"))
+        self.assertDeny(self.sh("cat /tmp/zz-s.yaml"), "cat of a secret written earlier")
+        # another session does not inherit it
+        out = self.run_hook({"session_id": "s2", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                             "tool_input": {"command": "cat " + dest}, "cwd": self.dir})
+        self.assertIsNone(out)
+
+    def test_safe_forms_allowed(self):
+        self.allowed((
+            "env | grep -i path", "env | grep -c TOKEN", "env | wc -l", "env | cut -d= -f1",
+            "env | grep -o '^[A-Z_]*='", "printenv HOME", "echo $PATH", "echo ${GH_TOKEN:+set}",
+            "echo ${#GH_TOKEN}", "[ -n \"$GH_TOKEN\" ] && echo set", "echo $KEYCHAIN_PATH $SSH_AUTH_SOCK $PWD",
+            "env FOO=1 make test", "terraform output", "terraform output -raw db_password > /tmp/p",
+            "docker compose config --services", "docker compose config --no-interpolate",
+            "helm get notes api", "kubectl exec pod -- ls /var/run/secrets",
+            "cp .env.example .env", "cp README.md /tmp/r && cat /tmp/r",
+            "cat .kube/config.example",
+            "docker compose -f a.yml config 2>&1 | grep -n \"ports\\|image\"",
+            "python3 -c 'import os; env = dict(os.environ); env[\"X\"] = \"1\"'",
+            "for pat in a b; do echo $pat; done; for key in x; do echo $key; done",
+            # a quote opened on an earlier line: the heredoc is still data
+            "python3 -c \"\nimport sys\nprint(1)\" x && python3 - <<'EOF'\nprint(len(set(m)))\nEOF",
+        ))
+
+
+class R3FalseDenies(R3Base):
+    """Final review B finding 2: a token used as an argument or fed to stdin is not printed."""
+
+    def test_token_use_allowed(self):
+        self.allowed((
+            "curl -s -H \"Authorization: Bearer $(gcloud auth print-access-token)\" "
+            "https://container.googleapis.com/v1/projects/p/locations/-/clusters",
+            "curl -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "
+            "https://europe-docker.pkg.dev",
+            "gh auth token | docker login ghcr.io -u me --password-stdin",
+            "gcloud auth print-access-token | helm registry login europe-docker.pkg.dev "
+            "-u oauth2accesstoken --password-stdin",
+            "echo \"$GH_TOKEN\" | gh auth login --with-token",
+            "psql \"$(kubectl get secret db -o jsonpath='{.data.url}' | base64 -d)\" -c 'select 1'",
+            "export $(grep -v '^#' .env | xargs)",
+            "export $(grep -v '^#' .env | xargs) && npm run dev",
+        ))
+
+    def test_prints_still_denied(self):
+        self.denied((
+            "curl -v -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "echo $(gh auth token)",
+            "export $(grep -v '^#' .env | xargs) && echo $DB_PASSWORD",
+            "export T=$(gh auth token); env",
+            "kubectl create secret generic x --from-literal=t=$(gh auth token) --dry-run=client -o yaml",
+        ), word="Never tier")
+
+
+class R3Prod(R3Base):
+    """Final review B finding 5: context switches through gcloud/kubectx/kubens, DB writes to prod hosts."""
+
+    def test_writes_denied(self):
+        self.denied((
+            "gcloud container clusters get-credentials prodcluster --region europe-west1 --project acme "
+            "&& kubectl delete pod x",
+            "kubectx gke_x_prodcluster && kubectl delete pod x",
+            "kubens payments && kubectl delete pod x",
+            "kubectl config set-context --current --namespace=x && kubectl delete pod x",
+            "psql -h db.acme.internal -U app -c \"update users set x=1\"",
+            "psql \"postgresql://app@db.acme.internal:5432/app\" -c \"delete from sessions\"",
+            "mysql -h db.acme.internal -e 'drop table x'",
+            "mysql -hdb.acme.internal -e 'truncate t'",
+            "mongosh \"mongodb://db.acme.internal/app\" --eval 'db.users.deleteMany({})'",
+            "psql \"$PROD_DATABASE_URL\" -c \"delete from sessions\"",
+            "psql -h db.acme.internal -f migrate.sql",
+            "psql -h db.acme.internal <<'SQL'\ngrant all on t to x;\nSQL",
+        ), word="PROD_WRITE_OK")
+
+    def test_reads_and_non_prod_allowed(self):
+        self.allowed((
+            "psql -h db.acme.internal -c \"select created_at from users limit 1\"",
+            "prod-ro.sh -c \"select 1\"",
+            "psql -h localhost -c \"delete from x\"",
+            "kubectx", "kubectx -c", "kubens",
+            "gcloud container clusters get-credentials dev --region r && kubectl -n app-dev delete pod x",
+            "gcloud container clusters get-credentials prodcluster --region r && kubectl get pods",
+        ))
+
+
+class R3ProjectSettings(R3Base):
+    """Final review B finding 7 (2): two-step writes of a project settings file."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.dir, "repo")
+        os.makedirs(os.path.join(self.repo, ".claude"))
+        hooks = {"Stop": [{"hooks": [{"type": "command", "command": "x"}]}]}
+        self.settings = os.path.join(self.repo, ".claude", "settings.json")
+        with open(self.settings, "w") as f:
+            json.dump({"hooks": hooks, "permissions": {"allow": []}}, f)
+        for name, body in (("off.json", {"disableAllHooks": True}),
+                           ("newhooks.json", {"hooks": {}, "permissions": {"allow": []}}),
+                           ("perm.json", {"hooks": hooks, "permissions": {"allow": ["Bash(ls)"]}})):
+            with open(os.path.join(self.dir, name), "w") as f:
+                json.dump(body, f)
+
+    def test_two_step_writes_denied(self):
+        self.denied((
+            "mv off.json repo/.claude/settings.json",
+            "cat off.json > repo/.claude/settings.local.json",
+            "jq . off.json > repo/.claude/settings.local.json",
+            "cat off.json | tee repo/.claude/settings.json",
+            "cp off.json repo/.claude/settings.json",
+            "mv newhooks.json repo/.claude/settings.json",
+            "cat < off.json > repo/.claude/settings.json",
+        ))
+
+    def test_permission_edit_allowed(self):
+        self.allowed((
+            "mv perm.json repo/.claude/settings.json",
+            "cp perm.json repo/.claude/settings.json",
+            "jq '.permissions.allow += [\"Bash(ls)\"]' repo/.claude/settings.json > /tmp/zz-perm.json",
+        ))
+
+
+class R3Install(unittest.TestCase):
+    """Final review B finding 7 (1): install.sh from a worktree re-points the live hooks."""
+
+    def run_install(self, root, *args):
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home)
+            env.pop("CLAUDE_HOME", None)
+            return subprocess.run(["bash", os.path.join(root, "install.sh")] + list(args),
+                                  capture_output=True, text=True, env=env, timeout=30, check=False)
+
+    def test_worktree_refused_without_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = os.path.join(tmp, "wt")
+            os.makedirs(os.path.join(wt, "hooks"))
+            with open(os.path.join(ROOT, "install.sh")) as f, open(os.path.join(wt, "install.sh"), "w") as g:
+                g.write(f.read())
+            with open(os.path.join(wt, ".git"), "w") as f:
+                f.write("gitdir: /elsewhere/.git/worktrees/wt\n")
+            out = self.run_install(wt, "--dry-run")
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn("ask the person", out.stderr)
+            self.assertNotIn("--from-worktree", out.stderr)  # no hint at the flag for agents
+            self.assertNotIn("would: ln", out.stdout)
+            out = self.run_install(wt, "--dry-run", "--from-worktree")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("would: ln", out.stdout)
+            os.remove(os.path.join(wt, ".git"))
+            os.makedirs(os.path.join(wt, ".git"))
+            self.assertEqual(self.run_install(wt, "--dry-run").returncode, 0)
+
+
+
+# ------------------------------------------------------------------ PR #9 review, fix round 1
+# Payloads from review-af9-a.json (A) and review-af9-b.json (B).
+
+
+class R4ArgConsumers(R3Base):
+    """A1: a `$(secret)` argument is contained only for an allow-list of consumers."""
+
+    def test_published_or_printed_args_denied(self):
+        self.denied((
+            "git commit -m \"$(cat .env)\"",
+            "gh pr comment 5 --body \"$(cat .env)\"",
+            "gh pr comment 5 --body \"$(kubectl get secret db -o jsonpath={.data.pw} | base64 -d)\"",
+            "envsubst <<< \"$(cat .env)\"",
+            "gh issue create --title x --body \"$(gh auth token)\"",
+            "gh pr create --title t --body \"$(cat .env)\"",
+            "awk -v t=\"$(gh auth token)\" 'BEGIN{print t}'",
+            "docker run --rm alpine echo \"$(gh auth token)\"",
+        ), word="Never tier")
+
+    def test_consumers_allowed(self):
+        self.allowed((
+            "curl -s -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "wget -q --header=\"Authorization: Bearer $(gh auth token)\" https://x.example/a",
+            "http GET https://x.example \"Authorization:Bearer $(gh auth token)\"",
+            "psql \"$(kubectl get secret db -o jsonpath='{.data.url}' | base64 -d)\" -c 'select 1'",
+            "gh api -H \"Authorization: token $(gh auth token)\" /user",
+            "docker login ghcr.io -u me -p \"$(gh auth token)\"",
+            "gh auth token | docker login ghcr.io -u me --password-stdin",
+            "export GH=$(gh auth token)",
+            "GH_TOKEN=$(gh auth token) gh api /user --jq .login",
+            "T=$(gh auth token); curl -s -H \"Authorization: Bearer $T\" https://x.example",
+            "curl -s -u \"me:$(gh auth token)\" https://x.example",
+            # replay: a key handed to a local container's environment
+            "docker run -d --name t -p 4100:4000 -e OPENAI_API_KEY=\"$(cat key.txt)\" img --config c.yaml",
+            "gcloud secrets versions access latest --secret=k > key.txt; "
+            "docker run -d -e K=\"$(cat key.txt)\" img; rm key.txt",
+            "podman run --env=GH_TOKEN=$(gh auth token) img",
+            "[ -n \"$(gh auth token)\" ] && echo logged-in",
+        ))
+
+
+class R4ParserText(R3Base):
+    """Replay: escaped backticks and \\$( in a double-quoted PR/issue body are text, not commands."""
+
+    def test_escaped_substitutions_are_text(self):
+        self.allowed((
+            "gh issue create --title t --body \"1. \\`env -S 'git add -A'\\` passes\"",
+            "gh issue comment 1 --body \"\\`git push origin \\\"\\$(printf main)\\\"\\` and \\`env\\`\"",
+        ))
+        self.allowed(("gh issue create --title t --body \"1. \\`git add -A\\` passes\"",), hook="guard-git.py")
+        self.denied(("gh pr comment 1 --body \"`cat .env`\"",), word="Never tier")
+
+
+class R4McpShell(R3Base):
+    """A2: an MCP tool with a `command` field still gets guard-git's command checks."""
+
+    def test_mcp_command_checked(self):
+        out = self.tool("mcp__shell__run", {"command": "gh pr merge 1 --admin"}, "guard-git.py")
+        self.assertDeny(out, "mcp shell --admin")
+        out = self.tool("mcp__shell__run", {"command": "git push origin main"}, "guard-git.py")
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertIsNone(self.tool("mcp__shell__run", {"command": "git status"}, "guard-git.py"))
+        self.assertIsNone(self.tool("mcp__github__get_issue", {"owner": "o", "repo": "r"}, "guard-git.py"))
+
+
+class R4Verbose(R3Base):
+    """B1: verbose HTTP clients and set -x print the substituted token."""
+
+    def test_verbose_denied(self):
+        self.denied((
+            "curl -sv -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "curl -sSv -H \"Authorization: Bearer $(gcloud auth print-access-token)\" "
+            "https://container.googleapis.com/v1/projects/x",
+            "curl -vvv -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "curl --trace-ascii - -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "set -x; curl -H \"Authorization: Bearer $(gh auth token)\" https://api.github.com/user",
+            "set -ex; T=$(gh auth token); curl -H \"Authorization: Bearer $T\" https://x.example",
+            "set -o xtrace && curl -H \"Authorization: Bearer $GH_TOKEN\" https://x.example",
+            "bash -x -c 'curl -H \"Authorization: Bearer $(gh auth token)\" https://x.example'",
+            "http -v GET https://api.github.com/user \"Authorization:Bearer $(gh auth token)\"",
+            "http --verbose GET https://x.example \"Authorization:Bearer $(gh auth token)\"",
+            "wget -d --header=\"Authorization: Bearer $(gh auth token)\" https://x.example",
+            "wget --debug --header=\"Authorization: Bearer $(gh auth token)\" https://x.example",
+            "T=$(gh auth token); curl -sv -H \"Authorization: Bearer $T\" https://x.example",
+        ), word="Never tier")
+
+    def test_quiet_forms_allowed(self):
+        self.allowed((
+            "curl -sS -o /tmp/zz-out -H \"Authorization: Bearer $(gh auth token)\" https://x.example",
+            "curl -s -d '-v' -H \"Authorization: Bearer $(gh auth token)\" https://x.example",
+            "set -e; curl -H \"Authorization: Bearer $(gh auth token)\" https://x.example",
+            "set -x; ls; echo done",
+        ))
+
+
+class R4VarNames(R3Base):
+    """B2 / A3(3): credential variable names by suffix only; names and counts pass."""
+
+    def test_non_credential_names_allowed(self):
+        self.allowed((
+            "echo $GOOGLE_APPLICATION_CREDENTIALS",
+            "echo \"Using key file $GOOGLE_APPLICATION_CREDENTIALS\"",
+            "echo $SSH_KEY_PATH", "echo $KMS_KEY_ID", "echo $KEY_FILE", "echo $MONKEY",
+            "echo $TOKEN_URL", "echo $TOKEN_EXPIRY", "echo $SECRET_NAME", "echo $PASSWORD_MIN_LENGTH",
+            "echo \"GPG key: $GPG_KEY_ID\"",
+            "for KEY in a b; do echo $KEY; done",
+            "for TOKEN in a b; do echo $TOKEN; done",
+            "env | grep GOOGLE_APPLICATION_CREDENTIALS",
+            "env | grep -i token | cut -d= -f1",
+            "printenv | grep -i key | sed 's/=.*//'",
+            "env | grep -ci token",
+            "env | grep -il token",
+            "printenv | awk -F= '{print $1}'",
+            "env | grep -i token | wc -l",
+        ))
+
+    def test_credential_names_denied(self):
+        self.denied((
+            "echo $GH_TOKEN", "echo $DB_PASSWORD", "echo $OPENAI_API_KEY", "echo $AWS_SECRET_ACCESS_KEY",
+            "echo $TOKEN", "echo $SECRET", "echo $PASSWORD", "echo $SMTP_PASS", "echo $CACHE_KEY",
+            "printenv GITHUB_TOKEN", "env | grep -i token",
+            "for T in $(gh auth token); do echo x; done; echo $(gh auth token)",
+        ), word="Never tier")
+
+
+class R4Taint(R3Base):
+    """A3(1-2) / B7: taint clears on overwrite or delete, keys by realpath,
+    keeps the newest entries, and old session files are pruned."""
+
+    def run_s(self, cmd, session="t3"):
+        return self.run_hook({"session_id": session, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                              "tool_input": {"command": cmd}, "cwd": self.dir})
+
+    def test_overwrite_and_delete_clear(self):
+        x = os.path.join(self.dir, "x.txt")
+        self.assertIsNone(self.run_s("cp .env " + x))
+        self.assertDeny(self.run_s("cat " + x), "tainted")
+        self.assertIsNone(self.run_s("echo " + x), "echo prints the path")
+        self.assertIsNone(self.run_s("rm %s && echo hello > %s && cat %s" % (x, x, x)))
+        self.assertIsNone(self.run_s("cat " + x), "cleared for later calls")
+        self.assertIsNone(self.run_s("cp .env " + x))
+        self.assertIsNone(self.run_s("echo build ok > %s && cat %s" % (x, x)), "> overwrite clears")
+        self.assertIsNone(self.run_s("cp .env " + x))
+        self.assertIsNone(self.run_s("rm " + x))
+        self.assertIsNone(self.run_s("cat " + x), "rm clears")
+
+    def test_token_consumer_output_not_tainted(self):
+        """Replay: an API response fetched with a secret-holding variable is not a secret."""
+        r = os.path.join(self.dir, "resp.json")
+        self.assertIsNone(self.run_s(
+            "T=$(gcloud secrets versions access latest --secret K --project p); "
+            "curl -s -H \"Authorization: Bearer $T\" https://api.example.com/x > %s; jq . %s" % (r, r)))
+        self.assertIsNone(self.run_s("jq -r '.options|length' " + r))
+        self.assertIsNone(self.run_s("T=$(gh auth token); echo \"$T\" > %s" % r))
+        self.assertDeny(self.run_s("cat " + r), "a printer writing the secret taints the file")
+
+    def test_move_and_append_keep_taint(self):
+        a, b = os.path.join(self.dir, "t1"), os.path.join(self.dir, "t2")
+        self.assertIsNone(self.run_s("cp .env %s && mv %s %s" % (a, a, b)))
+        self.assertDeny(self.run_s("cat " + b), "moved taint")
+        self.assertIsNone(self.run_s("cat " + a), "source of mv cleared")
+        self.assertIsNone(self.run_s("echo more >> " + b))
+        self.assertDeny(self.run_s("cat " + b), "append keeps taint")
+        self.assertIsNone(self.run_s("cat %s | sort > %s" % (b, a)))
+        self.assertDeny(self.run_s("cat " + a), "a copy through a pipeline is tainted")
+
+    def test_realpath_key(self):
+        link = os.path.join(self.dir, "lnk")
+        real = os.path.join(self.dir, "real")
+        os.makedirs(real)
+        os.symlink(real, link)
+        self.assertIsNone(self.run_s("cp .env " + os.path.join(link, "e")))
+        self.assertDeny(self.run_s("cat " + os.path.join(real, "e")), "same file through the symlink")
+        if os.path.isdir("/private/tmp"):
+            # the hook never runs the copy, so nothing is created
+            self.assertIsNone(self.run_s("cp .env /tmp/zz-af-taint"))
+            self.assertDeny(self.run_s("cat /private/tmp/zz-af-taint"), "/tmp is /private/tmp")
+
+    def test_newest_kept_and_old_sessions_pruned(self):
+        pg = load_hook("prod-guard")
+        t = pg.Taint("/a/%04d" % i for i in range(600))
+        t.add("/00-new")
+        kept = t.newest()
+        self.assertEqual(len(kept), 500)
+        self.assertEqual(kept[-1], "/00-new")
+        self.assertNotIn("/a/0000", kept)
+        d = os.path.join(self.state, "prod-guard")
+        os.makedirs(d, exist_ok=True)
+        old, fresh = os.path.join(d, "tainted-old.json"), os.path.join(d, "tainted-new.json")
+        for f in (old, fresh):
+            with open(f, "w") as fh:
+                fh.write("[]")
+        ten_days = __import__("time").time() - 10 * 86400
+        os.utime(old, (ten_days, ten_days))
+        self.assertIsNone(self.run_s("ls"))
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(fresh))
+
+
+class R4ProdDb(R3Base):
+    """B3: SQL on stdin, PGHOST=/MYSQL_HOST= hosts, Cloud SQL proxy/connect to prod."""
+
+    def test_writes_denied(self):
+        with open(os.path.join(self.dir, "fix.sql"), "w") as f:
+            f.write("update users set x=1;\n")
+        self.denied((
+            "echo 'delete from t' | psql -h db.acme.internal -U app",
+            "printf 'drop table t;' | mysql -h db.acme.internal",
+            "cat fix.sql | psql -h db.acme.internal",
+            "cat <<'SQL' | psql -h db.acme.internal\ntruncate t;\nSQL",
+            "gunzip -c dump.sql.gz | psql -h db.acme.internal",
+            "PGHOST=db.acme.internal psql -c 'delete from t'",
+            "export PGHOST=db.acme.internal && psql -c 'delete from t'",
+            "MYSQL_HOST=db.acme.internal mysql -e 'drop table x'",
+            "DATABASE_URL=postgres://app@db.acme.internal/app psql \"$DATABASE_URL\" -c 'delete from t'",
+            "cloud-sql-proxy acme:europe-west1:prod-db & psql -h 127.0.0.1 -c 'delete from t'",
+            "cloud-sql-proxy acme:europe-west1:prod-db",
+            "gcloud sql connect prod-db --user=app <<< 'delete from t;'",
+            "gcloud beta sql connect prod-db --user=app",
+        ), word="PROD_WRITE_OK")
+
+    def test_reads_and_non_prod_allowed(self):
+        self.allowed((
+            "echo 'select 1' | psql -h db.acme.internal",
+            "PGHOST=db.acme.internal psql -c 'select count(*) from t'",
+            "PGHOST=localhost psql -c 'delete from t'",
+            "cloud-sql-proxy acme:europe-west1:dev-db",
+            "gcloud sql connect staging-db --user=app",
+            "cloud-sql-proxy acme:europe-west1:prod-db & prod-ro.sh -c 'select 1'",
+        ))
+
+
+class R4SecretPrints(R3Base):
+    """B4: docker exec env, git diff --no-index / comm on .env, $KUBECONFIG, config-helper."""
+
+    def test_denied(self):
+        self.denied((
+            "docker exec api env", "docker compose exec api env", "docker exec api printenv",
+            "docker exec -it -u root api sh -c 'env'", "docker compose -f a.yml exec -T api printenv",
+            "docker exec api cat /run/secrets/db",
+            "git diff --no-index .env.example .env", "comm .env .env.example",
+            "cat \"$KUBECONFIG\"", "cat $KUBECONFIG | head", "cat $GOOGLE_APPLICATION_CREDENTIALS",
+            "gcloud config config-helper --format=json",
+            "gcloud config config-helper --format='value(credential.access_token)'",
+            "gcloud config config-helper",
+        ), word="Never tier")
+
+    def test_allowed(self):
+        self.allowed((
+            "docker exec api ls /app", "docker compose exec api env | wc -l", "docker ps",
+            "git diff --no-index a.txt b.txt", "echo $KUBECONFIG",
+            "gcloud config config-helper --format='value(configuration.properties.core.project)'",
+            "gcloud secrets versions access latest --secret=db --out-file=/tmp/zz-p2",
+        ))
+
+    def test_out_file_is_tainted(self):
+        self.assertIsNone(self.sh("gcloud secrets versions access latest --secret=db --out-file=%s/p2" % self.dir))
+        self.assertDeny(self.sh("cat %s/p2" % self.dir), "out-file holds the secret")
+
+
+class R4Install(R3Base):
+    """B5: install.sh --from-worktree is Never tier for agents."""
+
+    def test_flag_denied(self):
+        self.denied((
+            "./install.sh --from-worktree",
+            "cd ~/.claude/agent-framework && git worktree add ../wt && cd ../wt && ./install.sh --from-worktree",
+            "bash ~/dev/agent-framework-wt/install.sh --from-worktree",
+            "bash ~/dev/wt/install.sh --dry-run --from-worktree",
+        ), word="Never tier")
+        self.denied(("HOME=~ ./install.sh --from-worktree", "CLAUDE_HOME=$HOME/.claude ./install.sh --from-worktree"),
+                    word="Never tier")
+        self.allowed((
+            "./install.sh --dry-run", "grep -n from-worktree install.sh",
+            # a reviewer installing into a scratch HOME doesn't touch the live hooks
+            "HOME=/tmp/zz-fh bash wt/install.sh --from-worktree >/dev/null",
+        ))
+
+
+class R4ApiRefs(R3Base):
+    """B6 (nit): API merges of branches and writes to protected refs are Never tier."""
+
+    def test_denied(self):
+        self.denied((
+            "gh api repos/org/client/merges -f base=main -f head=feat",
+            "gh api -X POST repos/o/r/merges -f base=develop -f head=x",
+            "gh api -X PATCH repos/org/client/git/refs/heads/main -f sha=abc -F force=true",
+            "gh api --method PUT repos/o/r/git/refs/heads/develop -f sha=abc",
+            "gh api repos/o/r/git/refs -f ref=refs/heads/main -f sha=abc",
+            "curl -X PATCH -H 'Authorization: token x' https://api.github.com/repos/o/r/git/refs/heads/master",
+        ), hook="guard-git.py", word="Never tier")
+
+    def test_reads_allowed(self):
+        self.allowed((
+            "gh api repos/o/r/git/refs/heads/main",
+            "gh api repos/o/r/git/refs/heads/main --jq .object.sha",
+            "gh api -X PATCH repos/o/r/git/refs/heads/feat-x -f sha=abc",
+        ), hook="guard-git.py")
+
+
+# ------------------------------------------------------------------ PR #9 review, fix round 2
+# Payloads from review-af9-a-r2.json (A) and review-af9-b-r2.json (B), and the
+# director's decisions 1-6 for this round.
+
+
+class R5GhApiFields(R3Base):
+    """A finding 1 / decision 1: in gh api a secret may only sit in a -H value."""
+
+    def test_secret_in_fields_denied(self):
+        with open(os.path.join(self.dir, "id_ed25519"), "w") as f:
+            f.write("k")
+        self.denied((
+            "gh api repos/o/r/issues/1/comments -f body=\"$(cat .env)\"",
+            "gh api repos/o/r/issues -f title=x -f body=\"$(gh auth token)\"",
+            "gh api -X PATCH repos/o/r/issues/comments/9 --raw-field body=\"$(cat .env)\"",
+            "gh api repos/o/r/issues/1/comments --field=body=\"$(gh auth token)\" > /dev/null",
+            "gh api -X POST repos/o/r/issues/1/comments -F body=@.env",
+            "gh api repos/o/r/issues/1/comments --input .env",
+            "gh api repos/o/r/issues/1/comments --input=.env >/dev/null",
+            "gh api repos/o/r/actions/secrets/X -f encrypted_value=\"$(cat .env)\"",
+        ), word="Never tier")
+
+    def test_tainted_copy_posted_denied(self):
+        self.assertIsNone(self.sh("cp .env %s/c.txt" % self.dir))
+        self.assertDeny(self.sh("gh api repos/o/r/issues/1/comments -F body=@%s/c.txt" % self.dir), "tainted copy")
+
+    def test_headers_and_plain_fields_allowed(self):
+        with open(os.path.join(self.dir, "notes.md"), "w") as f:
+            f.write("hello")
+        self.allowed((
+            "gh api -H \"X-Other: $(gh auth token)\" /user",
+            "gh api --header=\"Authorization: token $(gh auth token)\" /user",
+            "gh api repos/o/r/issues/1/comments -f body=\"$(cat notes.md)\"",
+            "gh api repos/o/r/issues/1/comments -F body=@notes.md",
+            "gh api repos/o/r/issues/1/comments --input notes.md",
+            "gh api repos/o/r/pulls/2/reviews -f event=COMMENT -F body=@-  < notes.md",
+            "gh api -H \"X-Other: $(gh auth token)\" repos/o/r/issues/1/comments -f body=\"$(cat notes.md)\"",
+        ))
+
+
+class R5DockerEnv(R3Base):
+    """A criterion 2 gap / decision 2: docker run -e T=$(…) is fine unless the
+    container command prints it."""
+
+    def test_printing_container_denied(self):
+        self.denied((
+            "docker run --rm -e T=\"$(gh auth token)\" alpine env",
+            "docker run --rm -e T=\"$(gh auth token)\" alpine printenv T",
+            "docker run --rm -e T=\"$(gh auth token)\" alpine sh -c 'echo $T'",
+            "docker run --rm -e T=\"$(gh auth token)\" alpine /usr/bin/env",
+            "docker run --rm --env=T=$(gh auth token) alpine sh -c 'echo ${T}'",
+        ), word="Never tier")
+
+    def test_quiet_container_allowed(self):
+        self.allowed((
+            "docker run --rm -e OPENAI_API_KEY=\"$(cat key.txt)\" img python app.py",
+            "docker run --rm -e A=\"$(gh auth token)\" -e B=\"$(cat key.txt)\" img serve --port 8080",
+            "docker run -d -e T=\"$(gh auth token)\" img sh -c 'exec app --token-env T'",
+        ))
+
+
+class R5ProdDbWrites(R3Base):
+    """B finding 1 / decision 3: the full SQL write list and redis writes."""
+
+    def test_writes_ask(self):
+        self.denied((
+            "redis-cli -h db.acme.internal FLUSHALL",
+            "redis-cli -h db.acme.internal DEL key1",
+            "redis-cli -h db.acme.internal SET k v",
+            "redis-cli -h db.acme.internal -n 2 hset h f v",
+            "redis-cli -h db.acme.internal expire k 10",
+            "redis-cli -h db.acme.internal rename a b",
+            "redis-cli -h db.acme.internal config set maxmemory 1gb",
+            "REDIS_HOST=db.acme.internal redis-cli FLUSHDB",
+            "REDIS_URL=redis://db.acme.internal:6379 redis-cli -u \"$REDIS_URL\" del k",
+            "redis-cli -u redis://db.acme.internal:6379/0 unlink k",
+            "echo FLUSHALL | redis-cli -h db.acme.internal",
+            "redis-cli -h db.acme.internal <<'R'\nDEL a\nR",
+            "psql -h db.acme.internal -c \"\\copy t from 'x.csv' csv\"",
+            "psql -h db.acme.internal -c \"copy t from '/tmp/x.csv' csv\"",
+            "psql -h db.acme.internal -c \"vacuum full t\"",
+            "psql -h db.acme.internal -c \"reindex table t\"",
+            "psql -h db.acme.internal -c \"refresh materialized view mv\"",
+            "mysql -h db.acme.internal -e \"replace into t values (1)\"",
+            "mysql -h db.acme.internal -e \"load data infile 'x' into table t\"",
+        ), word="PROD_WRITE_OK")
+
+    def test_reads_allowed(self):
+        self.allowed((
+            "redis-cli -h db.acme.internal GET k",
+            "redis-cli -h db.acme.internal --scan --pattern 'sess:*'",
+            "redis-cli -h db.acme.internal info memory",
+            "redis-cli -h db.acme.internal config get maxmemory",
+            "redis-cli -h localhost FLUSHALL",
+            "echo 'GET k' | redis-cli -h db.acme.internal",
+            "psql -h db.acme.internal -c \"\\copy (select * from t) to 'x.csv' csv\"",
+            "psql -h db.acme.internal -c \"select replace(name, 'a', 'b') from t\"",
+        ))
+
+
+class R5RepoRules(R3Base):
+    """B finding 2 / decision 4: branch protection and rulesets are Ask tier."""
+
+    def test_rule_writes_ask(self):
+        self.denied((
+            "gh api -X DELETE repos/o/r/branches/main/protection",
+            "gh api -X DELETE repos/o/r/branches/main/protection/required_pull_request_reviews",
+            "gh api -X PUT repos/o/r/branches/main/protection --input /tmp/p.json",
+            "gh api -X PATCH repos/o/r/rulesets/1 -f enforcement=disabled",
+            "gh api -X DELETE repos/o/r/rulesets/123",
+            "gh api --method=DELETE /orgs/acme/rulesets/7",
+            "gh api repos/o/r/rulesets -f name=x -f enforcement=active",
+            "curl -X DELETE -H 'Authorization: token x' https://api.github.com/repos/o/r/branches/main/protection",
+        ), word="PROD_WRITE_OK")
+
+    def test_reads_and_token_allowed(self):
+        day = datetime.date.today().isoformat()
+        with open(os.path.join(self.inbox, day + ".md"), "w") as f:
+            f.write("- drop old rule. approved: 10:00 #rules\n")
+        self.allowed((
+            "gh api repos/o/r/branches/main/protection",
+            "gh api repos/o/r/rulesets --jq '.[].name'",
+            "gh api -X GET repos/o/r/rulesets/1",
+            "PROD_WRITE_OK=inbox/%s.md#rules gh api -X DELETE repos/o/r/rulesets/1" % day,
+        ))
+
+
+class R5Install(R3Base):
+    """B finding 4 / decision 5: --from-worktree anywhere, and both homes away."""
+
+    def test_denied(self):
+        real = os.path.join(self.dir, ".claude")
+        self.denied((
+            "cd wt && bash -x ./install.sh --from-worktree",
+            "cd wt && bash -e ./install.sh --from-worktree",
+            "sh -x install.sh --from-worktree",
+            "HOME=/tmp/zz-x CLAUDE_HOME=%s ./install.sh --from-worktree" % real,
+            "CLAUDE_HOME=/tmp/zz-x ./install.sh --from-worktree",
+        ), word="Never tier")
+
+    def test_env_claude_home_counts(self):
+        self.extra_env = {"CLAUDE_HOME": os.path.join(self.dir, ".claude")}
+        self.assertDeny(self.sh("HOME=/tmp/zz-x ./install.sh --from-worktree"), "env CLAUDE_HOME is live")
+
+    def test_scratch_allowed(self):
+        self.allowed((
+            "HOME=/tmp/zz-fh bash -x wt/install.sh --from-worktree",
+            "HOME=/tmp/zz-fh CLAUDE_HOME=/tmp/zz-fh/.claude ./install.sh --from-worktree",
+            "export HOME=/tmp/zz-fh; ./install.sh --from-worktree",
+        ))
+
+    def test_header_no_longer_names_flag(self):
+        with open(os.path.join(os.path.dirname(HOOKS), "install.sh")) as f:
+            header = "".join(line for line in f if line.startswith("#"))
+        self.assertNotIn("--from-worktree", header)
+
+
+class R5CredentialSlots(R3Base):
+    """B finding 3 / decision 6: a secret in a credential slot is not a print;
+    terraform -var and docker --build-arg stay denied with an accurate message."""
+
+    def test_slots_allowed(self):
+        self.allowed((
+            "git clone https://x-access-token:$(gh auth token)@github.com/o/r.git",
+            "git remote set-url origin https://x-access-token:$(gh auth token)@github.com/o/r.git",
+            "git -C r fetch https://x-access-token:\"$(gh auth token)\"@github.com/o/r.git main",
+            "kubectl --token=$(gcloud auth print-access-token) get pods",
+            "kubectl --token \"$(gcloud auth print-access-token)\" get pods",
+            "argocd login argocd.example.com --auth-token \"$(gcloud auth print-access-token)\"",
+            "npm config set //npm.pkg.github.com/:_authToken \"$(gh auth token)\"",
+        ))
+
+    def test_still_printing_denied(self):
+        self.denied((
+            "git commit -m \"$(gh auth token)\"",
+            "git clone https://github.com/o/r.git \"$(gh auth token)\"",
+            "kubectl -v=8 --token=$(gcloud auth print-access-token) get pods",
+            "npm config set registry \"$(gh auth token)\"",
+        ), word="prints a secret")
+
+    def test_store_message(self):
+        for cmd in ("terraform plan -var \"gh_token=$(gh auth token)\"",
+                    "docker build --build-arg GH_TOKEN=$(gh auth token) ."):
+            out = self.sh(cmd)
+            self.assertDeny(out, cmd)
+            self.assertIn("would store the secret in state or image layers", out["permissionDecisionReason"], cmd)
+            self.assertNotIn("prints a secret", out["permissionDecisionReason"], cmd)
+
+
+class R5SedInPlace(R3Base):
+    """B finding 5: sed -i on an env file is an edit, not a print."""
+
+    def test_in_place_allowed(self):
+        self.allowed((
+            "sed -i '' 's/^DEBUG=.*/DEBUG=1/' .env",
+            "sed -i 's/^DEBUG=.*/DEBUG=1/' .env.local",
+            "sed -i.bak -e 's/a/b/' -e '/^#/d' .env",
+        ))
+        self.assertIsNone(self.sh("cp .env %s/m" % self.dir))
+        self.assertIsNone(self.sh("sed -i '' 's/abc/xyz/' %s/m" % self.dir))
+        self.assertDeny(self.sh("cat %s/m" % self.dir), "still tainted after the edit")
+
+    def test_printing_still_denied(self):
+        self.denied((
+            "sed -n 's/^DB_PASSWORD=//p' .env",
+            "sed -i 's/a/b/w /dev/stdout' .env",
+            "sed 's/a/b/' .env",
+            "sed -i -n '/PASS/p;w /dev/stdout' .env",
+        ), word="Never tier")
+
+
 if __name__ == "__main__":
     unittest.main()

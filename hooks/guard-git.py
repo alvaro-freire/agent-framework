@@ -15,11 +15,22 @@ the rulesets, so for them this hook is the only thing between the agent and
           gh alias set | import    (an alias can hide a merge; agents never need one)
           --admin anywhere in a command that also runs gh, through any
           variable, pipe, xargs or wrapper (Never tier; the person types it)
-          gh api / curl merges: pulls/<n>/merge, GraphQL mergePullRequest
+          gh api / curl merges: pulls/<n>/merge, GraphQL mergePullRequest,
+          repos/<o>/<r>/merges, and writes to git/refs/heads/main|master|develop
           (Never tier; use gh pr merge, which this hook routes)
 
 Runs on every tool whose input has a `command` string: Bash, Monitor and
-PowerShell in Claude Code 2.1.335, and any later shell-running tool.
+PowerShell in Claude Code 2.1.335, and any later shell-running tool. It also
+denies PR-merge MCP tools (a name containing `merge_pull_request`, `merge_pr`
+or `pull_request_merge`, e.g. mcp__github__merge_pull_request): they are a
+REST merge, the API path that skips the rulesets for org admins (Never tier).
+Any other MCP tool whose input has a `command` string gets the command checks.
+Pushes through MCP file tools (push_files, create_or_update_file) to a
+protected branch ask, like `git push` to it.
+
+PR and issue text is data: the values of --body/--title/--subject/--notes and
+data heredocs are dropped before the Never-tier check, and only `gh pr merge`
+and `gh api` lines are checked for --admin.
 
 Threat model: this stops mistakes by well-meaning agents, the commands an
 agent plausibly types. It is not a sandbox against a model that deliberately
@@ -280,15 +291,31 @@ def evaluate(command, cwd):
 
 GH_WORD = re.compile(r"(?<![\w.-])gh(?![\w.-])")
 ADMIN_FLAG = re.compile(r"--admin\b")
-ADMIN_WORD = re.compile(r"\badmin\b")
+ADMIN_WORD = re.compile(r"(?<![=\w])admin\b")
+# The values of text flags (PR/issue/release bodies, titles, merge subjects)
+# are data: `gh pr comment --body "don't use --admin"` merges nothing.
+TEXT_VALUE = re.compile(
+    r"""(?<!\S)(--body|--title|--subject|--notes|--message|-[btm])(=|\s+)"""
+    r"""("(?:\\.|[^"\\])*"|'[^']*'|\$'(?:\\.|[^'\\])*')"""
+)
+MERGE_LINE = re.compile(r"\bpr\b.*\bmerge\b|\bapi\b", re.S)
 INDIRECT = re.compile(r"[$`]|\bxargs\b|\beval\b")
 ALIAS = re.compile(r"\balias\s+(set|import)\b")
 MERGE_WORD = re.compile(r"merge", re.I)
 API_MERGE = re.compile(r"pulls/[^\s/]+/merge\b|\bmergePullRequest\b")
+# `POST repos/<o>/<r>/merges` merges a branch into another with no PR, and a
+# write to `git/refs/heads/<protected>` moves the branch: both skip PR rules.
+API_BRANCH_MERGE = re.compile(r"repos/[^\s/]+/[^\s/]+/merges\b")
+API_PROTECTED_REF = re.compile(r"git/refs/heads/(main|master|develop)\b")
+# A write: an explicit method, or gh api fields (which make it a POST).
+API_WRITE_METHOD = re.compile(
+    r"(-X\s*|--method[=\s]+|--request[=\s]+)(PATCH|PUT|POST|DELETE)\b|\s(-[fF]|--field|--raw-field|--input)[\s=]"
+    r"|\s-d\s|--data\b", re.I)
+API_CREATE_PROTECTED_REF = re.compile(r"git/refs\b.*\bref=refs/heads/(main|master|develop)\b", re.S)
 ADMIN_MSG = (
     "`gh pr merge --admin` bypasses required checks and review. Never tier: the "
-    "person runs it themselves. Fix the checks or ask in the inbox. (Any command "
-    "that mentions both gh and --admin is denied; write PR text with --body-file.)"
+    "person runs it themselves. Fix the checks or ask in the inbox. (A `gh pr merge` "
+    "or `gh api` line that mentions --admin is denied; PR text in --body/--title is fine.)"
 )
 ALIAS_MSG = (
     "`gh alias set|import` can turn a short name into a merge this hook doesn't "
@@ -297,6 +324,12 @@ ALIAS_MSG = (
 API_MSG = (
     "Merging through the API (`pulls/<n>/merge`, GraphQL mergePullRequest) skips the "
     "merge rules this hook applies. Never tier: use `gh pr merge` instead."
+)
+
+API_REF_MSG = (
+    "Merging branches (`repos/<o>/<r>/merges`) or moving main/master/develop "
+    "(`git/refs/heads/<branch>`) through the API skips the PR rules. Never tier: "
+    "open a PR and use `gh pr merge`, which this hook routes."
 )
 
 
@@ -319,6 +352,7 @@ def never_tier(command):
         except Exception:
             text = command
     norm = re.sub(r"\\\n", " ", text)
+    norm = TEXT_VALUE.sub(r"\1 TEXT", norm)
     norm = re.sub(r"[\"'\\]", "", norm)
     norm = _expand_assignments(norm)
     gh = GH_WORD.search(norm)
@@ -326,21 +360,76 @@ def never_tier(command):
         return "deny", ALIAS_MSG
     # `--admin` spelled out, or the word admin built through an expansion in a
     # merge (`--$(echo admin)`). `role=admin` in a gh api query is not a merge.
-    if gh and (ADMIN_FLAG.search(norm) or (
+    # Only `gh pr merge` and `gh api` lines can merge; issue/PR text can't.
+    if gh and MERGE_LINE.search(norm) and (ADMIN_FLAG.search(norm) or (
             ADMIN_WORD.search(norm) and INDIRECT.search(norm) and MERGE_WORD.search(norm))):
         return "deny", ADMIN_MSG
-    if API_MERGE.search(norm) and (
-        (gh and re.search(r"\bapi\b", norm)) or "api.github.com" in norm
-    ):
+    api = (gh and re.search(r"\bapi\b", norm)) or "api.github.com" in norm
+    if API_MERGE.search(norm) and api:
         return "deny", API_MSG
+    if api and (API_BRANCH_MERGE.search(norm) or (
+            API_PROTECTED_REF.search(norm) and API_WRITE_METHOD.search(norm))
+            or API_CREATE_PROTECTED_REF.search(norm)):
+        return "deny", API_REF_MSG
     return None
+
+
+MCP_MERGE = re.compile(r"merge_pull_request|merge_pr(?![a-z])|pull_request_merge|mergepullrequest", re.I)
+MCP_PUSH = re.compile(r"(^|__)(push_files|create_or_update_file|delete_file)$", re.I)
+MCP_MSG = (
+    "Merging through an MCP tool is a REST merge (`PUT pulls/<n>/merge`): it skips "
+    "the merge rules this hook applies, and org admins bypass the rulesets that way. "
+    "Never tier: use `gh pr merge`, which this hook routes (internal repos merge; "
+    "others ask)."
+)
+
+
+def mcp_verdict(tool, inp):
+    """('deny'|'ask', reason) for MCP tools that merge or push to a protected branch."""
+    if MCP_MERGE.search(tool):
+        repo = "/".join(str(inp.get(k)) for k in ("owner", "repo") if inp.get(k))
+        return "deny", MCP_MSG + (" (" + repo + ")" if repo else "")
+    if MCP_PUSH.search(tool):
+        branch = branch_name(str(inp.get("branch") or ""))
+        if branch in PROTECTED:
+            repo = "/".join(str(inp.get(k)) for k in ("owner", "repo") if inp.get(k))
+            return "ask", "Push to protected branch " + branch + (" of " + repo if repo else "") + " " + OWNERSHIP
+    return None
+
+
+def emit(decision, reason):
+    sys.stdout.write(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": decision,
+                    "permissionDecisionReason": reason,
+                }
+            }
+        )
+        + "\n"
+    )
 
 
 def main():
     try:
         data = json.load(sys.stdin)
+        tool = str(data.get("tool_name") or "")
+        inp = data.get("tool_input") or {}
+        if tool.startswith("mcp__") or MCP_MERGE.search(tool):
+            try:
+                v = mcp_verdict(tool, inp if isinstance(inp, dict) else {})
+            except Exception:  # fail closed on the Never-tier merge only
+                v = ("deny", MCP_MSG) if MCP_MERGE.search(tool) else None
+            if v:
+                emit(*v)
+                return
+            # An MCP tool that runs shell ({command: …}) gets the command checks.
+            if not (isinstance(inp, dict) and isinstance(inp.get("command"), str)):
+                return
         # Bash, Monitor, PowerShell, and any other tool that carries a command.
-        command = (data.get("tool_input") or {}).get("command")
+        command = inp.get("command") if isinstance(inp, dict) else None
         if not isinstance(command, str) or not command:
             return
     except Exception:
@@ -356,19 +445,7 @@ def main():
             if "gh" in command and "--admin" in command:
                 verdict = "deny", ADMIN_MSG
     if verdict:
-        decision, reason = verdict
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": decision,
-                        "permissionDecisionReason": reason,
-                    }
-                }
-            )
-            + "\n"
-        )
+        emit(*verdict)
 
 
 if __name__ == "__main__":

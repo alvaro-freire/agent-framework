@@ -179,6 +179,34 @@ def _skip_dquote(s, i):
     raise ParseError("unterminated quote")
 
 
+def _dquote_subs(inner):
+    """Command substitutions inside a double-quoted string. An escaped \\$( or
+    \\` is literal text (`--body "use \\`env -S\\` here"` runs nothing)."""
+    subs, i, n = [], 0, len(inner)
+    while i < n:
+        c = inner[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "$" and inner[i + 1 : i + 2] == "(":
+            k = _match_paren(inner, i + 2)
+            if inner[i + 2 : i + 3] != "(":  # $(( arithmetic ))
+                subs.append(inner[i + 2 : k - 1])
+            i = k
+            continue
+        if c == "`":
+            j = i + 1
+            while j < n and inner[j] != "`":
+                j += 2 if inner[j] == "\\" else 1
+            if j >= n:
+                break
+            subs.append(inner[i + 1 : j])
+            i = j + 1
+            continue
+        i += 1
+    return subs
+
+
 def lex(s):
     """Tokens: ('w', Word) | ('op', op) | ('redir', fd, op) | ('nl',).
     Heredoc bodies are attached later by `tokens()`."""
@@ -260,11 +288,7 @@ def _read_word(s, i):
             quoted = True
             j = _skip_dquote(s, i + 1)
             inner = s[i + 1 : j - 1]
-            for m in re.finditer(r"\$\(", inner):
-                k = _match_paren(inner, m.end())
-                subs.append(inner[m.end() : k - 1])
-            for m in re.finditer(r"`([^`]*)`", inner):
-                subs.append(m.group(1))
+            subs.extend(_dquote_subs(inner))
             buf.append(re.sub(r"\\([\"\\$`])", r"\1", inner))
             i = j
             continue
@@ -300,12 +324,20 @@ _HD_COUNTER = [0]
 
 
 def _in_quotes(line, pos):
-    """True when `pos` is inside quotes (a `$(` inside "…" starts fresh)."""
+    """True when `pos` is inside quotes (a `$(` inside "…" starts fresh).
+    `line` may hold earlier lines too, so a quote opened on one line
+    (`python3 -c "` …) still counts on the next. Comments are skipped."""
     q, stack, i = None, [], 0
     while i < pos:
         ch = line[i]
         if ch == "\\" and q != "'":
             i += 2
+            continue
+        if q is None and ch == "#" and (i == 0 or line[i - 1] in " \t\n;&|("):
+            nl = line.find("\n", i)
+            if nl < 0 or nl >= pos:
+                return True  # inside a comment: not an operator
+            i = nl
             continue
         if q != "'" and line.startswith("$(", i):
             stack.append(q)
@@ -331,8 +363,10 @@ def cut_heredocs(command):
         i += 1
         pend = []
 
-        def sub(m, line=line, pend=pend):
-            if _in_quotes(line, m.start()):
+        before = "\n".join(out) + "\n" if out else ""
+
+        def sub(m, line=line, pend=pend, before=before):
+            if _in_quotes(before + line, len(before) + m.start()):
                 return m.group(0)
             _HD_COUNTER[0] += 1
             key = "__HEREDOC%d__" % _HD_COUNTER[0]
