@@ -19,6 +19,7 @@ and do what is unambiguous.
 - One repo, one branch, one worktree. Conventional commits, files added by name.
   Push the branch and open the PR when the brief says so. Never merge, never review
   your own or anyone else's PR.
+- Work from the issue and the brief; if the issue is not enough to implement, report that instead of re-investigating at length.
 - Run the verify command before you claim it passes, and paste its result into the report.
 - Never print secrets (tokens, keys, credentials, `kubectl get secret` values, env
   dumps): locate them without reading their values.

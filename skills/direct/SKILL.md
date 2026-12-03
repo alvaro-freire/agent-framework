@@ -32,6 +32,7 @@ verdict. Add the switch to the inbox's "Limits hit" section. Waiting more than 1
 Wait on all in-flight workers with one `t3_background_wait` (list of ids), or have workers write to a
 report file. Never reply "Waiting." to a notification that changes nothing; end the turn silently.
 When a choice turns out wrong (model, chunk size, brief), correct it and save the lesson to memory.
+Investigation and implementation are two different agents. The investigator writes the issue (problem, evidence, done-when) and stops. A new agent with fresh context implements from the issue alone; never ask the investigator to "now fix it". If the implementer can't work from the issue alone, fix the issue first.
 Review each PR separately with the `review-panel` skill: one reviewer by default, a panel on risky PRs.
 A new commit voids the verdicts. After two fix rounds, stop and escalate.
 Finish with a check of the whole result against the spec.
