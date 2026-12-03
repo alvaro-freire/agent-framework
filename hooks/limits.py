@@ -9,7 +9,9 @@ context for the model, keeps a small state directory and appends to the inbox.
         carries no token count) and, past the limit, tells the model once to
         write its handoff and stop. Directors (a marker file per session, written
         by the director guard) get a lower limit than everyone else. It repeats
-        every `context_repeat_k` above the limit. Skipped inside subagents,
+        every `context_repeat_k` above the limit, and re-arms when the context
+        drops below the band it last announced (after a compaction). Only usage
+        after the latest compact boundary counts. Skipped inside subagents,
         whose hook input carries the parent's transcript.
     SessionStart, UserPromptSubmit, PostToolUse, SubagentStart
         Marks this session (or subagent) as a live Claude run in
@@ -75,7 +77,8 @@ def safe(s):
 
 def context_tokens(transcript_path):
     """Tokens the next request re-sends: the last main-thread response's
-    input + cache_read + cache_creation + output, as Claude Code counts it."""
+    input + cache_read + cache_creation + output, as Claude Code counts it.
+    Only usage after the latest compact boundary counts; None if there is none."""
     if not transcript_path:
         return None
     try:
@@ -89,6 +92,14 @@ def context_tokens(transcript_path):
         if size > want:
             lines = lines[1:]  # first line is probably cut
         for raw in reversed(lines):
+            if b'"compact_boundary"' in raw:
+                try:
+                    d = json.loads(raw)
+                except ValueError:
+                    continue
+                if d.get("subtype") == "compact_boundary" and not d.get("isSidechain"):
+                    return None  # compacted, no new usage yet: size unknown
+                continue
             if b'"assistant"' not in raw or b'"usage"' not in raw:
                 continue
             try:
@@ -135,18 +146,25 @@ def context_note(data, cfg):
         150 if director else 200
     )
     k = tokens // 1000
-    if k < limit:
-        return None
-    step = max(1, int(cfg["context_repeat_k"] or 0) or 10**6)
-    band = limit + ((k - limit) // step) * step  # 150, 200, 250… for a 150 limit
-    state_dir = os.path.join(home(), "state", "context")
-    os.makedirs(state_dir, exist_ok=True)
-    mark = os.path.join(state_dir, safe(sid))
+    mark = os.path.join(home(), "state", "context", safe(sid))
     try:
         with open(mark) as f:
             done = int(f.read().strip() or 0)
     except (OSError, ValueError):
         done = 0
+    if done and k < done:
+        # Context fell below the band already announced (a compaction keeps the
+        # session id): re-arm, so the next climb past the limit warns again.
+        try:
+            os.remove(mark)
+        except OSError:
+            pass
+        done = 0
+    if k < limit:
+        return None
+    step = max(1, int(cfg["context_repeat_k"] or 0) or 10**6)
+    band = limit + ((k - limit) // step) * step  # 150, 200, 250… for a 150 limit
+    os.makedirs(os.path.dirname(mark), exist_ok=True)
     if done >= band:
         return None
     with open(mark, "w") as f:

@@ -115,6 +115,40 @@ class ContextTests(Base):
         self.write_transcript(110_000)
         self.assertIn("past the 100k limit", self.post().stdout)
 
+    def compact(self, *usages):
+        """Append a compact boundary, then optional post-compaction usages."""
+        with open(self.transcript, "a") as f:
+            f.write(json.dumps({"type": "system", "subtype": "compact_boundary",
+                                "isSidechain": False, "content": "Conversation compacted"}) + "\n")
+            f.write(json.dumps({"type": "user", "message": {"content": "summary"}}) + "\n")
+            for u in usages:
+                f.write(json.dumps({"type": "assistant", "isSidechain": False,
+                                    "message": {"usage": {"input_tokens": 2,
+                                                          "cache_read_input_tokens": u}}}) + "\n")
+
+    def test_rearms_after_compaction(self):
+        self.write_transcript(210_000)
+        self.assertIn("210k", self.post().stdout)
+        self.compact(70_000)
+        self.assertEqual(self.post().stdout, "")  # under the limit: silent, mark reset
+        with open(self.transcript, "a") as f:
+            f.write(json.dumps({"type": "assistant", "isSidechain": False,
+                                "message": {"usage": {"cache_read_input_tokens": 215_000}}}) + "\n")
+        self.assertIn("215k", self.post().stdout)  # same session, past the limit again
+
+    def test_rearms_when_context_drops_below_band(self):
+        self.write_transcript(260_000)  # band 250
+        self.assertIn("260k", self.post().stdout)
+        self.write_transcript(230_000)  # dropped below 250 (still over 200): re-arm
+        self.assertIn("230k", self.post().stdout)
+
+    def test_no_stale_note_right_after_compact(self):
+        self.write_transcript(210_000)
+        self.compact()  # no assistant usage since the boundary yet
+        self.assertEqual(self.post().stdout, "")
+        self.compact(205_000)
+        self.assertIn("205k", self.post().stdout)
+
     def test_fails_open(self):
         for payload in ("not json", ""):
             p = subprocess.run([sys.executable, "-I", HOOK], input=payload,
