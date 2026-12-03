@@ -31,6 +31,25 @@ One PR per reviewer, never several. Reviewers are fresh subagents with read-only
 tools; they see the diff and the spec, never the author's conversation. End each
 brief with "skip style; skip nits".
 
+Start every Claude reviewer (single pass or a panel lens) with `Agent` and
+`subagent_type: reviewer`: it is pinned to the top tier and can't edit. Don't
+pass `model`; it overrides the pin (and an unpinned subagent falls back to the
+session's default subagent model, which may be a lower tier). A reviewer started
+with `delegate_task` (another vendor, or a separate checkout) has no subagent
+type: open its brief with "Act as the `reviewer` agent in
+`~/.claude/agents/reviewer.md`: read-only, return only the JSON verdict", and pick
+a top-tier model in its target.
+
+Effort: reviewers run at medium. Ask for high only on a hard security or design review, with a line
+`Effort: high because <reason>` in the brief (the `effort-guard` hook denies high without it). Through `delegate_task` set `effort: medium` in
+`target.options`, and never write the keyword that maximises reasoning in a brief.
+
+A reviewer's provider at its limit (Codex, Cursor, Gemini or Claude): never wait for a reset. Start the
+next model in `model-routing.md` at once. With no second vendor left, use a second Claude reviewer on
+the same brief with an adversarial prompt ("find what the first review missed"), or a single reviewer,
+and add "no second vendor" as a `not_checked` entry in the verdict (the schema has no summary field). Add the switch to the inbox's "Limits hit"
+section. Waiting more than 10 minutes on a quota is a bug.
+
 ## Output contract
 
 Each reviewer returns only JSON matching

@@ -4,6 +4,7 @@
 #   skills/<name>/  -> ~/.claude/skills/<name>
 #   hooks/<file>    -> ~/.claude/hooks/<file>
 #   bin/<file>      -> ~/.claude/bin/<file>
+#   agents/<file>   -> ~/.claude/agents/<file>
 #   repo root       -> ~/.claude/agent-framework   (skills read policies/ through it)
 #
 # Anything it replaces is moved to ~/.claude/backup-<yyyy-mm-dd>/ first.
@@ -40,7 +41,7 @@ link() {  # link <source in repo> <destination in ~/.claude>
 for d in "$repo"/skills/*/; do
   d="${d%/}"; link "$d" "$claude/skills/$(basename "$d")"
 done
-for f in "$repo"/hooks/* "$repo"/bin/*; do
+for f in "$repo"/hooks/* "$repo"/bin/* "$repo"/agents/*.md; do
   [ -f "$f" ] || continue
   link "$f" "$claude/$(basename "$(dirname "$f")")/$(basename "$f")"
 done
