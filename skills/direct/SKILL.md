@@ -13,9 +13,11 @@ mechanical work on the normal tier; ill-defined work, design or hard debugging o
 that spawns researchers first. Keep every chunk of work under about 200k tokens: restart yourself at
 150k and PMs at 200k (the `limits` hook says when; write the handoff block, then stop).
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
-Claude workers started with `Agent` use a pinned `subagent_type`: `implementer` (well-defined work),
-`reviewer` (every `review-panel` reviewer), `scout` (live checks and greps, instead of doing them yourself).
-Don't pass `model` with them; it overrides the pinned one.
+Claude workers started with `Agent` use a pinned `subagent_type`: `implementer` for one well-defined
+unit of work with a full brief, `reviewer` for every `review-panel` reviewer, `scout` for live checks and
+greps (gh/CI state, a kubectl get, a log tail) instead of doing them yourself. Don't pass `model` with
+them; it overrides the pinned one. Through `delegate_task` there is no type: start the brief with
+"Act as the `<type>` agent in `~/.claude/agents/<type>.md`".
 Subscription headroom: run `~/.claude/bin/claude-inflight` before starting a Claude worker or PM. When it
 says FULL, send new well-defined work to Composer or Codex instead. Stagger PM starts. A child killed by
 a usage limit is re-dispatched without asking (model-routing § Rules, Rate limits).

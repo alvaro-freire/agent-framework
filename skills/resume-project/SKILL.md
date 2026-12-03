@@ -25,6 +25,12 @@ read only the block or blocks with the newest date.
   (link or exact command), what you are doing, and who you are waiting on.
 - Workers: one per repo and task, in a worktree, with a full brief (issue,
   done-when, what it must not do), on the model tier the work needs (see `direct`). Each one writes its report to a file and returns a verdict and the path.
+- Claude workers started with `Agent` take a pinned `subagent_type`, and no `model`:
+  `implementer` for one well-defined unit of work with a brief, `reviewer` for every
+  PR review (`review-panel`), `scout` for live checks and greps (gh/CI state, a
+  kubectl get, a log tail) instead of doing them in this session. Through
+  `delegate_task` there is no type: start the brief with "Act as the `<type>` agent in
+  `~/.claude/agents/<type>.md`".
 - Autonomy follows CLAUDE.md § Autonomy. Anything in the **Ask** tier goes to
   `~/.claude/inbox/<date>.md`, and you keep work moving around it.
 - Waiting on Slack: run `~/.claude/bin/slack-wait.sh <channel> <oldest_ts> [thread_ts]`

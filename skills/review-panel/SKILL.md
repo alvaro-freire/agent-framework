@@ -31,6 +31,15 @@ One PR per reviewer, never several. Reviewers are fresh subagents with read-only
 tools; they see the diff and the spec, never the author's conversation. End each
 brief with "skip style; skip nits".
 
+Start every Claude reviewer (single pass or a panel lens) with `Agent` and
+`subagent_type: reviewer`: it is pinned to the top tier and can't edit. Don't
+pass `model`; it overrides the pin (and an unpinned subagent falls back to the
+session's default subagent model, which may be a lower tier). A reviewer started
+with `delegate_task` (another vendor, or a separate checkout) has no subagent
+type: open its brief with "Act as the `reviewer` agent in
+`~/.claude/agents/reviewer.md`: read-only, return only the JSON verdict", and pick
+a top-tier model in its target.
+
 ## Output contract
 
 Each reviewer returns only JSON matching
