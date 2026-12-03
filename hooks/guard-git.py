@@ -15,7 +15,8 @@ the rulesets, so for them this hook is the only thing between the agent and
           gh alias set | import    (an alias can hide a merge; agents never need one)
           --admin anywhere in a command that also runs gh, through any
           variable, pipe, xargs or wrapper (Never tier; the person types it)
-          gh api / curl merges: pulls/<n>/merge, GraphQL mergePullRequest
+          gh api / curl merges: pulls/<n>/merge, GraphQL mergePullRequest,
+          repos/<o>/<r>/merges, and writes to git/refs/heads/main|master|develop
           (Never tier; use gh pr merge, which this hook routes)
 
 Runs on every tool whose input has a `command` string: Bash, Monitor and
@@ -23,6 +24,7 @@ PowerShell in Claude Code 2.1.335, and any later shell-running tool. It also
 denies PR-merge MCP tools (a name containing `merge_pull_request`, `merge_pr`
 or `pull_request_merge`, e.g. mcp__github__merge_pull_request): they are a
 REST merge, the API path that skips the rulesets for org admins (Never tier).
+Any other MCP tool whose input has a `command` string gets the command checks.
 Pushes through MCP file tools (push_files, create_or_update_file) to a
 protected branch ask, like `git push` to it.
 
@@ -301,6 +303,15 @@ INDIRECT = re.compile(r"[$`]|\bxargs\b|\beval\b")
 ALIAS = re.compile(r"\balias\s+(set|import)\b")
 MERGE_WORD = re.compile(r"merge", re.I)
 API_MERGE = re.compile(r"pulls/[^\s/]+/merge\b|\bmergePullRequest\b")
+# `POST repos/<o>/<r>/merges` merges a branch into another with no PR, and a
+# write to `git/refs/heads/<protected>` moves the branch: both skip PR rules.
+API_BRANCH_MERGE = re.compile(r"repos/[^\s/]+/[^\s/]+/merges\b")
+API_PROTECTED_REF = re.compile(r"git/refs/heads/(main|master|develop)\b")
+# A write: an explicit method, or gh api fields (which make it a POST).
+API_WRITE_METHOD = re.compile(
+    r"(-X\s*|--method[=\s]+|--request[=\s]+)(PATCH|PUT|POST|DELETE)\b|\s(-[fF]|--field|--raw-field|--input)[\s=]"
+    r"|\s-d\s|--data\b", re.I)
+API_CREATE_PROTECTED_REF = re.compile(r"git/refs\b.*\bref=refs/heads/(main|master|develop)\b", re.S)
 ADMIN_MSG = (
     "`gh pr merge --admin` bypasses required checks and review. Never tier: the "
     "person runs it themselves. Fix the checks or ask in the inbox. (A `gh pr merge` "
@@ -313,6 +324,12 @@ ALIAS_MSG = (
 API_MSG = (
     "Merging through the API (`pulls/<n>/merge`, GraphQL mergePullRequest) skips the "
     "merge rules this hook applies. Never tier: use `gh pr merge` instead."
+)
+
+API_REF_MSG = (
+    "Merging branches (`repos/<o>/<r>/merges`) or moving main/master/develop "
+    "(`git/refs/heads/<branch>`) through the API skips the PR rules. Never tier: "
+    "open a PR and use `gh pr merge`, which this hook routes."
 )
 
 
@@ -347,10 +364,13 @@ def never_tier(command):
     if gh and MERGE_LINE.search(norm) and (ADMIN_FLAG.search(norm) or (
             ADMIN_WORD.search(norm) and INDIRECT.search(norm) and MERGE_WORD.search(norm))):
         return "deny", ADMIN_MSG
-    if API_MERGE.search(norm) and (
-        (gh and re.search(r"\bapi\b", norm)) or "api.github.com" in norm
-    ):
+    api = (gh and re.search(r"\bapi\b", norm)) or "api.github.com" in norm
+    if API_MERGE.search(norm) and api:
         return "deny", API_MSG
+    if api and (API_BRANCH_MERGE.search(norm) or (
+            API_PROTECTED_REF.search(norm) and API_WRITE_METHOD.search(norm))
+            or API_CREATE_PROTECTED_REF.search(norm)):
+        return "deny", API_REF_MSG
     return None
 
 
@@ -404,7 +424,10 @@ def main():
                 v = ("deny", MCP_MSG) if MCP_MERGE.search(tool) else None
             if v:
                 emit(*v)
-            return
+                return
+            # An MCP tool that runs shell ({command: …}) gets the command checks.
+            if not (isinstance(inp, dict) and isinstance(inp.get("command"), str)):
+                return
         # Bash, Monitor, PowerShell, and any other tool that carries a command.
         command = inp.get("command") if isinstance(inp, dict) else None
         if not isinstance(command, str) or not command:

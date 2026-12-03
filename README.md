@@ -51,7 +51,9 @@ cd ~/dev/agent-framework
 ```
 
 Run it from the main checkout. From a git worktree it refuses (that would point
-the live hooks at unreviewed code) unless you pass `--from-worktree`.
+the live hooks at unreviewed code). A person who means it passes
+`--from-worktree`; `prod-guard` denies that flag to agents (Never tier) unless
+`HOME=`/`CLAUDE_HOME=` points the install at a scratch home.
 
 `install.sh` symlinks `skills/*`, `hooks/*` and `bin/*` into `~/.claude`, and the
 repo itself to `~/.claude/agent-framework`. Anything it replaces goes to
@@ -113,8 +115,10 @@ prod is logged only until you set `exec_enforce_from`.
 
 Some rules ignore dates and are always on (Never tier): `guard-git` denies a
 `gh pr merge` or `gh api` command that mentions `--admin` (PR and issue text in
-`--body`/`--title` is data), `gh alias set|import`, API merges and PR-merge MCP
-tools (`mcp__github__merge_pull_request` and alike); `prod-guard` denies agent writes (including links, `sed -i`, `plutil`,
+`--body`/`--title` is data), `gh alias set|import`, API merges (`pulls/<n>/merge`,
+`repos/<o>/<r>/merges`, writes to `git/refs/heads/main|master|develop`) and PR-merge MCP
+tools (`mcp__github__merge_pull_request` and alike); `prod-guard` denies
+`install.sh --from-worktree`, and agent writes (including links, `sed -i`, `plutil`,
 archive extraction and git checkouts) to `~/.claude/state/director/`,
 `agent-framework.local.json`, `~/.claude/hooks/` and `~/.claude/bin/` (and the
 files their links point to), the install checkout's `hooks/` and `bin/`, and
@@ -126,7 +130,8 @@ from a terminal (`git pull` there is denied to agents; worktrees are fine).
 
 The guard hooks use the `*` matcher on purpose: every tool whose input has a
 `command` string is checked like Bash (in Claude Code 2.1.335 that is Bash,
-Monitor and PowerShell), so a new shell-running tool can't skip them. Env
+Monitor and PowerShell, plus any MCP tool with a `command` field), so a new
+shell-running tool can't skip them. Env
 overrides of the config, state and inbox paths (`AGENT_FRAMEWORK_*`) are
 honoured only when they point inside `~/.claude`.
 
@@ -161,16 +166,32 @@ scope on purpose (each was a reviewer payload):
 - **The REPL tool** (JavaScript that calls other tools) is not enabled in
   Claude Code 2.1.335; if it ships, its inner calls need checking.
 - **Filtered dumps**: `env | grep AWS` or `docker compose config | grep url`
-  are allowed. A grep that looks for token/key/secret/pass/cred/auth is a print;
-  any other grep is taken as the agent narrowing to non-secret lines.
+  are allowed. A grep that looks for token/key/secret/pass/auth is a print,
+  unless a later stage keeps names or counts only (`cut -d= -f1`,
+  `sed 's/=.*//'`, `awk -F= '{print $1}'`, `grep -c|-l`, `wc`); any other grep
+  is taken as the agent narrowing to non-secret lines.
+- **A secret passed as an argument** (`$(gh auth token)`) is fine only for a
+  short list of consumers that use it without echoing it: curl/wget/httpie
+  without a verbose or debug flag, DB clients, `gh api`, registry logins,
+  `docker|podman run|create|exec -e NAME=$(…)`, `export`/`declare` and `test`. Anything else that gets it as text prints or
+  publishes it (`gh pr comment --body`, `git commit -m`, envsubst, `kubectl
+  create secret --from-literal=…`; use `--from-file` or stdin there). A `gh api
+  -f field=$(…)` is trusted as a consumer; the API call decides where it lands.
+  `set -x` (or `bash -x`) makes every later expansion a print.
 - **`helm get manifest`** is allowed: it is the normal way to debug a release.
   Secret manifests in it are base64, not hidden; `helm get values|all` is denied.
 - **Copies across sessions**: a file that got a secret (`cp .env /tmp/e`,
-  `kubectl get secret … > /tmp/s`) is remembered for the session that wrote it
-  (`~/.claude/state/prod-guard/`), not for others.
-- **Variables named for what they hold**: `echo $GH_TOKEN` is denied by name
-  (`*TOKEN*`, `*KEY*`, `*SECRET*`, `*PASSWORD*`, …). `echo $CREDS` or a secret in
-  an innocently named variable that wasn't read in the same command is not.
+  `kubectl get secret … > /tmp/s`, `--out-file=`) is remembered for the session
+  that wrote it (`~/.claude/state/prod-guard/`, the newest 500 paths, files
+  pruned after 7 days), not for others. Overwriting it with `>` or deleting it
+  clears it; `>>` keeps it. A secret written by a program the hook doesn't
+  follow (a script, an editor) is not tracked.
+- **Variables named for what they hold**: `echo $GH_TOKEN` is denied by name: the
+  last `_` part is TOKEN, SECRET, PASSWORD, PASS or KEY, or the whole name is
+  TOKEN, SECRET or PASSWORD. Names that end in what they aren't
+  (`*_PATH`, `*_FILE`, `*_URL`, `*_ID`, `*_CREDENTIALS`) pass, and so does a
+  `for X in a b` loop variable. `echo $CREDS`, `$GH_PAT` or a secret in an
+  innocently named variable that wasn't read in the same command is not caught.
 - **The `Read` tool** on `.env` or a key file is not checked by these hooks; use
   `permissions.deny` entries such as `Read(**/.env)` if you need that floor.
 - **Other MCP servers that write**: CRM, mail, chat or Drive tools (create,
@@ -178,9 +199,14 @@ scope on purpose (each was a reviewer payload):
   `policies/autonomy.md`. Only GitHub merges and protected-branch pushes are
   checked. A k8s or database MCP server would need its own rules.
 - **DB writes**: a psql/mysql/mongosh write counts as prod only when the host is
-  in `prod_hosts` (or matches a prod pattern), or the URL comes from a
-  `$PROD_*` variable. A prod host reached through an alias or a local
-  `~/.pg_service.conf` entry is not seen.
+  in `prod_hosts` (or matches a prod pattern), set by `-h`, a URL, `host=`,
+  `PGHOST=`/`MYSQL_HOST=`/`DATABASE_URL=` in the same command, or the URL comes
+  from a `$PROD_*` variable. SQL piped in by echo/printf/cat/heredoc is read;
+  SQL from any other producer counts as a write. A prod host reached through an
+  alias, a variable exported in an earlier call, or a local
+  `~/.pg_service.conf` entry is not seen. `cloud-sql-proxy` / `gcloud sql
+  connect` to a prod-named instance is Ask tier unless the command goes through
+  `prod-ro.sh`.
 
 Model choices use tier words (top / normal / small). In Claude Code they map to
 the `opus` / `sonnet` / `haiku` aliases; map them to your own gateway aliases if you use one.

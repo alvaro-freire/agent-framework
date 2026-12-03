@@ -179,6 +179,34 @@ def _skip_dquote(s, i):
     raise ParseError("unterminated quote")
 
 
+def _dquote_subs(inner):
+    """Command substitutions inside a double-quoted string. An escaped \\$( or
+    \\` is literal text (`--body "use \\`env -S\\` here"` runs nothing)."""
+    subs, i, n = [], 0, len(inner)
+    while i < n:
+        c = inner[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "$" and inner[i + 1 : i + 2] == "(":
+            k = _match_paren(inner, i + 2)
+            if inner[i + 2 : i + 3] != "(":  # $(( arithmetic ))
+                subs.append(inner[i + 2 : k - 1])
+            i = k
+            continue
+        if c == "`":
+            j = i + 1
+            while j < n and inner[j] != "`":
+                j += 2 if inner[j] == "\\" else 1
+            if j >= n:
+                break
+            subs.append(inner[i + 1 : j])
+            i = j + 1
+            continue
+        i += 1
+    return subs
+
+
 def lex(s):
     """Tokens: ('w', Word) | ('op', op) | ('redir', fd, op) | ('nl',).
     Heredoc bodies are attached later by `tokens()`."""
@@ -260,11 +288,7 @@ def _read_word(s, i):
             quoted = True
             j = _skip_dquote(s, i + 1)
             inner = s[i + 1 : j - 1]
-            for m in re.finditer(r"\$\(", inner):
-                k = _match_paren(inner, m.end())
-                subs.append(inner[m.end() : k - 1])
-            for m in re.finditer(r"`([^`]*)`", inner):
-                subs.append(m.group(1))
+            subs.extend(_dquote_subs(inner))
             buf.append(re.sub(r"\\([\"\\$`])", r"\1", inner))
             i = j
             continue

@@ -8,11 +8,12 @@
 #
 # Anything it replaces is moved to ~/.claude/backup-<yyyy-mm-dd>/ first.
 # It never touches *.local.* files and is safe to run again.
-# Usage: ./install.sh [--dry-run] [--from-worktree]
+# Usage: ./install.sh [--dry-run]
 #
 # It refuses to run from a git worktree (a checkout whose .git is a file):
 # that would point the live hooks at unreviewed code. Install from the main
-# checkout; pass --from-worktree only when you mean it.
+# checkout. A person who really means to install a worktree passes
+# --from-worktree; the guards deny that flag to agents (Never tier).
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -24,12 +25,12 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) dry=true ;;
     --from-worktree) from_worktree=true ;;
-    *) echo "unknown option: $arg (usage: ./install.sh [--dry-run] [--from-worktree])" >&2; exit 2 ;;
+    *) echo "unknown option: $arg (usage: ./install.sh [--dry-run])" >&2; exit 2 ;;
   esac
 done
 if [ -f "$repo/.git" ] && ! $from_worktree; then
   echo "refusing: $repo is a git worktree; installing from it would point ~/.claude/hooks at unreviewed code." >&2
-  echo "Run install.sh from the main checkout, or pass --from-worktree if you mean it." >&2
+  echo "Install from the main checkout after the change is merged. Agents: stop here and ask the person who owns this install (inbox); don't look for a way around this." >&2
   exit 1
 fi
 
