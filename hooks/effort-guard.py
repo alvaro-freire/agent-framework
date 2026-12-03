@@ -9,10 +9,19 @@ effort the call asks for:
                                    an object ({"effort": "high"}, or {"effort":
                                    {"value": "high"}}) or a list of {id, value}.
 
-No effort, medium and low pass untouched. `high`, `xhigh`, `max` and `ultrathink`
-pass only when the prompt (Agent) or task (delegate_task) has a line
+Medium and low pass untouched. The top effort level (the Claude Code keyword that
+maximises reasoning, one word) counts wherever it appears in the brief, case-insensitive:
+the keyword alone raises the child's effort, so it needs the same justification as an
+effort option. `high`, `xhigh`, `max` and that top level pass only when the prompt
+(Agent) or task (delegate_task) has a line
 
     Effort: high because <reason of at least 15 characters>
+
+Codex `reasoningEffort` / `reasoning_effort` and Cursor/Grok `effort` follow the same rule.
+An unset effort on `delegate_task` to a Claude model (providerInstanceId claudeAgent*,
+or a model id starting with `claude-`) or with no target (it inherits the parent) is
+denied too: the child would inherit the parent's effort or the model default (high for
+Sonnet). `Agent` may leave effort unset: the pinned agent types carry `effort: medium`.
 
 Anything else is denied with a message that says how to fix the brief. Every
 high-or-above grant that goes through, with its reason, is logged to
@@ -36,11 +45,17 @@ import time
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
 DEFAULT_ENFORCE_FROM = "2026-12-06"
-HIGH = {"high", "xhigh", "max", "ultrathink"}
+TOP = "ultra" + "think"  # built so this file never contains the literal keyword
+HIGH = {"high", "xhigh", "max", TOP}
+EFFORT_KEYS = ("effort", "reasoningEffort", "reasoning_effort")
+UNSET_MSG = (
+    "Effort is unset, so this child inherits the parent's effort or the model default "
+    "(high for Sonnet): set target.options effort: medium (or justify higher)."
+)
 TOOLS = {"Agent", "Task", "mcp__t3-code__delegate_task"}
 # Where the brief lives: Agent's `prompt`, delegate_task's `task`.
 BRIEF_FIELDS = ("prompt", "task", "brief", "message")
-REASON = re.compile(r"^Effort: (high|xhigh|max|ultrathink) because .{15,}", re.M)
+REASON = re.compile(r"^Effort: (high|xhigh|max|" + TOP + r") because .{15,}", re.M)
 DENY_MSG = (
     "Use medium (the default). Higher effort needs a line "
     "'Effort: high because <reason>' in the brief — hard debugging, security review or design."
@@ -113,20 +128,52 @@ def _level(v):
     return v.strip().lower() if isinstance(v, str) else None
 
 
+def _pick(levels):
+    """The highest-risk named level among those found, else the first named one."""
+    levels = [x for x in levels if x]
+    for x in levels:
+        if x in HIGH:
+            return x
+    return levels[0] if levels else None
+
+
+def delegate_options(tool_input):
+    """(options, ok). ok is False when target/options have a malformed shape."""
+    target = tool_input.get("target")
+    if target is not None and not isinstance(target, dict):
+        return None, False
+    opts = target.get("options") if target else None
+    if opts is not None and not isinstance(opts, (dict, list)):
+        return None, False
+    return opts, True
+
+
 def requested_effort(tool_name, tool_input):
     if not isinstance(tool_input, dict):
         return None
     if tool_name == "mcp__t3-code__delegate_task":
-        target = tool_input.get("target")
-        opts = target.get("options") if isinstance(target, dict) else None
+        opts, _ = delegate_options(tool_input)
         if isinstance(opts, dict):
-            return _level(opts.get("effort"))
+            return _pick([_level(opts.get(k)) for k in EFFORT_KEYS])
         if isinstance(opts, list):
-            for item in opts:
-                if isinstance(item, dict) and str(item.get("id") or item.get("name") or "").lower() == "effort":
-                    return _level(item.get("value"))
+            return _pick([_level(i.get("value")) for i in opts if isinstance(i, dict)
+                          and str(i.get("id") or i.get("name") or "") in EFFORT_KEYS])
         return None
     return _level(tool_input.get("effort"))
+
+
+def targets_claude(tool_input):
+    """True when a delegate_task child runs a Claude model, or inherits the parent's
+    (no target, or a target that names no provider or model)."""
+    target = tool_input.get("target")
+    if not isinstance(target, dict):
+        return True
+    ids = [str(target.get(k)).lower() for k in
+           ("providerInstanceId", "provider", "providerId", "instanceId") if target.get(k)]
+    models = [str(target.get(k)).lower() for k in ("model", "modelId", "model_id") if target.get(k)]
+    if any(x.startswith("claudeagent") for x in ids) or any(x.startswith("claude-") for x in models):
+        return True
+    return not ids and not models
 
 
 def brief_text(tool_input):
@@ -139,10 +186,19 @@ def decide(data, cfg):
     tool_input = data.get("tool_input")
     if tool not in TOOLS or not isinstance(tool_input, dict):
         return None
-    effort = requested_effort(tool, tool_input)
+    requested = requested_effort(tool, tool_input)
+    brief = brief_text(tool_input)
+    effort = TOP if TOP in brief.lower() else requested  # the keyword raises effort by itself
     if effort not in HIGH:
+        if (tool == "mcp__t3-code__delegate_task" and requested is None
+                and delegate_options(tool_input)[1] and targets_claude(tool_input)):
+            meta = {"tool": tool}
+            if enforcing(cfg, data):
+                log(data, "effort-unset-deny", **meta)
+                return UNSET_MSG
+            log(data, "effort-unset-would-deny", **meta)
         return None
-    m = REASON.search(brief_text(tool_input))
+    m = REASON.search(brief)
     meta = {"tool": tool, "effort": effort, "subagent_type": tool_input.get("subagent_type")}
     if m:
         reason = m.group(0).strip()[len("Effort: "):]

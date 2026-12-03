@@ -11,6 +11,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOOK = os.path.join(HERE, "..", "hooks", "effort-guard.py")
 T3 = "mcp__t3-code__delegate_task"
+TOP = "ultra" + "think"  # the literal keyword raises effort when it appears in a prompt
 GOOD = "Effort: high because the failure only reproduces under load and needs deep tracing"
 PAST = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 FUTURE = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
@@ -59,9 +60,9 @@ class Base(unittest.TestCase):
         return {"tool_name": "Agent", "tool_input": ti, "session_id": "s", "cwd": "/x"}
 
     @staticmethod
-    def delegate(options, task="Do the thing."):
+    def delegate(options, task="Do the thing.", provider="claudeAgent", **target):
         return {"tool_name": T3, "session_id": "s", "cwd": "/x", "tool_input": {
-            "task": task, "target": {"provider": "claudeAgent", "options": options}}}
+            "task": task, "target": {"provider": provider, "options": options, **target}}}
 
 
 class Enforcing(Base):
@@ -70,9 +71,9 @@ class Enforcing(Base):
         self.config(PAST)
 
     def test_effort_missing_allows(self):
-        self.assertIsNone(self.run_hook(self.agent()))
-        self.assertIsNone(self.run_hook(self.delegate({})))
-        self.assertIsNone(self.run_hook({"tool_name": T3, "tool_input": {"task": "x"}}))
+        self.assertIsNone(self.run_hook(self.agent()))  # pinned agent types carry medium
+        self.assertIsNone(self.run_hook(self.delegate({}, provider="codex")))
+        self.assertIsNone(self.run_hook(self.delegate({}, provider="cursor", model="gpt-5")))
         self.assertEqual(self.logged(), [])
 
     def test_medium_and_low_allow(self):
@@ -82,7 +83,7 @@ class Enforcing(Base):
         self.assertEqual(self.logged(), [])
 
     def test_high_without_reason_denied(self):
-        for e in ("high", "xhigh", "max", "ultrathink", "High"):
+        for e in ("high", "xhigh", "max", TOP, "High"):
             out = self.run_hook(self.agent(e))
             self.assertTrue(self.denied(out), e)
             self.assertIn("Effort: high because", out["hookSpecificOutput"]["permissionDecisionReason"])
@@ -116,7 +117,44 @@ class Enforcing(Base):
         self.assertIsNone(self.run_hook(self.delegate(opts, "x\n" + GOOD)))
         self.assertEqual(self.logged()[-1]["effort"], "xhigh")
         self.assertIsNone(self.run_hook(self.delegate([{"id": "effort", "value": "medium"}])))
-        self.assertIsNone(self.run_hook(self.delegate([{"id": "model", "value": "opus"}, "junk", 3])))
+        self.assertIsNone(self.run_hook(self.delegate([{"id": "model", "value": "opus"}, "junk", 3], provider="codex")))
+
+    def test_keyword_in_brief_needs_reason(self):
+        for tool_input in ({"prompt": "Think hard: " + TOP.upper() + " please"},):
+            self.assertTrue(self.denied(self.run_hook(
+                {"tool_name": "Agent", "tool_input": tool_input})))
+        self.assertTrue(self.denied(self.run_hook(self.delegate({"effort": "medium"}, "go " + TOP))))
+        self.assertTrue(self.denied(self.run_hook(self.delegate({"effort": "medium"}, "go " + TOP.title()))))
+        ok = "Effort: " + TOP + " because the design needs deep multi-file reasoning"
+        self.assertIsNone(self.run_hook(self.delegate({"effort": "medium"}, ok)))
+        self.assertEqual(self.logged()[-1]["effort"], TOP)
+
+    def test_unset_effort_denied_for_claude_or_no_target(self):
+        hint = "set target.options effort: medium (or justify higher)"
+        for payload in (
+            self.delegate({}),
+            self.delegate(None),
+            self.delegate([{"id": "fastMode", "value": False}]),
+            self.delegate({}, provider="x", providerInstanceId="claudeAgent_2"),
+            self.delegate({}, provider="cursor", model="claude-opus-5"),
+            {"tool_name": T3, "tool_input": {"task": "x"}},
+            {"tool_name": T3, "tool_input": {"task": "x", "target": {}}},
+        ):
+            out = self.run_hook(payload)
+            self.assertTrue(self.denied(out), payload)
+            self.assertIn(hint, out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.run_hook(self.delegate({}, provider="x", providerInstanceId="codex_1")))
+
+    def test_unset_effort_reason_line_does_not_help(self):
+        self.assertTrue(self.denied(self.run_hook(self.delegate({}, GOOD))))
+
+    def test_codex_and_cursor_effort_keys_follow_the_rule(self):
+        for opts in ({"reasoningEffort": "high"}, {"reasoning_effort": "xhigh"},
+                     [{"id": "reasoningEffort", "value": "high"}]):
+            self.assertTrue(self.denied(self.run_hook(self.delegate(opts, provider="codex"))), opts)
+            self.assertIsNone(self.run_hook(self.delegate(opts, GOOD, provider="codex")))
+        self.assertIsNone(self.run_hook(self.delegate({"reasoningEffort": "medium"}, provider="codex")))
+        self.assertTrue(self.denied(self.run_hook(self.delegate({"effort": "high"}, provider="grok"))))
 
     def test_other_tools_ignored(self):
         self.assertIsNone(self.run_hook({"tool_name": "Bash", "tool_input": {"command": "ls", "effort": "max"}}))
@@ -139,12 +177,42 @@ class Enforcing(Base):
             self.assertIsNone(out)
 
 
+class Boundary(Base):
+    @classmethod
+    def load(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("effort_guard", HOOK)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_enforcement_starts_on_the_date_itself(self):
+        mod = self.load()
+        d = datetime.date(2026, 12, 6)
+        self.assertTrue(mod.enforcing({"enforce_from": d.isoformat()}, today=d))
+        self.assertFalse(mod.enforcing({"enforce_from": d.isoformat()}, today=d - datetime.timedelta(days=1)))
+
+    def test_enforce_from_today_denies(self):
+        self.config(datetime.date.today().isoformat())
+        self.assertTrue(self.denied(self.run_hook(self.agent("high"))))
+
+    def test_reason_minimum_is_15_characters(self):
+        self.config(PAST)
+        self.assertTrue(self.denied(self.run_hook(self.agent("high", "Effort: high because " + "x" * 14))))
+        self.assertIsNone(self.run_hook(self.agent("high", "Effort: high because " + "x" * 15)))
+
+
 class Observe(Base):
     def test_observe_logs_only(self):
         self.config(FUTURE)
         self.assertIsNone(self.run_hook(self.agent("high")))
         self.assertIsNone(self.run_hook(self.delegate({"effort": "max"})))
         self.assertEqual([r["event"] for r in self.logged()], ["effort-would-deny", "effort-would-deny"])
+
+    def test_observe_unset_effort_logs_only(self):
+        self.config(FUTURE)
+        self.assertIsNone(self.run_hook(self.delegate({})))
+        self.assertEqual([r["event"] for r in self.logged()], ["effort-unset-would-deny"])
 
     def test_observe_still_logs_grants(self):
         self.config(FUTURE)
