@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Count live Claude runs (sessions and subagents, directors not counted) that the
+# limits.py hook has marked. Exits 1 when the count is at or over the cap.
+# Usage: claude-inflight [--list]
+exec python3 -I "${CLAUDE_HOME:-$HOME/.claude}/hooks/limits.py" --inflight "$@"

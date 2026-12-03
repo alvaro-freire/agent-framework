@@ -22,6 +22,12 @@
       "terraform_prod_patterns": ["(^|/)envs/prod(/|$)", "(^|/)example-infra/terraform$"],
       "terraform_prod_backend_patterns": ["bucket\\s*=\\s*\"example-tf-prod-state\""],
       "read_only_wrappers": ["prod-ro.sh"]
-    }
+    },
+    "cleanup": {
+      "enforce_from": "2026-12-06",
+      "max_blocks": 2,
+      "pr_cache_s": 300
+    },
+    "effort_guard": { "enforce_from": "2026-12-06" }
   }
 }
