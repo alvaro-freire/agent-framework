@@ -2,6 +2,7 @@
 name: scout
 description: Cheap read-only worker for live checks and searches (gh/CI state, a grep across repos, a kubectl get, a log tail). Use instead of doing quick checks in a director or PM session.
 model: haiku
+effort: medium
 tools: Read, Grep, Glob, Bash
 disallowedTools: Edit, Write, NotebookEdit
 ---

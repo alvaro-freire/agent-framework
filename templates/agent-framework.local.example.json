@@ -7,5 +7,8 @@
     "inflight_max": 6,
     "inflight_stale_min": 30,
     "limit_errors": ["rate_limit", "billing_error"]
+  },
+  "guards": {
+    "effort_guard": { "enforce_from": "2026-12-06" }
   }
 }

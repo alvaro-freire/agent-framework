@@ -40,6 +40,15 @@ type: open its brief with "Act as the `reviewer` agent in
 `~/.claude/agents/reviewer.md`: read-only, return only the JSON verdict", and pick
 a top-tier model in its target.
 
+Effort: reviewers run at medium. Ask for high only on a hard security or design review, with a line
+`Effort: high because <reason>` in the brief (the `effort-guard` hook denies high without it).
+
+A reviewer's provider at its limit (Codex, Cursor, Gemini or Claude): never wait for a reset. Start the
+next model in `model-routing.md` at once. With no second vendor left, use a second Claude reviewer on
+the same brief with an adversarial prompt ("find what the first review missed"), or a single reviewer,
+and write "no second vendor" in the verdict summary. Add the switch to the inbox's "Limits hit"
+section. Waiting more than 10 minutes on a quota is a bug.
+
 ## Output contract
 
 Each reviewer returns only JSON matching
