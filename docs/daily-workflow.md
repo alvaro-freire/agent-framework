@@ -23,7 +23,9 @@ Start a director with `/direct <goal>`; resume a long-running project with
 
 A brief is the product. Every worker brief names: goal, scope, context (issue,
 files), acceptance criteria, the command that verifies it, what it must not do,
-and where to write the report. The worker returns a verdict and the report path,
+and where to write the report. Every done-when ends with "and you removed what
+you created (worktrees, clones, containers, servers)"; the cleanup hook blocks
+the worker's stop otherwise. The worker returns a verdict and the report path,
 in about five lines. The PM opens the report only when the verdict is not `pass`.
 
 ## Big work
