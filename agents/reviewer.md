@@ -19,3 +19,4 @@ head SHA, the lens (all lenses in one pass unless it says otherwise) and the spe
 - Look for places the change should also have touched (sibling steps, callers,
   other environments), not only the changed lines.
 - Never print secrets: locate them without reading their values.
+- Before you report, remove what you created (worktrees, clones, containers, servers); the cleanup hook will block otherwise.
