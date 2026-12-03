@@ -156,6 +156,19 @@ class Enforcing(Base):
         self.assertIsNone(self.run_hook(self.delegate({"reasoningEffort": "medium"}, provider="codex")))
         self.assertTrue(self.denied(self.run_hook(self.delegate({"effort": "high"}, provider="grok"))))
 
+    def test_codex_ultra_needs_a_reason(self):
+        opts = {"reasoningEffort": "ultra"}
+        self.assertTrue(self.denied(self.run_hook(self.delegate(opts, provider="codex"))))
+        good = "Effort: ultra because hard debugging across several services"
+        self.assertIsNone(self.run_hook(self.delegate(opts, good, provider="codex")))
+
+    def test_driver_kind_decides_claude_or_not(self):
+        def payload(**target):
+            return {"tool_name": T3, "session_id": "s", "cwd": "/x",
+                    "tool_input": {"task": "Do the thing.", "target": target}}
+        self.assertIsNone(self.run_hook(payload(driverKind="codex")))
+        self.assertTrue(self.denied(self.run_hook(payload(driverKind="claudeAgent"))))
+
     def test_other_tools_ignored(self):
         self.assertIsNone(self.run_hook({"tool_name": "Bash", "tool_input": {"command": "ls", "effort": "max"}}))
 

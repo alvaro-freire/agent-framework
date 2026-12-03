@@ -46,7 +46,7 @@ HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
 DEFAULT_ENFORCE_FROM = "2026-12-06"
 TOP = "ultra" + "think"  # built so this file never contains the literal keyword
-HIGH = {"high", "xhigh", "max", TOP}
+HIGH = {"high", "xhigh", "max", "ultra", TOP}  # "ultra" is Codex's top reasoningEffort
 EFFORT_KEYS = ("effort", "reasoningEffort", "reasoning_effort")
 UNSET_MSG = (
     "Effort is unset, so this child inherits the parent's effort or the model default "
@@ -55,7 +55,7 @@ UNSET_MSG = (
 TOOLS = {"Agent", "Task", "mcp__t3-code__delegate_task"}
 # Where the brief lives: Agent's `prompt`, delegate_task's `task`.
 BRIEF_FIELDS = ("prompt", "task", "brief", "message")
-REASON = re.compile(r"^Effort: (high|xhigh|max|" + TOP + r") because .{15,}", re.M)
+REASON = re.compile(r"^Effort: (high|xhigh|max|ultra|" + TOP + r") because .{15,}", re.M)
 DENY_MSG = (
     "Use medium (the default). Higher effort needs a line "
     "'Effort: high because <reason>' in the brief — hard debugging, security review or design."
@@ -169,7 +169,7 @@ def targets_claude(tool_input):
     if not isinstance(target, dict):
         return True
     ids = [str(target.get(k)).lower() for k in
-           ("providerInstanceId", "provider", "providerId", "instanceId") if target.get(k)]
+           ("providerInstanceId", "provider", "providerId", "instanceId", "driverKind") if target.get(k)]
     models = [str(target.get(k)).lower() for k in ("model", "modelId", "model_id") if target.get(k)]
     if any(x.startswith("claudeagent") for x in ids) or any(x.startswith("claude-") for x in models):
         return True
