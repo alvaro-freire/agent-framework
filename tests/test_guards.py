@@ -318,7 +318,7 @@ class DirectorGuard(HookCase):
             self.assertIsNone(self.own())
         out = self.own()
         self.assertEqual(out["permissionDecision"], "deny")
-        self.assertIn("worker brief", out["permissionDecisionReason"])
+        self.assertIn("ask your PM", out["permissionDecisionReason"])
         self.assertIsNone(self.tool("Agent", {"prompt": "do it", "description": "x"}))
         self.tool("Agent", {"prompt": "do it"}, hook_event_name="PostToolUse", tool_response={})
         self.assertIsNone(self.own())
@@ -453,6 +453,243 @@ class DirectorGuard(HookCase):
             f.write("not json")
         for _ in range(5):
             self.assertIsNone(self.own())
+
+
+# ------------------------------------------------------------------ director-guard: PM-only (observe)
+
+
+class DirectorPmOnly(HookCase):
+    hook = "director-guard.py"
+    SID = "sess-pm"
+
+    def setUp(self):
+        super().setUp()
+        # enforce_from far in the future: the own-work budget stays out of the way.
+        self.write_config({"director_guard": {"enforce_from": FUTURE, "budget": 100}})
+
+    def director(self):
+        self.run_hook({"session_id": self.SID, "hook_event_name": "UserPromptSubmit",
+                       "prompt": "/direct ship it"})
+
+    def tool(self, name, inp, **extra):
+        p = {"session_id": self.SID, "hook_event_name": "PreToolUse", "tool_name": name,
+             "tool_input": inp, "cwd": "/repo"}
+        p.update(extra)
+        return self.run_hook(p)
+
+    def direct_work(self):
+        return [r for r in self.observed() if r["event"] == "director-direct-work"]
+
+    def assertLogged(self, name, inp, kind):
+        before = len(self.direct_work())
+        self.assertIsNone(self.tool(name, inp), "must never deny")
+        new = self.direct_work()[before:]
+        self.assertEqual([r["kind"] for r in new], [kind], (name, inp))
+        self.assertIs(new[0]["enforced"], False)
+
+    def assertNotLogged(self, name, inp, **extra):
+        before = len(self.direct_work())
+        self.tool(name, inp, **extra)
+        self.assertEqual(len(self.direct_work()), before, (name, inp))
+
+    def test_every_agent_type_is_logged(self):
+        self.director()
+        for t in ("implementer", "reviewer", "scout", "general-purpose", "Explore", "Plan", "custom"):
+            self.assertLogged("Agent", {"subagent_type": t, "prompt": "x"}, "agent")
+        self.assertLogged("Agent", {"prompt": "no type"}, "agent")  # defaults to general-purpose
+        self.assertLogged("Task", {"subagent_type": "scout", "prompt": "x"}, "agent")
+
+    def test_non_pm_launch_logged_pm_brief_not(self):
+        self.director()
+        for t, k in (("mcp__t3-code__delegate_task", "task"), ("mcp__t3-code__t3_thread_launch", "message")):
+            self.assertLogged(t, {k: "Fix the bug in repo X"}, "non-pm-launch")
+            self.assertLogged(t, {}, "non-pm-launch")
+            self.assertNotLogged(t, {k: "Act as the PM for the billing workstream. Goal: ..."})
+        # a key from another tool's schema is not the brief
+        self.assertLogged("mcp__t3-code__t3_thread_launch", {"task": "Act as the PM for X"}, "non-pm-launch")
+        self.assertLogged("mcp__t3-code__delegate_task", {"message": "Act as the PM for X"}, "non-pm-launch")
+        self.assertLogged("mcp__t3-code__create_threads",
+                          {"threads": [{"prompt": "Act as the PM for A"}, {"prompt": "do X"}]}, "non-pm-launch")
+        self.assertNotLogged("mcp__t3-code__create_threads",
+                             {"threads": [{"prompt": "Act as the PM for A"}, {"prompt": "  Act as the PM for B"}]})
+
+    def test_graphql_query_not_logged(self):
+        self.director()
+        self.assertNotLogged("Bash", {"command": 'gh api graphql -f query="query{viewer{login}}"'})
+
+    def test_real_pm_launch_shape_not_logged(self):
+        self.director()
+        inp = {"task": "Act as the PM ...", "description": "billing PM",
+               "target": {"options": {"effort": "medium"}}}
+        self.assertNotLogged("mcp__t3-code__delegate_task", inp)
+        self.assertNotLogged("mcp__t3-code__delegate_task",
+                             {"task": "# Brief\n\nAct as the PM for X", "description": "d"})
+        self.assertNotLogged("mcp__t3-code__t3_thread_launch", {"message": "\n\nAct as the PM for X"})
+        # a PM-looking description does not rescue a worker brief
+        self.assertLogged("mcp__t3-code__delegate_task",
+                          {"task": "Fix bug", "description": "Act as the PM"}, "non-pm-launch")
+
+    def test_create_threads_checks_every_thread(self):
+        self.director()
+        tool = "mcp__t3-code__create_threads"
+        for k in ("message", "prompt", "task", "initialMessage"):
+            self.assertNotLogged(tool, {"threads": [{k: "Act as the PM for A"}, {k: "Act as the PM for B"}]})
+        self.assertLogged(tool, {"threads": [{"message": "Act as the PM for A"}, {"message": "do X"}]},
+                          "non-pm-launch")
+        self.tool(tool, {"threads": [{"message": "Act as the PM for A"}, {"title": "no brief"}]})
+        self.assertEqual(self.direct_work()[-1]["what"], "(no brief key)")
+        self.tool("mcp__t3-code__t3_thread_launch", {"title": "x"})
+        self.assertEqual(self.direct_work()[-1]["what"], "(no brief key)")
+
+    def test_git_tag_listing_not_logged(self):
+        self.director()
+        for cmd in ("git tag", "git tag -l", "git tag --list 'v*'", "git tag --contains HEAD",
+                    "git -C /r tag -n", "git tag --points-at HEAD", "git tag --sort=-v:refname",
+                    "git tag --merged main", "git tag -l 'v*' --sort=-creatordate"):
+            self.assertNotLogged("Bash", {"command": cmd})
+        for cmd in ("git tag v1", "git tag -d v1", "git tag -a v1 -m x", "git tag --delete v1",
+                    "git tag -s v1", "git tag -f v1", "git tag v1 abc123"):
+            self.assertLogged("Bash", {"command": cmd}, "git-write")
+
+    def test_graphql_mutation_parsed_not_substring(self):
+        self.director()
+        for cmd in ('gh api graphql -f query=\'query{search(query:"mutation",type:ISSUE,first:1){issueCount}}\'',
+                    "gh api graphql -f query='# mutation later\nquery{viewer{login}}'",
+                    "gh api graphql -F owner=mutation -f query='query{viewer{login}}'"):
+            self.assertNotLogged("Bash", {"command": cmd})
+        self.assertLogged("Bash", {"command": "gh api graphql -f query='# c\n  mutation { addStar(input:{starrableId:1}){clientMutationId} }'"}, "gh-write")
+        self.assertLogged("Bash", {"command": "gh api graphql -F query=@q.graphql"}, "gh-write")
+        self.assertLogged("Bash", {"command": "gh api graphql --input q.json"}, "gh-write")
+
+    def test_new_gh_writes_logged(self):
+        self.director()
+        for cmd in ("gh repo archive o/r", "gh repo unarchive o/r", "gh repo sync o/r", "gh repo fork o/r",
+                    "gh pr revert 3", "gh issue unlock 3", "gh release delete-asset v1 a.zip",
+                    "gh label clone o/r", "gh cache delete 1", "gh gist create a.txt",
+                    "gh gist edit abc", "gh gist delete abc"):
+            self.assertLogged("Bash", {"command": cmd}, "gh-write")
+        for cmd in ("gh gist list", "gh gist view abc", "gh cache list", "gh repo view o/r"):
+            self.assertNotLogged("Bash", {"command": cmd})
+
+    def test_create_threads_reports_first_bad_brief(self):
+        self.director()
+        self.tool("mcp__t3-code__create_threads",
+                  {"threads": [{"message": "Act as the PM for A"}, {"message": "do X"}]})
+        self.assertEqual(self.direct_work()[-1]["what"], "do X")
+
+    def test_shell_actions_logged(self):
+        self.director()
+        cases = [
+            ("gh pr merge 12 -R o/r --squash", "gh-merge"),
+            ("gh api -X PUT repos/o/r/pulls/12/merge", "gh-merge"),
+            ("gh api --method PUT /repos/o/r/pulls/12/merge -f merge_method=squash", "gh-merge"),
+            ("gh pr create --title x", "gh-write"),
+            ("gh pr edit 3 --add-label x", "gh-write"),
+            ("gh pr comment 3 -b hi", "gh-write"),
+            ("gh pr close 3", "gh-write"),
+            ("gh pr reopen 3", "gh-write"),
+            ("gh pr review 3 --approve", "gh-write"),
+            ("gh issue create -R o/r -t x", "gh-write"),
+            ("gh issue edit 3 --body x", "gh-write"),
+            ("gh issue comment 3 -b x", "gh-write"),
+            ("gh issue close 3", "gh-write"),
+            ("gh issue reopen 3", "gh-write"),
+            ("gh api -X POST repos/o/r/issues -f title=x", "gh-write"),
+            ("gh api -X PATCH repos/o/r/issues/3", "gh-write"),
+            ("gh api -X DELETE repos/o/r/git/refs/heads/x", "gh-write"),
+            ("gh api repos/o/r/issues -f title=x", "gh-write"),
+            ("git commit -m x", "git-write"),
+            ("git -C /repo push origin HEAD", "git-write"),
+            ("cd /repo && git push", "git-write"),
+            ("kubectl get pods -n x", "kubectl"),
+            ("kubectl delete pod x", "kubectl"),
+            ("curl -s https://example.com", "curl"),
+            ("wget -qO- https://example.com", "curl"),
+            ('gh api graphql -f query="mutation{addStar(input:{starrableId:1}){clientMutationId}}"', "gh-write"),
+            ('gh api graphql -f query="mutation{mergePullRequest(input:{pullRequestId:1}){clientMutationId}}"', "gh-merge"),
+            ('gh api graphql -f query="mutation{enablePullRequestAutoMerge(input:{pullRequestId:1}){clientMutationId}}"', "gh-merge"),
+            ("git merge main", "git-write"), ("git rebase main", "git-write"), ("git reset --hard x", "git-write"),
+            ("git tag v1", "git-write"), ("git cherry-pick abc", "git-write"), ("git revert abc", "git-write"),
+            ("gh pr update-branch 3", "gh-write"), ("gh pr lock 3", "gh-write"), ("gh pr unlock 3", "gh-write"),
+            ("gh issue delete 3", "gh-write"), ("gh issue transfer 3 o/r", "gh-write"),
+            ("gh issue develop 3", "gh-write"), ("gh issue pin 3", "gh-write"),
+            ("gh issue unpin 3", "gh-write"), ("gh issue lock 3", "gh-write"),
+            ("gh workflow run ci.yml", "gh-write"), ("gh workflow enable ci.yml", "gh-write"),
+            ("gh workflow disable ci.yml", "gh-write"), ("gh run rerun 9", "gh-write"),
+            ("gh run cancel 9", "gh-write"), ("gh run delete 9", "gh-write"),
+            ("gh release create v1", "gh-write"), ("gh release edit v1", "gh-write"),
+            ("gh release delete v1", "gh-write"), ("gh release upload v1 a.zip", "gh-write"),
+            ("gh label create x", "gh-write"), ("gh label edit x", "gh-write"), ("gh label delete x", "gh-write"),
+            ("gh repo create o/r", "gh-write"), ("gh repo delete o/r", "gh-write"),
+            ("gh repo edit o/r", "gh-write"), ("gh repo rename n", "gh-write"),
+            ("gh secret set X", "gh-write"), ("gh secret delete X", "gh-write"),
+            ("gh variable set X", "gh-write"), ("gh variable delete X", "gh-write"),
+            ("echo hi | curl -d @- https://example.com", "curl"),
+        ]
+        for cmd, kind in cases:
+            self.assertLogged("Bash", {"command": cmd}, kind)
+
+    def test_any_tool_with_a_command_is_checked(self):
+        self.director()
+        self.assertLogged("Monitor", {"command": "kubectl get pods"}, "kubectl")
+
+    def test_free_reads_not_logged(self):
+        self.director()
+        for cmd in ("gh pr view 12 -R o/r --json state", "gh pr checks 12", "gh pr list", "gh issue view 3",
+                    "gh run list", "gh api repos/o/r/pulls/12", "gh api -X GET repos/o/r/issues",
+                    "git status", "git log --oneline -3", "git -C /repo fetch", "ls ~/.claude/inbox"):
+            self.assertNotLogged("Bash", {"command": cmd})
+        self.assertNotLogged("Read", {"file_path": "/repo/a.py"})
+        self.assertNotLogged("SendMessage", {"to": "pm", "message": "status?"})
+
+    def test_quoted_and_heredoc_mentions_not_logged(self):
+        self.director()
+        self.assertNotLogged("Bash", {"command": "echo 'run kubectl get pods and gh pr merge 3'"})
+        self.assertNotLogged("Bash", {"command": 'grep -n "git push" ~/.claude/inbox/x.md'})
+        self.assertNotLogged("Bash", {"command": (
+            "cat >> ~/.claude/inbox/2026-12-09.md <<'EOF'\n"
+            "- ask the PM to run kubectl rollout and gh pr merge 5, then curl the health URL\n"
+            "EOF")})
+
+    def test_subagent_calls_not_logged(self):
+        self.director()
+        self.assertNotLogged("Agent", {"subagent_type": "scout", "prompt": "x"}, agent_id="a1")
+        self.assertNotLogged("Bash", {"command": "kubectl get pods"}, agent_id="a1")
+
+    def test_non_director_and_pm_sessions_not_logged(self):
+        # no marker: a PM, a worker or a plain session
+        for name, inp in (("Agent", {"subagent_type": "implementer", "prompt": "x"}),
+                          ("Bash", {"command": "gh pr merge 3"}),
+                          ("Bash", {"command": "kubectl get pods"}),
+                          ("mcp__t3-code__delegate_task", {"task": "do X"})):
+            self.assertNotLogged(name, inp)
+
+    def test_date_gate_has_no_default_and_never_denies(self):
+        self.director()
+        self.tool("Bash", {"command": "curl x"})
+        self.assertIs(self.direct_work()[-1]["date_reached"], False)
+        self.write_config({"director_guard": {"enforce_from": FUTURE, "budget": 100,
+                                              "pm_only_enforce_from": PAST}})
+        self.assertIsNone(self.tool("Bash", {"command": "curl x"}))
+        last = self.direct_work()[-1]
+        self.assertIs(last["date_reached"], True)
+        self.assertIs(last["enforced"], False)
+
+    def test_malformed_date_observes_and_warns(self):
+        self.director()
+        self.write_config({"director_guard": {"enforce_from": FUTURE, "budget": 100,
+                                              "pm_only_enforce_from": "soon"}})
+        self.assertIsNone(self.tool("Bash", {"command": "curl x"}))
+        warn = [r for r in self.observed() if r["event"] == "config-warning"]
+        self.assertEqual(warn[0]["key"], "pm_only_enforce_from")
+        self.assertIs(self.direct_work()[-1]["enforced"], False)
+
+    def test_own_work_budget_unchanged(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        self.director()
+        for _ in range(3):
+            self.assertIsNone(self.tool("Bash", {"command": "kubectl get pods"}))
+        self.assertEqual(self.tool("Bash", {"command": "kubectl get pods"})["permissionDecision"], "deny")
 
 
 # ------------------------------------------------------------------ review fixes (round 1)

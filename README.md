@@ -32,7 +32,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
 | `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push (also through MCP file tools), merges outside internal repos; denies `git add -A`, `--admin` on `gh pr merge`/`gh api`, `gh alias set/import`, API merges and PR-merge MCP tools |
 | `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, and commands that print secrets or tokens |
-| `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations |
+| `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations; observe-only `director-direct-work` log for work the director should leave to a PM (Agent/Task, a `delegate_task` brief (`task`/`prompt`) not starting "Act as the PM", `gh pr merge` and other gh writes (graphql only for mutations), `git commit`/`push`/`merge`/`rebase`/`reset`/`tag`/`cherry-pick`/`revert`, `kubectl`, `curl`/`wget`), gated by `pm_only_enforce_from` (no default) |
 | `hooks/lib/shellparse.py` | shared, quote-aware parsing of Bash commands for the guards (not linked into `~/.claude`) |
 | `skills/hands-on` | `/hands-on`: the user grants a director session 15 own-work calls |
 | `hooks/cleanup.py` | PreToolUse + PostToolUse + Stop + SubagentStop: records worktrees, clones, containers, clusters and servers an agent creates; blocks the stop until they're removed or kept with `leftover keep` |
@@ -153,6 +153,10 @@ reads `guards.prod_guard.prod_patterns`, `prod_hosts`,
 context names there. By default a name is prod only when "prod" is its first or
 last part (`shop-prod`, `prod-cluster`, not `shop-prod-dev`). `kubectl exec` in
 prod is logged only until you set `exec_enforce_from`.
+
+The director's PM-only check (`director-direct-work` records in `hook-observe.jsonl`) has its
+own key, `guards.director_guard.pm_only_enforce_from`, with no default. It only logs, with
+`enforced: false`, and `date_reached` shows whether the date has passed; denying is a separate change.
 
 Some rules ignore dates and are always on (Never tier): `guard-git` denies a
 `gh pr merge` or `gh api` command that mentions `--admin` (PR and issue text in
