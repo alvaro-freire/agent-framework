@@ -501,10 +501,13 @@ class DirectorPmOnly(HookCase):
 
     def test_non_pm_launch_logged_pm_brief_not(self):
         self.director()
-        for t in ("mcp__t3-code__delegate_task", "mcp__t3-code__t3_thread_launch"):
-            self.assertLogged(t, {"prompt": "Fix the bug in repo X"}, "non-pm-launch")
+        for t, k in (("mcp__t3-code__delegate_task", "task"), ("mcp__t3-code__t3_thread_launch", "message")):
+            self.assertLogged(t, {k: "Fix the bug in repo X"}, "non-pm-launch")
             self.assertLogged(t, {}, "non-pm-launch")
-            self.assertNotLogged(t, {"prompt": "Act as the PM for the billing workstream. Goal: ..."})
+            self.assertNotLogged(t, {k: "Act as the PM for the billing workstream. Goal: ..."})
+        # a key from another tool's schema is not the brief
+        self.assertLogged("mcp__t3-code__t3_thread_launch", {"task": "Act as the PM for X"}, "non-pm-launch")
+        self.assertLogged("mcp__t3-code__delegate_task", {"message": "Act as the PM for X"}, "non-pm-launch")
         self.assertLogged("mcp__t3-code__create_threads",
                           {"threads": [{"prompt": "Act as the PM for A"}, {"prompt": "do X"}]}, "non-pm-launch")
         self.assertNotLogged("mcp__t3-code__create_threads",
@@ -521,15 +524,57 @@ class DirectorPmOnly(HookCase):
         self.assertNotLogged("mcp__t3-code__delegate_task", inp)
         self.assertNotLogged("mcp__t3-code__delegate_task",
                              {"task": "# Brief\n\nAct as the PM for X", "description": "d"})
-        self.assertNotLogged("mcp__t3-code__t3_thread_launch", {"prompt": "\n\nAct as the PM for X"})
+        self.assertNotLogged("mcp__t3-code__t3_thread_launch", {"message": "\n\nAct as the PM for X"})
         # a PM-looking description does not rescue a worker brief
         self.assertLogged("mcp__t3-code__delegate_task",
                           {"task": "Fix bug", "description": "Act as the PM"}, "non-pm-launch")
 
+    def test_create_threads_checks_every_thread(self):
+        self.director()
+        tool = "mcp__t3-code__create_threads"
+        for k in ("message", "prompt", "task", "initialMessage"):
+            self.assertNotLogged(tool, {"threads": [{k: "Act as the PM for A"}, {k: "Act as the PM for B"}]})
+        self.assertLogged(tool, {"threads": [{"message": "Act as the PM for A"}, {"message": "do X"}]},
+                          "non-pm-launch")
+        self.tool(tool, {"threads": [{"message": "Act as the PM for A"}, {"title": "no brief"}]})
+        self.assertEqual(self.direct_work()[-1]["what"], "(no brief key)")
+        self.tool("mcp__t3-code__t3_thread_launch", {"title": "x"})
+        self.assertEqual(self.direct_work()[-1]["what"], "(no brief key)")
+
+    def test_git_tag_listing_not_logged(self):
+        self.director()
+        for cmd in ("git tag", "git tag -l", "git tag --list 'v*'", "git tag --contains HEAD",
+                    "git -C /r tag -n", "git tag --points-at HEAD", "git tag --sort=-v:refname",
+                    "git tag --merged main", "git tag -l 'v*' --sort=-creatordate"):
+            self.assertNotLogged("Bash", {"command": cmd})
+        for cmd in ("git tag v1", "git tag -d v1", "git tag -a v1 -m x", "git tag --delete v1",
+                    "git tag -s v1", "git tag -f v1", "git tag v1 abc123"):
+            self.assertLogged("Bash", {"command": cmd}, "git-write")
+
+    def test_graphql_mutation_parsed_not_substring(self):
+        self.director()
+        for cmd in ('gh api graphql -f query=\'query{search(query:"mutation",type:ISSUE,first:1){issueCount}}\'',
+                    "gh api graphql -f query='# mutation later\nquery{viewer{login}}'",
+                    "gh api graphql -F owner=mutation -f query='query{viewer{login}}'"):
+            self.assertNotLogged("Bash", {"command": cmd})
+        self.assertLogged("Bash", {"command": "gh api graphql -f query='# c\n  mutation { addStar(input:{starrableId:1}){clientMutationId} }'"}, "gh-write")
+        self.assertLogged("Bash", {"command": "gh api graphql -F query=@q.graphql"}, "gh-write")
+        self.assertLogged("Bash", {"command": "gh api graphql --input q.json"}, "gh-write")
+
+    def test_new_gh_writes_logged(self):
+        self.director()
+        for cmd in ("gh repo archive o/r", "gh repo unarchive o/r", "gh repo sync o/r", "gh repo fork o/r",
+                    "gh pr revert 3", "gh issue unlock 3", "gh release delete-asset v1 a.zip",
+                    "gh label clone o/r", "gh cache delete 1", "gh gist create a.txt",
+                    "gh gist edit abc", "gh gist delete abc"):
+            self.assertLogged("Bash", {"command": cmd}, "gh-write")
+        for cmd in ("gh gist list", "gh gist view abc", "gh cache list", "gh repo view o/r"):
+            self.assertNotLogged("Bash", {"command": cmd})
+
     def test_create_threads_reports_first_bad_brief(self):
         self.director()
         self.tool("mcp__t3-code__create_threads",
-                  {"threads": [{"prompt": "Act as the PM for A"}, {"prompt": "do X"}]})
+                  {"threads": [{"message": "Act as the PM for A"}, {"message": "do X"}]})
         self.assertEqual(self.direct_work()[-1]["what"], "do X")
 
     def test_shell_actions_logged(self):
@@ -616,7 +661,7 @@ class DirectorPmOnly(HookCase):
         for name, inp in (("Agent", {"subagent_type": "implementer", "prompt": "x"}),
                           ("Bash", {"command": "gh pr merge 3"}),
                           ("Bash", {"command": "kubectl get pods"}),
-                          ("mcp__t3-code__delegate_task", {"prompt": "do X"})):
+                          ("mcp__t3-code__delegate_task", {"task": "do X"})):
             self.assertNotLogged(name, inp)
 
     def test_date_gate_has_no_default_and_never_denies(self):

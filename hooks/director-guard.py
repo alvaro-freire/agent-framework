@@ -176,22 +176,36 @@ VALUE_FLAGS = {
 # PM-only check (observe only). A PM brief starts with this marker.
 PM_BRIEF = re.compile(r"^(?:\s*#[^\n]*\n|\s*\n)*\s*Act as the PM\b", re.I)
 PM_LAUNCH_T3 = re.compile(r"^mcp__t3-code__(delegate_task|t3_thread_launch|create_threads)$")
-# Only the brief itself: description/title/goal are labels, not the brief.
-BRIEF_KEYS = {"task", "prompt", "brief", "initialMessage", "initial_message"}
+# Only the brief itself (description/title/goal are labels), keyed per tool's real schema.
+BRIEF_KEYS = {
+    "mcp__t3-code__delegate_task": ("task",),
+    "mcp__t3-code__t3_thread_launch": ("message",),
+}
+THREAD_BRIEF_KEYS = ("message", "prompt", "task", "initialMessage")
 GH_WRITE_SUB = {
     "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
-           "update-branch", "lock", "unlock"},
+           "update-branch", "lock", "unlock", "revert"},
     "issue": {"create", "edit", "comment", "close", "reopen", "delete", "transfer", "develop",
-              "pin", "unpin", "lock"},
+              "pin", "unpin", "lock", "unlock"},
     "workflow": {"run", "enable", "disable"},
     "run": {"rerun", "cancel", "delete"},
-    "release": {"create", "edit", "delete", "upload"},
-    "label": {"create", "edit", "delete"},
-    "repo": {"create", "delete", "edit", "rename"},
+    "release": {"create", "edit", "delete", "upload", "delete-asset"},
+    "label": {"create", "edit", "delete", "clone"},
+    "repo": {"create", "delete", "edit", "rename", "archive", "unarchive", "sync", "fork"},
+    "cache": {"delete"},
+    "gist": {"create", "edit", "delete"},
     "secret": {"set", "delete"},
     "variable": {"set", "delete"},
 }
 GIT_WRITE_SUB = {"commit", "push", "merge", "rebase", "reset", "tag", "cherry-pick", "revert"}
+# `git tag` lists unless it names a tag or deletes/creates one.
+TAG_LIST_LONG = {"--list", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged",
+                 "--sort", "--format", "--column", "--no-column"}
+TAG_WRITE_LONG = {"--delete", "--annotate", "--sign", "--force", "--local-user", "--message", "--file"}
+TAG_VALUE_FLAGS = {"-m", "-F", "-u", "--message", "--file", "--local-user", "--sort", "--format",
+                   "--contains", "--no-contains", "--points-at", "--merged", "--no-merged", "--cleanup"}
+GRAPHQL_MUTATION = re.compile(r"^\s*mutation\b", re.M)
+GQL_FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field")
 GRAPHQL_MERGE = re.compile(r"mergePullRequest|enablePullRequestAutoMerge")
 GH_VALUE_FLAGS = {"-R", "--repo", "--hostname"}
 GH_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -201,7 +215,7 @@ GH_MERGE_ROUTE = re.compile(r"pulls/\d+/merge|/merge(\s|$|\?)|mergePullRequest")
 
 DENY_MSG = (
     "Director: ask your PM (a PM brief or status request) instead of "
-    "doing it here. Free: gh view/checks, inbox, memory, research files. "
+    "doing it here. Free: inbox, memory, research files. "
     "The user can type /hands-on for {n} more calls."
 )
 
@@ -428,23 +442,63 @@ def free_bash(command, cwd=None):
     return True
 
 
-def briefs(inp):
-    """Every brief-like string in a T3 launch input (one per thread for create_threads)."""
-    out = []
+def _brief(d, keys):
+    if isinstance(d, dict):
+        for k in keys:
+            v = d.get(k)
+            if isinstance(v, str) and v.strip():
+                return v
+    return None
 
-    def walk(v, key=None):
-        if isinstance(v, str):
-            if key in BRIEF_KEYS:
-                out.append(v)
-        elif isinstance(v, dict):
-            for k, x in v.items():
-                walk(x, k)
-        elif isinstance(v, list):
-            for x in v:
-                walk(x, key)
 
-    walk(inp)
-    return out
+def briefs(tool, inp):
+    """One brief (str, or None when the key is absent) per thread the tool launches."""
+    if tool.endswith("create_threads"):
+        threads = inp.get("threads")
+        if isinstance(threads, list) and threads:
+            return [_brief(t, THREAD_BRIEF_KEYS) for t in threads]
+        return [None]
+    return [_brief(inp, BRIEF_KEYS.get(tool, ("task",)))]
+
+
+def tag_is_write(args):
+    """args after `tag`. Listing (no name, or any list flag) is a read."""
+    flags = set()
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            flags.add(a.split("=", 1)[0])
+        elif a.startswith("-") and len(a) > 1:
+            flags.update("-" + ch for ch in a[1:] if ch.isalpha())
+    if flags & TAG_LIST_LONG or "-l" in flags or "-n" in flags:
+        return False
+    if flags & TAG_WRITE_LONG or flags & {"-d", "-a", "-s", "-f", "-m", "-F", "-u"}:
+        return True
+    return bool(shellparse.positional(args, TAG_VALUE_FLAGS))
+
+
+def gql_kind(args):
+    """gh api graphql: only a mutation writes. A query we cannot read is unknown -> write."""
+    if any(a == "--input" or a.startswith("--input=") for a in args):
+        return "gh-write"
+    queries, i = [], 0
+    while i < len(args):
+        a, val = args[i], None
+        if a in GQL_FIELD_FLAGS and i + 1 < len(args):
+            val, i = args[i + 1], i + 1
+        elif a.startswith("--field=") or a.startswith("--raw-field="):
+            val = a.split("=", 1)[1]
+        if val is not None and val.startswith("query="):
+            queries.append(val[len("query="):])
+        i += 1
+    for q in queries:
+        if q.startswith("@"):
+            return "gh-write"
+        q = re.sub(r"#[^\n]*", "", q)
+        if GRAPHQL_MUTATION.search(q):
+            return "gh-merge" if GRAPHQL_MERGE.search(q) else "gh-write"
+    return None
 
 
 def gh_kind(argv):
@@ -460,10 +514,7 @@ def gh_kind(argv):
         text = " ".join(args)
         body = any(a in GH_BODY_FLAGS or a.startswith(("--field=", "--raw-field=", "--input=")) for a in args)
         if len(pos) > 1 and pos[1] == "graphql":
-            # Only a mutation writes; a plain query is a read even though -f sends a body.
-            if "mutation" not in text:
-                return None
-            return "gh-merge" if GRAPHQL_MERGE.search(text) else "gh-write"
+            return gql_kind(args)
         if method in GH_WRITE_METHODS or (body and not method):
             return "gh-merge" if GH_MERGE_ROUTE.search(text) else "gh-write"
     return None
@@ -476,10 +527,11 @@ def direct_work(tool, inp, cwd=None):
     if tool in ("Agent", "Task"):
         found.append(("agent", str(inp.get("subagent_type") or "general-purpose (default)")))
     elif PM_LAUNCH_T3.match(tool):
-        bs = briefs(inp)
-        bad = [b for b in bs if not PM_BRIEF.match(b)]
-        if not bs or bad:
-            found.append(("non-pm-launch", (bad[0] if bad else "")[:200]))
+        for b in briefs(tool, inp):
+            if b is None:
+                found.append(("non-pm-launch", "(no brief key)"))
+            elif not PM_BRIEF.match(b):
+                found.append(("non-pm-launch", b[:200]))
     cmd = inp.get("command")
     if isinstance(cmd, str) and shellparse is not None:
         try:
@@ -495,6 +547,9 @@ def direct_work(tool, inp, cwd=None):
             elif c.name == "git":
                 pos = shellparse.positional(c.argv[1:], GIT_VALUE_FLAGS)
                 kind = "git-write" if pos and pos[0] in GIT_WRITE_SUB else None
+                if kind and pos[0] == "tag":
+                    rest = c.argv[1:]
+                    kind = "git-write" if tag_is_write(rest[rest.index("tag") + 1:]) else None
             elif c.name in ("kubectl", "curl", "wget"):
                 kind = "curl" if c.name == "wget" else c.name
             if kind:
