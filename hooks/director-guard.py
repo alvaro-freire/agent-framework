@@ -174,14 +174,25 @@ VALUE_FLAGS = {
 }
 
 # PM-only check (observe only). A PM brief starts with this marker.
-PM_BRIEF = re.compile(r"^\s*Act as the PM\b", re.I)
+PM_BRIEF = re.compile(r"^(?:\s*#[^\n]*\n|\s*\n)*\s*Act as the PM\b", re.I)
 PM_LAUNCH_T3 = re.compile(r"^mcp__t3-code__(delegate_task|t3_thread_launch|create_threads)$")
-BRIEF_KEYS = {"prompt", "brief", "message", "task", "instructions", "text", "initialMessage",
-              "initial_message", "description", "goal"}
+# Only the brief itself: description/title/goal are labels, not the brief.
+BRIEF_KEYS = {"task", "prompt", "brief", "initialMessage", "initial_message"}
 GH_WRITE_SUB = {
-    "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready"},
-    "issue": {"create", "edit", "comment", "close", "reopen"},
+    "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
+           "update-branch", "lock", "unlock"},
+    "issue": {"create", "edit", "comment", "close", "reopen", "delete", "transfer", "develop",
+              "pin", "unpin", "lock"},
+    "workflow": {"run", "enable", "disable"},
+    "run": {"rerun", "cancel", "delete"},
+    "release": {"create", "edit", "delete", "upload"},
+    "label": {"create", "edit", "delete"},
+    "repo": {"create", "delete", "edit", "rename"},
+    "secret": {"set", "delete"},
+    "variable": {"set", "delete"},
 }
+GIT_WRITE_SUB = {"commit", "push", "merge", "rebase", "reset", "tag", "cherry-pick", "revert"}
+GRAPHQL_MERGE = re.compile(r"mergePullRequest|enablePullRequestAutoMerge")
 GH_VALUE_FLAGS = {"-R", "--repo", "--hostname"}
 GH_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 GH_BODY_FLAGS = {"-f", "-F", "--field", "--raw-field", "--input"}
@@ -189,7 +200,7 @@ GIT_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 GH_MERGE_ROUTE = re.compile(r"pulls/\d+/merge|/merge(\s|$|\?)|mergePullRequest")
 
 DENY_MSG = (
-    "Director: put this in a worker brief (small tier for live checks) instead of "
+    "Director: ask your PM (a PM brief or status request) instead of "
     "doing it here. Free: gh view/checks, inbox, memory, research files. "
     "The user can type /hands-on for {n} more calls."
 )
@@ -448,8 +459,12 @@ def gh_kind(argv):
         method = (shellparse.opt(args, "-X", "--method") or "").upper()
         text = " ".join(args)
         body = any(a in GH_BODY_FLAGS or a.startswith(("--field=", "--raw-field=", "--input=")) for a in args)
-        graphql = len(pos) > 1 and pos[1] == "graphql" and "mutation" in text
-        if method in GH_WRITE_METHODS or (body and not method) or graphql:
+        if len(pos) > 1 and pos[1] == "graphql":
+            # Only a mutation writes; a plain query is a read even though -f sends a body.
+            if "mutation" not in text:
+                return None
+            return "gh-merge" if GRAPHQL_MERGE.search(text) else "gh-write"
+        if method in GH_WRITE_METHODS or (body and not method):
             return "gh-merge" if GH_MERGE_ROUTE.search(text) else "gh-write"
     return None
 
@@ -462,8 +477,9 @@ def direct_work(tool, inp, cwd=None):
         found.append(("agent", str(inp.get("subagent_type") or "general-purpose (default)")))
     elif PM_LAUNCH_T3.match(tool):
         bs = briefs(inp)
-        if not bs or not all(PM_BRIEF.match(b) for b in bs):
-            found.append(("non-pm-launch", (bs[0] if bs else "")[:200]))
+        bad = [b for b in bs if not PM_BRIEF.match(b)]
+        if not bs or bad:
+            found.append(("non-pm-launch", (bad[0] if bad else "")[:200]))
     cmd = inp.get("command")
     if isinstance(cmd, str) and shellparse is not None:
         try:
@@ -478,9 +494,9 @@ def direct_work(tool, inp, cwd=None):
                 kind = gh_kind(c.argv)
             elif c.name == "git":
                 pos = shellparse.positional(c.argv[1:], GIT_VALUE_FLAGS)
-                kind = "git-write" if pos and pos[0] in ("commit", "push") else None
-            elif c.name in ("kubectl", "curl"):
-                kind = c.name
+                kind = "git-write" if pos and pos[0] in GIT_WRITE_SUB else None
+            elif c.name in ("kubectl", "curl", "wget"):
+                kind = "curl" if c.name == "wget" else c.name
             if kind:
                 found.append((kind, " ".join(c.argv)[:200]))
     seen, out = set(), []

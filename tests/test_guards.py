@@ -318,7 +318,7 @@ class DirectorGuard(HookCase):
             self.assertIsNone(self.own())
         out = self.own()
         self.assertEqual(out["permissionDecision"], "deny")
-        self.assertIn("worker brief", out["permissionDecisionReason"])
+        self.assertIn("ask your PM", out["permissionDecisionReason"])
         self.assertIsNone(self.tool("Agent", {"prompt": "do it", "description": "x"}))
         self.tool("Agent", {"prompt": "do it"}, hook_event_name="PostToolUse", tool_response={})
         self.assertIsNone(self.own())
@@ -510,6 +510,28 @@ class DirectorPmOnly(HookCase):
         self.assertNotLogged("mcp__t3-code__create_threads",
                              {"threads": [{"prompt": "Act as the PM for A"}, {"prompt": "  Act as the PM for B"}]})
 
+    def test_graphql_query_not_logged(self):
+        self.director()
+        self.assertNotLogged("Bash", {"command": 'gh api graphql -f query="query{viewer{login}}"'})
+
+    def test_real_pm_launch_shape_not_logged(self):
+        self.director()
+        inp = {"task": "Act as the PM ...", "description": "billing PM",
+               "target": {"options": {"effort": "medium"}}}
+        self.assertNotLogged("mcp__t3-code__delegate_task", inp)
+        self.assertNotLogged("mcp__t3-code__delegate_task",
+                             {"task": "# Brief\n\nAct as the PM for X", "description": "d"})
+        self.assertNotLogged("mcp__t3-code__t3_thread_launch", {"prompt": "\n\nAct as the PM for X"})
+        # a PM-looking description does not rescue a worker brief
+        self.assertLogged("mcp__t3-code__delegate_task",
+                          {"task": "Fix bug", "description": "Act as the PM"}, "non-pm-launch")
+
+    def test_create_threads_reports_first_bad_brief(self):
+        self.director()
+        self.tool("mcp__t3-code__create_threads",
+                  {"threads": [{"prompt": "Act as the PM for A"}, {"prompt": "do X"}]})
+        self.assertEqual(self.direct_work()[-1]["what"], "do X")
+
     def test_shell_actions_logged(self):
         self.director()
         cases = [
@@ -537,6 +559,26 @@ class DirectorPmOnly(HookCase):
             ("kubectl get pods -n x", "kubectl"),
             ("kubectl delete pod x", "kubectl"),
             ("curl -s https://example.com", "curl"),
+            ("wget -qO- https://example.com", "curl"),
+            ('gh api graphql -f query="mutation{addStar(input:{starrableId:1}){clientMutationId}}"', "gh-write"),
+            ('gh api graphql -f query="mutation{mergePullRequest(input:{pullRequestId:1}){clientMutationId}}"', "gh-merge"),
+            ('gh api graphql -f query="mutation{enablePullRequestAutoMerge(input:{pullRequestId:1}){clientMutationId}}"', "gh-merge"),
+            ("git merge main", "git-write"), ("git rebase main", "git-write"), ("git reset --hard x", "git-write"),
+            ("git tag v1", "git-write"), ("git cherry-pick abc", "git-write"), ("git revert abc", "git-write"),
+            ("gh pr update-branch 3", "gh-write"), ("gh pr lock 3", "gh-write"), ("gh pr unlock 3", "gh-write"),
+            ("gh issue delete 3", "gh-write"), ("gh issue transfer 3 o/r", "gh-write"),
+            ("gh issue develop 3", "gh-write"), ("gh issue pin 3", "gh-write"),
+            ("gh issue unpin 3", "gh-write"), ("gh issue lock 3", "gh-write"),
+            ("gh workflow run ci.yml", "gh-write"), ("gh workflow enable ci.yml", "gh-write"),
+            ("gh workflow disable ci.yml", "gh-write"), ("gh run rerun 9", "gh-write"),
+            ("gh run cancel 9", "gh-write"), ("gh run delete 9", "gh-write"),
+            ("gh release create v1", "gh-write"), ("gh release edit v1", "gh-write"),
+            ("gh release delete v1", "gh-write"), ("gh release upload v1 a.zip", "gh-write"),
+            ("gh label create x", "gh-write"), ("gh label edit x", "gh-write"), ("gh label delete x", "gh-write"),
+            ("gh repo create o/r", "gh-write"), ("gh repo delete o/r", "gh-write"),
+            ("gh repo edit o/r", "gh-write"), ("gh repo rename n", "gh-write"),
+            ("gh secret set X", "gh-write"), ("gh secret delete X", "gh-write"),
+            ("gh variable set X", "gh-write"), ("gh variable delete X", "gh-write"),
             ("echo hi | curl -d @- https://example.com", "curl"),
         ]
         for cmd, kind in cases:

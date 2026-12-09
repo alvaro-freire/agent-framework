@@ -45,8 +45,8 @@ read only the block or blocks with the newest date.
 
 1. Add a block of at most 15 lines to the top of the handoff: date, facts with SHA
    or link, tomorrow's steps, open threads with their last `ts`.
-2. If the source of truth is a published page: re-read it, bump its version with a
-   dated changelog line, and publish.
+2. If the source of truth is a published page: ask your PM to re-read it, bump its
+   version with a dated changelog line, and publish (you do not publish yourself).
 3. Digest: from `~/.claude/agent-actions.jsonl` and `~/.claude/spend/<date>.tsv`,
    list today's merges, sends and spend in 5 lines or fewer.
 4. Run any extra end-of-day steps listed in `projects.local.md`, stop the
