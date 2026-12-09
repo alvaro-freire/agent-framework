@@ -26,9 +26,12 @@ the end.
 
 - It keeps its context light: it reads verdicts and status lines, never diffs or
   full worker reports.
-- Large work gets a PM between the director and the workers. A PM whose context
-  nears about 200k tokens is replaced from its handoff, not compacted
-  again and again.
+- Every workstream gets a PM between the director and the workers: a director's
+  only children are PMs, started through `delegate_task` (own session, own
+  context, survives the director). The PM does the rest: scouts, workers,
+  reviews, merges, CI. A PM whose context nears about 200k tokens is replaced
+  from its handoff, not compacted again and again. The `director-guard` hook
+  logs direct work (observe mode).
 - Workers are disposable: one issue, one worktree, one report file, on the
   tier the work needs: the PM picks it, and ill-defined work gets the top tier.
 

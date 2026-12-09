@@ -40,6 +40,21 @@ The budget is `budget` own-work calls since the last delegation (default 3).
 The next one would be denied with a pointer to delegate. Typing /hands-on
 grants `hands_on_calls` (default 15) more, logged.
 
+PM-only check (observe only): the model is director -> PM -> workers, and a
+director's only children are PMs started through T3 `delegate_task`. In a
+director session (marker present, main thread) these are logged as
+`director-direct-work` to the observe log, with `kind` and a truncated `what`,
+and never denied: any Agent/Task call (kind `agent`); a T3 `delegate_task` /
+`t3_thread_launch` / `create_threads` whose brief does not start with "Act as
+the PM" (`non-pm-launch`); `gh pr merge` or a `gh api` merge route
+(`gh-merge`); other gh writes (`gh-write`); `git commit|push` (`git-write`);
+any `kubectl`; any `curl`. Shell lines go through shellparse, so quoted
+strings and heredoc bodies are data. The own-work budget is unchanged. The
+gate is `guards.director_guard.pm_only_enforce_from`, with no default: records
+carry `enforced: false` whatever it says, and `date_reached` tells whether it
+has passed (a malformed date logs `config-warning`). Flipping to deny is a
+separate change.
+
 Rollout: until `guards.director_guard.enforce_from` (a date in
 ~/.claude/agent-framework.local.json) it only logs would-deny events to
 ~/.claude/hook-observe.jsonl. A malformed date observes and logs a warning.
@@ -157,6 +172,21 @@ VALUE_FLAGS = {
     "cp": {"-t": 1},
     "mv": {"-t": 1},
 }
+
+# PM-only check (observe only). A PM brief starts with this marker.
+PM_BRIEF = re.compile(r"^\s*Act as the PM\b", re.I)
+PM_LAUNCH_T3 = re.compile(r"^mcp__t3-code__(delegate_task|t3_thread_launch|create_threads)$")
+BRIEF_KEYS = {"prompt", "brief", "message", "task", "instructions", "text", "initialMessage",
+              "initial_message", "description", "goal"}
+GH_WRITE_SUB = {
+    "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready"},
+    "issue": {"create", "edit", "comment", "close", "reopen"},
+}
+GH_VALUE_FLAGS = {"-R", "--repo", "--hostname"}
+GH_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+GH_BODY_FLAGS = {"-f", "-F", "--field", "--raw-field", "--input"}
+GIT_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+GH_MERGE_ROUTE = re.compile(r"pulls/\d+/merge|/merge(\s|$|\?)|mergePullRequest")
 
 DENY_MSG = (
     "Director: put this in a worker brief (small tier for live checks) instead of "
@@ -387,6 +417,104 @@ def free_bash(command, cwd=None):
     return True
 
 
+def briefs(inp):
+    """Every brief-like string in a T3 launch input (one per thread for create_threads)."""
+    out = []
+
+    def walk(v, key=None):
+        if isinstance(v, str):
+            if key in BRIEF_KEYS:
+                out.append(v)
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                walk(x, k)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x, key)
+
+    walk(inp)
+    return out
+
+
+def gh_kind(argv):
+    """'gh-merge' | 'gh-write' | None for one `gh` command."""
+    args = argv[1:]
+    pos = shellparse.positional(args, GH_VALUE_FLAGS)
+    if len(pos) >= 2 and pos[0] == "pr" and pos[1] == "merge":
+        return "gh-merge"
+    if len(pos) >= 2 and pos[1] in GH_WRITE_SUB.get(pos[0], ()):
+        return "gh-write"
+    if pos and pos[0] == "api":
+        method = (shellparse.opt(args, "-X", "--method") or "").upper()
+        text = " ".join(args)
+        body = any(a in GH_BODY_FLAGS or a.startswith(("--field=", "--raw-field=", "--input=")) for a in args)
+        graphql = len(pos) > 1 and pos[1] == "graphql" and "mutation" in text
+        if method in GH_WRITE_METHODS or (body and not method) or graphql:
+            return "gh-merge" if GH_MERGE_ROUTE.search(text) else "gh-write"
+    return None
+
+
+def direct_work(tool, inp, cwd=None):
+    """[(kind, what)] of the work a director should have delegated to a PM."""
+    inp = inp if isinstance(inp, dict) else {}
+    found = []
+    if tool in ("Agent", "Task"):
+        found.append(("agent", str(inp.get("subagent_type") or "general-purpose (default)")))
+    elif PM_LAUNCH_T3.match(tool):
+        bs = briefs(inp)
+        if not bs or not all(PM_BRIEF.match(b) for b in bs):
+            found.append(("non-pm-launch", (bs[0] if bs else "")[:200]))
+    cmd = inp.get("command")
+    if isinstance(cmd, str) and shellparse is not None:
+        try:
+            cmds = shellparse.all_commands(cmd)
+        except ValueError:
+            cmds = []
+        for c in cmds:
+            if not c.argv:
+                continue
+            kind = None
+            if c.name == "gh":
+                kind = gh_kind(c.argv)
+            elif c.name == "git":
+                pos = shellparse.positional(c.argv[1:], GIT_VALUE_FLAGS)
+                kind = "git-write" if pos and pos[0] in ("commit", "push") else None
+            elif c.name in ("kubectl", "curl"):
+                kind = c.name
+            if kind:
+                found.append((kind, " ".join(c.argv)[:200]))
+    seen, out = set(), []
+    for item in found:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def pm_only_date_reached(cfg, data):
+    """No default: without `pm_only_enforce_from` the check only observes. A
+    malformed date warns. Records stay `enforced: false` either way."""
+    raw = cfg.get("pm_only_enforce_from")
+    if not raw:
+        return False
+    try:
+        return datetime.date.today() >= datetime.date.fromisoformat(str(raw))
+    except ValueError:
+        log(data, "config-warning", key="pm_only_enforce_from", value=str(raw)[:40],
+            effect="observe (malformed date)")
+        return False
+
+
+def log_direct_work(data, cfg, tool, inp):
+    hits = direct_work(tool, inp, data.get("cwd"))
+    if not hits:
+        return
+    reached = pm_only_date_reached(cfg, data)
+    for kind, what in hits:
+        log(data, "director-direct-work", kind=kind, tool=tool, what=what,
+            enforced=False, date_reached=reached)
+
+
 def classify(tool, inp, cwd=None):
     """'delegate' | 'free' | 'own'."""
     inp = inp if isinstance(inp, dict) else {}
@@ -471,6 +599,10 @@ def on_tool(data, cfg):
         return None
     if not os.path.exists(marker_path(sid)):
         return None
+    try:
+        log_direct_work(data, cfg, tool, inp)
+    except Exception:  # observe only: never affects the call
+        pass
     kind = classify(tool, inp, data.get("cwd"))
     if kind in ("free", "delegate"):  # a delegation resets on PostToolUse
         return None

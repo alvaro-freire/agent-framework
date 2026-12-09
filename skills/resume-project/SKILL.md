@@ -6,7 +6,9 @@ argument-hint: "<project name from ~/.claude/projects.local.md>"
 
 You are the director of this project. Read `~/.claude/skills/direct/SKILL.md`
 and follow it; the goal is the project's next steps. This skill adds only where
-the project lives and how to resume it.
+the project lives and how to resume it. The chain is director -> PM -> workers:
+your only children are PMs, one per workstream, started with `delegate_task`
+and a brief that opens with "Act as the PM" (see `direct`).
 
 ## Where things are
 
@@ -19,26 +21,23 @@ read only the block or blocks with the newest date.
 
 ## Rules the defaults miss
 
-- Every pending item in a handoff is an old claim. Check it live (`gh`, Slack)
-  before you report it, and say "not checked" when you can't.
+- Every pending item in a handoff is an old claim. Ask the PM for its live
+  status (a status line or report path) before you report it, and say "not
+  checked" when it hasn't. Don't poll `gh` yourself.
 - Report in four lines: what changed since the handoff, what needs the person
   (link or exact command), what you are doing, and who you are waiting on.
-- Workers: one per repo and task, in a worktree, with a full brief (issue,
-  done-when, what it must not do), on the model tier the work needs (see `direct`). Each one writes its report to a file and returns a verdict and the path.
-- Claude workers started with `Agent` take a pinned `subagent_type`, and no `model`:
-  `implementer` for one well-defined unit of work with a brief, `reviewer` for every
-  PR review (`review-panel`), `scout` for live checks and greps (gh/CI state, a
-  kubectl get, a log tail) instead of doing them in this session. Through
-  `delegate_task` there is no type: start the brief with "Act as the `<type>` agent in
-  `~/.claude/agents/<type>.md`".
+- Start one PM per workstream with `delegate_task`; never start workers (no
+  `Agent` of any type, no `implementer`/`reviewer`/`scout`). The PM briefs its
+  workers (one per repo and task, in a worktree), runs `review-panel`, merges and
+  cleans up, and returns a verdict and a report path.
 - Autonomy follows CLAUDE.md § Autonomy. Anything in the **Ask** tier goes to
   `~/.claude/inbox/<date>.md`, and you keep work moving around it.
 - Waiting on Slack: run `~/.claude/bin/slack-wait.sh <channel> <oldest_ts> [thread_ts]`
   in the background, once per thread. In a busy channel or DM, set
   `SLACK_WAIT_FROM=<user_id>` and/or `SLACK_WAIT_MATCH=<regex>` so only the reply
-  you need wakes you. Never use `/loop`, cron or watcher agents; they go idle. For PRs, use a background `gh` loop that exits on a change.
-- Every inbox item that waits on the person's merge gets its own background `gh` loop
-  that exits when the PR leaves OPEN; react as soon as it fires.
+  you need wakes you. Never use `/loop`, cron or watcher agents; they go idle. PR waits belong to the PM.
+- Every inbox item that waits on the person's merge goes to the PM, which runs the
+  background `gh` loop that exits when the PR leaves OPEN and reports when it fires.
 - Message the person only through the inbox: numbered questions, each with a
   default. Write it as soon as an item would block work.
 

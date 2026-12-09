@@ -1,6 +1,6 @@
 # Model routing
 
-Pick the model by the work, not by price. The director picks the PMs' models, and PMs pick their workers' models.
+Pick the model by the work, not by price. The director picks the PMs' models (it starts nothing else), and PMs pick their workers' models.
 This file applies to sessions that can start agents on several providers (for example T3 Code's `delegate_task`).
 Check what is available with `orchestrator_capabilities` before delegating.
 
