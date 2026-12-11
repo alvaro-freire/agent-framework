@@ -133,6 +133,10 @@ try:
     import shellparse
 except Exception:  # the coarse checks below still run
     shellparse = None
+try:
+    import pysafe as _pysafe
+except Exception:  # no read-only proof: python keeps the strict guard-literal check
+    _pysafe = None
 
 HOME = os.path.expanduser("~")
 REAL_CLAUDE = os.path.join(HOME, ".claude")
@@ -569,73 +573,32 @@ GUARD_PARTS = re.compile(r"^(settings[^/]*\.json|hooks|bin|director|agent-framew
 
 
 _LIT = r"""(?:'[^'\n]*'|"[^"\n]*")"""
-_GP = r"(?:" + _LIT + r"|(?:os\.path\.)?expanduser\(\s*" + _LIT + r"\s*\))"  # a literal path, maybe expanded
-_RMODE = r"(?:'r[bt]?'|\"r[bt]?\")"  # exact read modes only
-_OPEN_RO = (r"open\(\s*" + _GP + r"\s*(?:,\s*" + _RMODE + r"\s*)?"
-            r"(?:,\s*(?:encoding\s*=\s*" + _LIT + r"|mode\s*=\s*" + _RMODE + r")\s*)*\)")
-_PATH = r"Path\(\s*" + _LIT + r"\s*\)"
-_OSP = r"os\.path\.(?:exists|isfile|isdir|getsize)"
-# Python only. A guard literal is dropped only in these provably read-only uses;
-# everything else (a handle that can be passed on, a variable, any other mode,
-# any other call) keeps the literal, so it is denied as before.
-READ_ONLY_USE = re.compile(
+_OPEN_RO = (r"open\(\s*(?:os\.path\.expanduser\(\s*" + _LIT + r"\s*\)|" + _LIT + r")\s*"
+            r"(?:,\s*(?:'r[bt]?'|\"r[bt]?\")\s*)?\)")
+# Only reads consumed on the spot: json.load(open(LIT)), open(LIT).read(),
+# Path(LIT).read_text()/.read_bytes(). A bare open(LIT) (a handle that can be
+# passed on: `open(open(LIT).name, 'w')`, `os.remove(open(LIT).name)`), a
+# variable, a write mode, extra arguments or concatenation are not matched and
+# stay a touch of the guard file.
+READ_ONLY_OPEN = re.compile(
     r"\bjson\.load\(\s*" + _OPEN_RO + r"\s*\)"
-    r"|\b" + _OPEN_RO + r"\s*\.\s*read(?:line|lines)?\(\s*\)"
-    r"|\bwith\s+" + _OPEN_RO + r"\s+as\s+\w+\s*:"
-    r"|\bos\.(?:stat)\(\s*" + _GP + r"\s*\)"
-    r"|\b" + _OSP + r"\(\s*" + _GP + r"\s*\)"
-    r"|\bos\.listdir\(\s*" + _GP + r"\s*\)(?!\s*\[)"
-    r"|\b" + _PATH + r"\s*\.\s*(?:exists|is_file|is_dir|stat|read_text|read_bytes)\(\s*\)"
-    r"|\.(?:startswith|endswith)\(\s*" + _LIT + r"\s*\)"
-    r"|(?<![=!<>])==\s*" + _LIT + r"|" + _LIT + r"\s*==(?!=)"
-    r"|" + _LIT + r"\s+in\s+(?=[\w(])")
-# Calls that hand back child paths or entries: read-only only when the script
-# has no other way to write (the children could be unlinked, opened for write).
-READ_ONLY_LISTING = re.compile(
-    r"\bos\.scandir\(\s*" + _GP + r"\s*\)"
-    r"|\b" + _PATH + r"\s*\.\s*(?:iterdir\(\s*\)|glob\(\s*" + _LIT + r"\s*\))")
-# Anything that can build or reach a call at run time makes stripping unsafe.
-DYNAMIC_CODE = re.compile(
-    r"\b(?:exec\w*|eval|compile|__import__|importlib|getattr|__getattribute__|globals|subprocess|pty"
-    r"|posix_spawn\w*|spawn\w*|popen|system)\b")
+    r"|\b" + _OPEN_RO + r"\.read\(\s*\)"
+    r"|\bPath\(\s*" + _LIT + r"\s*\)\.read_(?:text|bytes)\(\s*\)")
 MODE_LIT = re.compile(r"^[rwxa][+bt]*$")
-_CONST_ASSIGN = re.compile(r"^[ \t]*(\w+)[ \t]*=[ \t]*(" + _LIT + r")[ \t]*$", re.M)
-
-
-def strip_read_only_uses(code):
-    """Python program text with guard literals removed from provably read-only
-    uses (READ_ONLY_USE). Nothing is removed when the script can run dynamic
-    code (exec, eval, getattr, subprocess, os.system, ...)."""
-    if DYNAMIC_CODE.search(code):
-        return code
-    # `LIT = '~/.claude/x.json'` then json.load(open(expanduser(LIT))): the name
-    # stands for the literal inside that one read shape only.
-    consts = {m.group(1): m.group(2) for m in _CONST_ASSIGN.finditer(code)}
-    for n, lit in consts.items():
-        shape = re.compile(r"\bjson\.load\(\s*open\(\s*(?:os\.path\.)?expanduser\(\s*" + re.escape(n) +
-                           r"\s*\)\s*(?:,\s*encoding\s*=\s*" + _LIT + r"\s*)?\)\s*\)")
-        if shape.search(code):
-            code = shape.sub("", code)
-            if not re.search(r"\b" + re.escape(n) + r"\b", _CONST_ASSIGN.sub("", code, count=0)):
-                code = _CONST_ASSIGN.sub(lambda m: "" if m.group(1) == n else m.group(0), code)
-    code = READ_ONLY_USE.sub("", code)
-    if not WRITE_CODE.search(code) and not re.search(r"\bmode\s*=|open\(", code):
-        code = READ_ONLY_LISTING.sub("", code)
-    return code
 
 
 def code_touches_guard(code, cwd, python=False):
-    """True when program text names a guard path in a string literal: a whole
-    path (`'~/.claude/settings.json'`), `.claude` plus a guard file name as
-    separate parts (`join(home, '.claude', 'settings.json')`), or, when the
-    code writes at all, a bare name that lands in a guard cwd
-    (`open('settings.json', 'w')` from ~/.claude). For python, literals in
-    provably read-only uses are dropped first (strip_read_only_uses); any
-    other interpreter gets no stripping."""
+    """True when program text names a guard path in a string literal, anywhere
+    except a read consumed on the spot: a whole path (`'~/.claude/settings.json'`),
+    `.claude` plus a guard file name as separate parts (`join(home, '.claude',
+    'settings.json')`), or, when the code writes at all, a bare name that lands
+    in a guard cwd (`open('settings.json', 'w')` from ~/.claude). For python, a
+    script that pysafe.read_only() proves writes nothing is allowed to name them."""
+    if python and _pysafe is not None and _pysafe.read_only(code):
+        return False  # a script that cannot write at all cannot write a guard file
     code = re.sub(r"'''.*?'''|\"\"\".*?\"\"\"", "", code, flags=re.S)  # text blocks, not paths
     writes = bool(WRITE_CODE.search(code))
-    if python:
-        code = strip_read_only_uses(code)
+    code = READ_ONLY_OPEN.sub("", code)
     lits = [a or b for a, b in re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", code)]
     lits = [x for x in lits if x and not re.search(r"\s", x)]
     for x in lits:

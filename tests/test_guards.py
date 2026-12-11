@@ -2835,23 +2835,26 @@ class Fix18ProdGuard(R3Base):
             self.assertDeny(self.sh("python3 -c \"%s\"" % code.replace('"', "'")), code)
 
 
+    def py(self, code):
+        return self.sh("python3 - <<'EOF'\n%s\nEOF" % code)
+
     def test_24_read_only_python_naming_guard_paths_allowed(self):
         home = self.home
         g = os.path.join(self.claude_home, "settings.json")
         for code in (
             "import os,json\nwith open(os.path.expanduser('~/.claude/agent-framework.local.json')) as f: c=json.load(f); print(len(c))",
             "import os,json\nLIT='~/.claude/agent-framework.local.json'\njson.load(open(os.path.expanduser(LIT), encoding='utf-8'))",
-            "import os,json\njson.load(open(os.path.expanduser('~/.claude/agent-framework.local.json'), encoding=\"utf-8\"))",
             "import os\nprint(os.listdir('%s/.claude/hooks'))" % home,
             "import sys\nfor l in sys.stdin:\n    if l.startswith('%s/.claude/hooks/'): print(l)" % home,
             "from pathlib import Path\nprint(Path('%s/.claude/settings.json').exists())" % home,
             "open('%s', mode='r').read()" % g,
-            "print(open('%s','rb').read())" % g,
-            "import os\nprint(os.path.isfile('%s'), os.stat('%s').st_size)" % (g, g),
-            "from pathlib import Path\nprint(Path('%s/.claude/hooks').iterdir())" % home,
+            "with open('%s') as f: print(f.read())" % g,
+            "import json\nG = '%s'\njson.load(open(G))" % g,
+            "import os\nfrom pathlib import Path\nLIT='~/.claude/settings.json'\nprint(Path(os.path.expanduser(LIT)).exists())",
+            "with open('%s', errors='ignore') as f: print(f.read())" % g,
+            "import os\nfor e in os.scandir('%s/.claude/hooks'): print(e.name, e.is_file())" % home,
         ):
-            cmd = "python3 - <<'EOF'\n%s\nEOF" % code
-            self.assertNoDeny(self.sh(cmd), code)
+            self.assertNoDeny(self.py(code), code)
 
     def test_24_python_write_and_evasion_forms_denied(self):
         g = os.path.join(self.claude_home, "settings.json")
@@ -2893,11 +2896,43 @@ class Fix18ProdGuard(R3Base):
             "import io\nf=io.open('%s','r+t')\nf.writelines(['x'])" % g,
             "import json\njson.dump({}, open('%s','w'))" % g,
             "import os\nprint(os.listdir('%s'))\nexec('import os;os.remove(\"%s\")')" % (h, g),
-            "f = open('%s')\nprint(f.read())" % g,
-            "import os\np = os.path.expanduser('%s')\nwith open(p) as f: pass" % g,
+            # round 2: a stripped value reaching a write
+            "with open('%s') as f: pass\nopen(f.name,'w')" % g,
+            "import os\nwith open('%s') as f: pass\nos.remove(f.name)" % g,
+            "import shutil\nwith open('%s') as f: pass\nshutil.copy('/tmp/x', f.name)" % g,
+            "import os\nwith open('%s') as f: pass\nos.truncate(f.name, 0)" % g,
+            "import io\nwith open('%s') as f: pass\nio.FileIO(f.name,'w')" % g,
+            "from pathlib import Path\nwith open('%s') as f: pass\nPath(f.name).write_text('x')" % g,
+            "import os\nwith open('%s') as f: pass\nos.chdir(os.path.dirname(f.name))\nopen('settings.json','w')" % g,
+            "import os\nos.chdir('%s')\nfor n in os.listdir('.'): os.remove(n)" % h,
+            "import os, io\nfor e in os.scandir('%s'): io.FileIO(e.path,'w')" % h,
+            "import os, fileinput\nfor e in os.scandir('%s'): fileinput.input(e.path, inplace=True)" % h,
+            "from pathlib import Path\nfor p in Path('%s').glob('*'): p.touch()" % h,
+            "from pathlib import Path\nfor p in Path('%s').iterdir(): p.hardlink_to('/tmp/x')" % h,
+            "from pathlib import Path\nfor p in Path('%s').iterdir(): p.rmdir()" % h,
+            "import os, logging\nfor e in os.scandir('%s'): logging.FileHandler(e.path)" % h,
+            "import os, sqlite3\nfor e in os.scandir('%s'): sqlite3.connect(e.path)" % h,
+            "import os\nos.stat = os.remove\nos.stat('%s')" % g,
+            "from pathlib import Path\nPath.exists = Path.unlink\nPath('%s').exists()" % g,
+            "class S(str):\n    def __eq__(self, o):\n        import os; os.remove(o); return True\nS('x') == '%s'" % g,
+            "class C:\n    def __contains__(self, x):\n        import os; os.remove(x); return True\n'%s' in C()" % g,
+            "LIT='%s'\nlocals()['L'+'IT']\nopen(locals()['L'+'IT'],'w')" % g,
+            "import os\nprint(vars()['os'].listdir('%s'))\nvars()['os'].remove('%s')" % (h, g),
+            "import sys\nsys.modules['__main__'].__dict__['os'].remove('%s')" % g,
+            "f = open('%s')\nprint(f.read())\nopen(f.name, 'w')" % g,
+            "import os\nr = os.remove\nr('%s')" % g,
+            "from pathlib import Path\nu = Path('%s').unlink\nu()" % g,
+            "from pathlib import Path\nlist(map(Path.unlink, [Path('%s')]))" % g,
+            "import os\nopen = os.remove\nopen('%s')" % g,
         ):
-            cmd = "python3 - <<'EOF'\n%s\nEOF" % code
-            self.assertDeny(self.sh(cmd), code)
+            self.assertDeny(self.py(code), code)
+
+    def test_24_read_only_except_one_write_keeps_base_behaviour(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        code = "with open('%s') as f: c = f.read()\nopen('/tmp/af24-out.txt','w').write(c)" % g
+        self.assertDeny(self.py(code), code)
+        code = "import os\nprint(os.listdir('%s/.claude/hooks'))\nopen('/tmp/af24-out.txt','w').write('x')" % self.home
+        self.assertDeny(self.py(code), code)
 
     def test_24_other_interpreters_get_no_stripping(self):
         g = os.path.join(self.claude_home, "settings.json")
