@@ -372,3 +372,299 @@ def safe(source, free_path):
         return False
     except Exception:  # SyntaxError, RecursionError, ValueError (null bytes), ...
         return False
+
+
+# ---------------------------------------------------------------------------
+# read_only(): prove a python script cannot write anything at all.
+#
+# Used by prod-guard: a script that provably writes nothing cannot write a
+# guard file, so it may name guard paths. Fail closed: anything not on the
+# allowlists below, or a parse error, is False.
+# ---------------------------------------------------------------------------
+import builtins as _builtins
+import warnings
+
+RO_MODULES = {"os", "json", "re", "sys", "collections", "datetime"}
+RO_FROM = {
+    "pathlib": {"Path"},
+    "collections": {"Counter", "defaultdict", "OrderedDict"},
+    "datetime": {"datetime", "date", "timedelta"},
+}
+RO_BLOCKED_NODES = (
+    ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.Global, ast.Nonlocal,
+    ast.Await, ast.Yield, ast.YieldFrom, ast.AsyncFor, ast.AsyncWith, ast.Match, ast.Starred,
+)
+RO_BANNED_NAMES = {
+    "exec", "eval", "__import__", "getattr", "setattr", "delattr", "globals",
+    "locals", "vars", "__dict__", "__builtins__", "__class__", "__getattribute__", "modules",
+    "breakpoint", "input", "memoryview", "type", "super", "object", "classmethod",
+    "staticmethod", "property",
+}
+RO_BUILTIN_CALLS = {
+    "print", "len", "sorted", "list", "dict", "set", "tuple", "str", "int", "float", "bool",
+    "min", "max", "sum", "any", "all", "enumerate", "zip", "range", "isinstance", "repr",
+    "reversed", "map", "filter", "abs", "round", "bytes", "ord", "chr", "frozenset",
+}
+RO_QUAL_CALLS = {
+    "os.listdir", "os.scandir", "os.stat", "os.getcwd",
+    "os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.join", "os.path.expanduser",
+    "os.path.basename", "os.path.dirname", "os.path.getsize", "os.path.abspath",
+    "os.path.realpath", "os.path.splitext",
+    "json.load", "json.loads", "json.dumps",
+    "re.search", "re.match", "re.fullmatch", "re.findall", "re.finditer", "re.sub", "re.compile",
+    "re.split",
+    "sys.stdin.read", "sys.stdin.readlines", "sys.stdin.readline",
+    "collections.Counter", "collections.defaultdict", "collections.OrderedDict",
+    "datetime.datetime", "datetime.date", "datetime.timedelta", "datetime.datetime.now",
+    "datetime.datetime.fromtimestamp", "datetime.datetime.strptime", "datetime.date.today",
+}
+RO_MODULE_DATA = {
+    "os.sep", "os.linesep", "os.name", "sys.argv", "sys.stdin", "sys.stdout", "sys.stderr",
+    "re.I", "re.IGNORECASE", "re.M", "re.MULTILINE", "re.S", "re.DOTALL", "re.X", "re.VERBOSE",
+    "json.JSONDecodeError",
+}
+RO_MODULE_PREFIX = {"os.path", "datetime.datetime", "datetime.date"}
+RO_METHODS = {
+    "read", "readline", "readlines", "read_text", "read_bytes", "exists", "is_file", "is_dir",
+    "iterdir", "glob", "rglob", "stat", "startswith", "endswith", "split", "rsplit", "strip",
+    "lstrip", "rstrip", "lower", "upper", "join", "format", "get", "items", "keys", "values",
+    "append", "extend", "count", "index", "group", "groups", "splitlines", "encode", "decode",
+    # pure helpers with no writing namesake
+    "title", "partition", "rpartition", "removeprefix", "removesuffix", "isdigit", "isalpha",
+    "ljust", "rjust", "zfill", "sort", "reverse", "insert", "add", "setdefault", "search",
+    "match", "fullmatch", "findall", "finditer", "sub", "expanduser", "resolve", "joinpath",
+    "is_absolute", "as_posix", "now", "today", "strptime", "fromtimestamp", "strftime",
+    "isoformat", "total_seconds", "timestamp", "most_common", "span", "start", "end",
+}
+# Attributes read as data (never called): file/entry/stat/Path/match fields.
+RO_DATA_ATTRS = {
+    "name", "path", "parent", "stem", "suffix", "suffixes", "parts", "st_size", "st_mtime",
+    "st_mode", "st_ctime", "st_atime", "st_uid", "st_gid", "st_ino", "year", "month", "day",
+    "hour", "minute", "second", "days", "seconds",
+}
+RO_READ_MODE = {"r", "rb", "rt"}
+
+
+class _RO(Exception):
+    pass
+
+
+def _no(why):
+    raise _RO(why)
+
+
+class _ReadOnly:
+    def __init__(self, tree):
+        self.tree = tree
+        self.parent = {}
+        for node in ast.walk(tree):
+            for ch in ast.iter_child_nodes(node):
+                self.parent[ch] = node
+        self.mods = set()
+        self.names = set()  # from-imported names
+        self.has_path = False
+
+    def chain(self, n):
+        """('os.path.join', root_name) for a pure Name/Attribute chain, else (None, None)."""
+        parts = []
+        while isinstance(n, ast.Attribute):
+            parts.append(n.attr)
+            n = n.value
+        if isinstance(n, ast.Name):
+            parts.append(n.id)
+            return ".".join(reversed(parts)), n.id
+        return None, None
+
+    def run(self):
+        reserved = set(dir(_builtins))
+        for n in ast.walk(self.tree):
+            if isinstance(n, RO_BLOCKED_NODES):
+                _no("construct %s" % type(n).__name__)
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    if a.asname or (a.name.split(".")[0] not in RO_MODULES
+                                    or ("." in a.name and a.name != "os.path")):
+                        _no("import %s" % a.name)
+                    self.mods.add(a.name.split(".")[0])
+            elif isinstance(n, ast.ImportFrom):
+                ok = RO_FROM.get(n.module or "")
+                if n.level or ok is None:
+                    _no("from import")
+                for a in n.names:
+                    if a.asname or a.name not in ok:
+                        _no("from import name")
+                    self.names.add(a.name)
+                    if a.name == "Path":
+                        self.has_path = True
+        reserved |= self.mods | self.names | {"Path", "open"}
+        containers = {}
+        for n in ast.walk(self.tree):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                if n.id in reserved or n.id.startswith("__"):
+                    _no("rebinding %s" % n.id)
+            elif isinstance(n, ast.ExceptHandler) and n.name and (n.name in reserved or n.name.startswith("__")):
+                _no("rebinding %s" % n.name)
+            elif isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                _no("attribute store")
+        # a subscript store is fine only into a local container
+        for n in ast.walk(self.tree):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+                v = n.value
+                ok = isinstance(v, (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)) or (
+                    isinstance(v, ast.Call) and isinstance(v.func, ast.Name)
+                    and v.func.id in ("dict", "list", "set", "defaultdict", "Counter", "OrderedDict"))
+                containers.setdefault(n.targets[0].id, True)
+                containers[n.targets[0].id] &= ok
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                par = self.parent.get(n)
+                if not (isinstance(par, ast.Assign) and len(par.targets) == 1 and par.targets[0] is n):
+                    containers[n.id] = False
+        for n in ast.walk(self.tree):
+            if isinstance(n, ast.Subscript) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                if not (isinstance(n.value, ast.Name) and containers.get(n.value.id)):
+                    _no("subscript store")
+            self.check(n)
+
+    def check(self, n):
+        if isinstance(n, ast.Name):
+            self.check_name(n)
+        elif isinstance(n, ast.Attribute):
+            self.check_attr(n)
+        elif isinstance(n, ast.Call):
+            self.check_call(n)
+
+    def check_name(self, n):
+        i = n.id
+        if i == "compile" or i in RO_BANNED_NAMES or i.startswith("__"):
+            _no("name %s" % i)
+        par = self.parent.get(n)
+        if isinstance(n.ctx, ast.Load):
+            if i in self.mods and not (isinstance(par, ast.Attribute) and par.value is n):
+                _no("module as a value")
+            if i in ("open",) and not (isinstance(par, ast.Call) and par.func is n):
+                _no("open as a value")
+            if i == "Path" and "Path" in self.names and not (
+                    (isinstance(par, ast.Call) and par.func is n)
+                    or (isinstance(par, ast.Attribute) and par.value is n and par.attr == "home")):
+                _no("Path as a value")
+
+    def check_attr(self, n):
+        a = n.attr
+        if a in RO_BANNED_NAMES or a.startswith("__"):
+            _no("attribute %s" % a)
+        par = self.parent.get(n)
+        called = isinstance(par, ast.Call) and par.func is n
+        if called:
+            return  # check_call classifies it
+        q, root = self.chain(n)
+        if q is not None and root in self.mods:
+            if q in RO_MODULE_DATA or q in RO_MODULE_PREFIX or q == "sys.stdin":
+                return
+            if isinstance(par, ast.Attribute) and par.value is n:
+                return  # prefix of a longer chain, checked there
+            _no("module attribute %s" % q)
+        if isinstance(par, ast.Attribute) and par.value is n:
+            return  # an intermediate attribute: `a.b.c`, the outermost one decides
+        if a in RO_DATA_ATTRS:
+            return
+        # a bound method (or unknown attribute) as a value
+        if self.callable_arg(n):
+            return
+        _no("attribute value %s" % a)
+
+    def callable_arg(self, n):
+        """n is a function argument of map/filter or key=, and is an allowlisted
+        direct function or method."""
+        par = self.parent.get(n)
+        ok_pos = (isinstance(par, ast.Call) and isinstance(par.func, ast.Name)
+                  and par.func.id in ("map", "filter") and par.args and par.args[0] is n)
+        ok_key = isinstance(par, ast.keyword) and par.arg == "key"
+        if not (ok_pos or ok_key):
+            return False
+        return self.callable_ok(n)
+
+    def callable_ok(self, f):
+        if isinstance(f, ast.Name):
+            return f.id in RO_BUILTIN_CALLS and f.id not in ("map", "filter")
+        if isinstance(f, ast.Attribute):
+            q, root = self.chain(f)
+            if q is not None and root in self.mods:
+                return q in RO_QUAL_CALLS
+            return f.attr in RO_METHODS
+        return False
+
+    def check_call(self, c):
+        f = c.func
+        for k in c.keywords:
+            if k.arg is None:
+                _no("**kwargs")
+            if k.arg == "key" and not self.callable_ok(k.value):
+                _no("key= not an allowlisted function")
+        if isinstance(f, ast.Name):
+            if f.id == "open":
+                return self.check_open(c)
+            if f.id == "Path":
+                if "Path" not in self.names:
+                    _no("Path not imported")
+                return
+            if f.id in ("Counter", "defaultdict", "OrderedDict", "datetime", "date", "timedelta"):
+                if f.id in self.names:
+                    return
+                _no("call %s" % f.id)
+            if f.id not in RO_BUILTIN_CALLS:
+                _no("call %s" % f.id)
+            if f.id in ("map", "filter"):
+                if not c.args or not self.callable_ok(c.args[0]):
+                    _no("map/filter function")
+            return
+        if not isinstance(f, ast.Attribute):
+            _no("computed call")
+        q, root = self.chain(f)
+        if q is not None and root in self.mods:
+            if q not in RO_QUAL_CALLS:
+                _no("call %s" % q)
+            return
+        if q == "Path.home" and "Path" in self.names:
+            return
+        if f.attr not in RO_METHODS:
+            _no("method %s" % f.attr)
+
+    def check_open(self, c):
+        par = self.parent.get(c)
+        if not isinstance(par, (ast.withitem, ast.Attribute, ast.Call, ast.For, ast.comprehension, ast.Expr)):
+            _no("open handle stored in a variable")  # consumed on the spot only (a #19/#20 test)
+        par = self.parent.get(c)
+        if isinstance(par, ast.withitem) and c.args and isinstance(c.args[0], ast.Name):
+            # `with open(p) as f` on a variable path stays denied (a #19/#20 test):
+            # the handle's `.name` is then easy to feed onward in a review
+            _no("with open(variable)")
+        if not c.args or any(isinstance(a, ast.Starred) for a in c.args) or len(c.args) > 2:
+            _no("open arguments")
+        if len(c.args) == 2:
+            m = c.args[1]
+            if not (isinstance(m, ast.Constant) and m.value in RO_READ_MODE):
+                _no("open mode")
+        for k in c.keywords:
+            if k.arg in ("encoding", "errors"):
+                continue
+            if k.arg == "mode" and len(c.args) == 1 and isinstance(k.value, ast.Constant) \
+                    and k.value.value in RO_READ_MODE:
+                continue
+            _no("open keyword %s" % k.arg)
+
+
+def read_only(code):
+    """True only when an ast walk proves the python script writes nothing: no
+    file or directory writes, removals, renames, processes, dynamic code or
+    rebinding of anything it calls. Fail closed: a parse error or any doubt is
+    False."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # `\h` in the probed text is not our warning
+            tree = ast.parse(code)
+        _ReadOnly(tree).run()
+        return True
+    except _RO:
+        return False
+    except Exception:  # SyntaxError, RecursionError, ValueError (null bytes), ...
+        return False

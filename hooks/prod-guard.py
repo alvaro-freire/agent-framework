@@ -133,6 +133,10 @@ try:
     import shellparse
 except Exception:  # the coarse checks below still run
     shellparse = None
+try:
+    import pysafe as _pysafe
+except Exception:  # no read-only proof: python keeps the strict guard-literal check
+    _pysafe = None
 
 HOME = os.path.expanduser("~")
 REAL_CLAUDE = os.path.join(HOME, ".claude")
@@ -583,12 +587,15 @@ READ_ONLY_OPEN = re.compile(
 MODE_LIT = re.compile(r"^[rwxa][+bt]*$")
 
 
-def code_touches_guard(code, cwd):
+def code_touches_guard(code, cwd, python=False):
     """True when program text names a guard path in a string literal, anywhere
     except a read consumed on the spot: a whole path (`'~/.claude/settings.json'`),
     `.claude` plus a guard file name as separate parts (`join(home, '.claude',
     'settings.json')`), or, when the code writes at all, a bare name that lands
-    in a guard cwd (`open('settings.json', 'w')` from ~/.claude)."""
+    in a guard cwd (`open('settings.json', 'w')` from ~/.claude). For python, a
+    script that pysafe.read_only() proves writes nothing is allowed to name them."""
+    if python and _pysafe is not None and _pysafe.read_only(code):
+        return False  # a script that cannot write at all cannot write a guard file
     code = re.sub(r"'''.*?'''|\"\"\".*?\"\"\"", "", code, flags=re.S)  # text blocks, not paths
     writes = bool(WRITE_CODE.search(code))
     code = READ_ONLY_OPEN.sub("", code)
@@ -813,7 +820,7 @@ def self_reason(c, cwd, mention):
         return None
     if name in shellparse.INTERPRETERS or name in ("awk", "gawk"):
         code = code_of(c) or ""
-        if code and code_touches_guard(code, cwd):
+        if code and code_touches_guard(code, cwd, python=os.path.basename(name).startswith("python")):
             return name + " code writing a guard file"
         script_args = interp_path_args(name, args, code, cwd)
         if any(relates(p) for p in script_args):
