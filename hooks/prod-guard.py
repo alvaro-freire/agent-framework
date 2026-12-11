@@ -520,7 +520,7 @@ GIT_WRITE = {
 }
 GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 WRITE_CODE = re.compile(
-    r"open\([^\n]*?['\"](?:[wax]\+?|r\+)b?['\"]|\.write\(|write_text|write_bytes|unlink|remove\(|rmtree"
+    r"open\([^)]*['\"][wax]\+?b?['\"]|open\([^\n]*?['\"](?:[wax]\+?|r\+)b?['\"]|open\((?:[^()]|\([^()]*\))*['\"](?:[wax]\+?|r\+)b?['\"]|\.write\(|write_text|write_bytes|unlink|remove\(|rmtree"
     r"|rename|replace\(|os\.system|subprocess|Popen|json\.dump\(|truncate|chmod|symlink"
     r"|shutil|writeFile|appendFile|rmSync|unlinkSync|renameSync|copyFile|>\s*\"|system\(",
 )
@@ -534,9 +534,11 @@ def code_of(c):
     for i, a in enumerate(c.argv[1:], 1):
         if a in ("-c", "-e", "-E", "--eval", "-p") and i + 1 < len(c.argv):
             return c.argv[i + 1]
-    script = [a for a in c.argv[1:] if not a.startswith("-")]
-    if script and script[0] != "-":
-        return None  # `python3 run.py <<EOF`: the heredoc is the script's input
+    for a in c.argv[1:]:
+        if a == "-":
+            return c.heredoc() or c.herestring()  # `python3 - arg ...`: stdin is the program
+        if not a.startswith("-"):
+            return None  # `python3 run.py <<EOF`: the heredoc is the script's input
     return c.heredoc() or c.herestring()
 
 
@@ -544,12 +546,16 @@ GUARD_PARTS = re.compile(r"^(settings[^/]*\.json|hooks|bin|director|agent-framew
 
 
 _LIT = r"""(?:'[^'\n]*'|"[^"\n]*")"""
-# open(LIT), open(LIT, 'r'|'rb'|'rt'), optionally through os.path.expanduser, and
-# Path(LIT).read_text() / .read_bytes(). Anything else (assigned to a variable,
-# write modes, extra arguments, concatenation) is not matched and stays a touch.
+_OPEN_RO = (r"open\(\s*(?:os\.path\.expanduser\(\s*" + _LIT + r"\s*\)|" + _LIT + r")\s*"
+            r"(?:,\s*(?:'r[bt]?'|\"r[bt]?\")\s*)?\)")
+# Only reads consumed on the spot: json.load(open(LIT)), open(LIT).read(),
+# Path(LIT).read_text()/.read_bytes(). A bare open(LIT) (a handle that can be
+# passed on: `open(open(LIT).name, 'w')`, `os.remove(open(LIT).name)`), a
+# variable, a write mode, extra arguments or concatenation are not matched and
+# stay a touch of the guard file.
 READ_ONLY_OPEN = re.compile(
-    r"\bopen\(\s*(?:os\.path\.expanduser\(\s*" + _LIT + r"\s*\)|" + _LIT + r")\s*"
-    r"(?:,\s*(?:'r[bt]?'|\"r[bt]?\")\s*)?\)"
+    r"\bjson\.load\(\s*" + _OPEN_RO + r"\s*\)"
+    r"|\b" + _OPEN_RO + r"\.read\(\s*\)"
     r"|\bPath\(\s*" + _LIT + r"\s*\)\.read_(?:text|bytes)\(\s*\)")
 MODE_LIT = re.compile(r"^[rwxa][+bt]*$")
 
@@ -1013,21 +1019,23 @@ NAMES_SED = re.compile(r"s/=\.\*/[^\\&/\n;]*/?")  # s/=.*/=…/ and s/=.*//: no 
 NAMES_AWK = re.compile(r"\s*\{\s*print\s+\$1\s*\}\s*")
 
 
-def names_only_filter(p):
-    """`sed 's/=.*/=…/'`, `cut -d= -f1`, `awk -F= '{print $1}'`, with or
-    without a file: they print KEY of KEY=value lines, never the value. Only
-    these exact shapes; a partial mask (`s/:[^:@]*@/:***@/`) or a
-    backreference prints the value."""
+DOTENV = re.compile(r"(^|/)\.env(\.[^/]*)?$|\.env$")
+
+
+def names_only_files(p):
+    """None unless `p` is one of the exact key-only filters: `sed 's/=.*/=x/'`
+    (or `s/=.*//`), `cut -d= -f1`, `awk -F= '{print $1}'`. Then the file
+    arguments (maybe none). No other flag, no extra awk assignment (`FS=' '`),
+    no backreference, no `e`/`w`. It only prints the key of KEY=value lines;
+    callers decide whether the *source* is a dotenv file."""
     args = p.argv[1:]
     if p.name in ("sed", "gsed"):
-        pos, i = [], 0
+        pos = []
         for a in args:
-            if a in ("-E", "-r", "-u") and not pos:
-                continue
             if a.startswith("-") and len(a) > 1:
-                return False  # -n, -i, -e, -f, -s...: not the plain filter
+                return None  # -n, -i, -e, -f, -s, -E...: not the plain filter
             pos.append(a)
-        return bool(pos) and bool(NAMES_SED.fullmatch(pos[0]))
+        return pos[1:] if pos and NAMES_SED.fullmatch(pos[0]) else None
     if p.name == "cut":
         delim, field, files, i = None, None, [], 0
         while i < len(args):
@@ -1046,11 +1054,11 @@ def names_only_filter(p):
             elif a.startswith("--fields="):
                 field, i = a.split("=", 1)[1], i + 1
             elif a.startswith("-") and len(a) > 1:
-                return False  # -s, --complement, -b, -c...
+                return None  # -s, --complement, -b, -c...
             else:
                 files.append(a)
                 i += 1
-        return delim == "=" and field == "1"
+        return files if delim == "=" and field == "1" else None
     if p.name in ("awk", "gawk"):
         sep, pos, i = None, [], 0
         while i < len(args):
@@ -1060,19 +1068,42 @@ def names_only_filter(p):
             elif a.startswith("-F") and len(a) > 2:
                 sep, i = a[2:], i + 1
             elif a.startswith("-") and len(a) > 1:
-                return False  # -f prog.awk, -v var=...
+                return None  # -f prog.awk, -v var=...
             else:
                 pos.append(a)
                 i += 1
-        return sep == "=" and bool(pos) and bool(NAMES_AWK.fullmatch(pos[0]))
-    return False
+        if sep != "=" or not pos or not NAMES_AWK.fullmatch(pos[0]):
+            return None
+        return None if any("=" in a for a in pos[1:]) else pos[1:]  # FS=' ' / RS=... assignments
+    return None
+
+
+def names_only_stdout_ok(p):
+    return not any(op in (">", ">>", ">|", "&>", "&>>") and TTY.match(t) for op, _fd, t in p.redirects)
+
+
+def dotenv_names_only(c):
+    """`cut -d= -f1 .env.local`, `awk -F= '{print $1}' .env`, `cut -d= -f1 < .env`:
+    the filter itself reads only dotenv files."""
+    files = names_only_files(c)
+    if files is None or not names_only_stdout_ok(c):
+        return False
+    srcs = list(files) + [t for op, _fd, t in c.redirects if op in ("<", "<>")]
+    return bool(srcs) and all(DOTENV.search(f) for f in srcs)
+
+
+def dotenv_pipe_source(c):
+    """`cat .env.local | <names-only filter>`: `c` is a plain `cat` of dotenv
+    files only and the filter is its immediate consumer."""
+    if c.name != "cat" or c.redirects or not c.pipe_next:
+        return False
+    files = [a for a in c.argv[1:] if not a.startswith("-") or a == "-"]
+    return (bool(files) and all(DOTENV.search(f) for f in files) and names_only_files(c.pipe_next[0]) == []
+            and names_only_stdout_ok(c.pipe_next[0]))
 
 
 def is_sink(p):
     """A consumer that never echoes what it reads."""
-    if names_only_filter(p) and not any(
-            op in (">", ">>", ">|", "&>", "&>>") and TTY.match(t) for op, _fd, t in p.redirects):
-        return True  # variable names only (a terminal redirect keeps the deny: nothing asked for it)
     if p.name == "md5" and any(re.fullmatch(r"-[a-z]*[ps][a-z]*", a) for a in p.argv[1:]):
         return False  # md5 -p echoes stdin, -s echoes its string
     if p.name in HASHERS:
@@ -1108,10 +1139,10 @@ def contained(c):
         return True  # the whole pipeline inside `X=$(…)` ends in the variable
     if c.captured == "arg" and c.parent is not None and arg_consumer(c.parent, c):
         return True  # `curl -H "Bearer $(gcloud auth print-access-token)"`
+    if dotenv_pipe_source(c):
+        return True  # keys of a dotenv file; the filter is the immediate consumer
     for p in c.pipe_next:
-        # names-only filters trust one KEY=value per line; an environment dump
-        # has multi-line values (JSON keys) whose continuation lines pass through
-        if (is_sink(p) and not (names_only_filter(p) and env_dump(c))) or p.stdout_to():
+        if is_sink(p) or p.stdout_to():
             return True
         if not is_filter(p):
             return False
@@ -1540,7 +1571,7 @@ def secret_source(c, cwd):
                     return "git " + sub[0] + " of secret file " + os.path.basename(path)
     # stdin from a secret file, for any command that isn't a counter
     for op, _fd, t in c.redirects:
-        if op in ("<", "<>") and secret_path(t, cwd) and not is_sink(c):
+        if op in ("<", "<>") and secret_path(t, cwd) and not (is_sink(c) or dotenv_names_only(c)):
             return name + " reading secret file " + os.path.basename(t)
     if name == "dd":
         src = [a[3:] for a in args if a.startswith("if=")]
@@ -1556,7 +1587,7 @@ def secret_source(c, cwd):
             return None  # `sed -i 's/^DEBUG=.*/DEBUG=1/' .env` edits, prints nothing
         if name in ("grep", "egrep", "fgrep", "rg") and (grep_quiet(args) or grep_names_only(args)):
             return None
-        if names_only_filter(c) and is_sink(c):
+        if dotenv_names_only(c):
             return None
         if name == "openssl" and not (args[:1] and args[0] in ("rsa", "pkey", "ec", "pkcs8", "pkcs12")
                                       and "-out" not in args and "-noout" not in args):

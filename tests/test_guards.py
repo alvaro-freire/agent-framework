@@ -2352,6 +2352,45 @@ class Fix18ProdGuard(R3Base):
             "cat app/.env.local | sed 's/=.*/=\u2026/' > /dev/tty",
         ), word="Never tier")
 
+    def test_row3_only_for_dotenv_files_as_the_immediate_source(self):
+        with open(os.path.join(self.dir, "app", "server.key"), "w") as f:
+            f.write("k=v\n")
+        self.allowed((
+            "cut -d= -f1 app/.env.local",
+            "cut -d= -f1 < app/.env",
+            "cat app/prod.env | cut -d= -f1",
+        ))
+        for cmd in (
+            "gcloud secrets versions access latest --secret=x | cut -d= -f1",
+            "kubectl get secret db -o jsonpath='{.data.url}' | base64 -d | cut -d= -f1",
+            "gcloud auth print-access-token | awk -F= '{print $1}'",
+            "echo $DB_PASSWORD | cut -d= -f1",
+            "cut -d= -f1 ~/.config/gcloud/application_default_credentials.json",
+            "sed 's/=.*//' ~/.ssh/id_rsa",
+            "cat app/server.key | cut -d= -f1",
+            "cut -d= -f1 app/server.key",
+            "cat app/.env.local | tr '=' ':' | sed 's/=.*/=x/'",
+            "cat app/.env.local | tr '=' ':' | cut -d= -f1",
+            "awk -F= '{print $1}' FS=' ' app/.env.local",
+            "awk -F= '{print $1}' RS='=' app/.env.local",
+            "cat app/.env.local app/server.key | cut -d= -f1",
+            "cut -d= -f1 app/.env.local app/server.key",
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_row1_stdin_program_with_a_guard_argument_denied(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        body = "<<'EOF'\nimport sys\nopen(sys.argv[1],'w').write('x')\nEOF"
+        for cmd, cwd in (
+            ("python3 - %s %s" % (g, body), self.dir),
+            ("python3 - ~/.claude/settings.json " + body, self.dir),
+            ("cd ~/.claude && python3 - settings.json " + body, self.dir),
+            ("python3 - settings.json " + body, self.claude_home),
+            ("python3 -c \"import sys;open(sys.argv[1],'w')\" ~/.claude/settings.json", self.dir),
+        ):
+            self.assertDeny(self.sh(cmd, cwd=cwd), cmd)
+        self.assertNoDeny(self.sh("python3 - /tmp/x.json " + body.replace("EOF", "EOF")), "outside path")
+
     def test_row4_read_only_guard_literal_allowed(self):
         tmp = os.path.join(self.dir, "scratch")
         cmds = (
@@ -2363,6 +2402,15 @@ class Fix18ProdGuard(R3Base):
         )
         for cmd in cmds:
             self.assertNoDeny(self.sh(cmd), cmd)
+
+    def test_multiline_open_write_in_a_heredoc_denied(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        for cmd in (
+            "python3 - <<'EOF'\nopen(\n  '%s',\n  'w')\nEOF" % g,
+            "python3 - <<'EOF'\nimport os\nf = open(\n    os.path.expanduser('~/.claude/settings.json'),\n    'w')\nEOF",
+            "python3 - <<'EOF'\nopen(\n  '%s',\n  'a')\nEOF" % g,
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
 
     def test_row4_every_other_shape_still_denied(self):
         g = self.config
@@ -2378,6 +2426,10 @@ class Fix18ProdGuard(R3Base):
             "import os; os.remove('%s')" % g,
             "import json; c=json.load(open('%s')); open('%s','w').write('')" % (g, g),
             "import json,os; json.load(open('%s')); os.rename('/tmp/x', '%s')" % (g, g),
+            "open(open('%s').name,'w')" % g,
+            "import os; os.remove(open('%s').name)" % g,
+            "import os; os.remove(open('%s', 'r').name)" % g,
+            "open('%s').read(); open(open('%s').name, 'w')" % (g, g),
             "import os; open(os.path.expanduser('~/.claude/settings.json'),'w')",
             "import os; p=os.path.expanduser('~/.claude/settings.json'); open(p,'w')",
             "import os; open(os.path.join(os.path.expanduser('~'),'.claude','settings.json'),'w')",
