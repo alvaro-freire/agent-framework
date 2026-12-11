@@ -636,7 +636,18 @@ def archive_dest(c, cwd):
     return None
 
 
-def _points_away(v):
+def _expand_env(v, skip=()):
+    """Expand `$VAR`/`${VAR}` from this process's environment, except HOME,
+    CLAUDE_HOME and variables the command line itself sets (their value there
+    is not this environment's). An unset variable stays, so it still fails."""
+    def one(m):
+        n = m.group(1) or m.group(2)
+        return m.group(0) if n in ("HOME", "CLAUDE_HOME") or n in skip or n not in os.environ else os.environ[n]
+    return re.sub(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", one, v)
+
+
+def _points_away(v, skip=()):
+    v = _expand_env(v, skip) if v else v
     if not v or "$" in v or "`" in v or re.fullmatch(r"~(/.*)?", v):
         return False
     try:
@@ -653,10 +664,10 @@ def fake_home(c, shell_vars=None):
     must point away: HOME set on the call (or earlier in the line), and
     CLAUDE_HOME, wherever it is set (the call, the line, or this environment)."""
     env = dict(shell_vars or {}, **c.assigns)
-    if not _points_away(env.get("HOME")):
+    if not _points_away(env.get("HOME"), env):
         return False
     ch = env.get("CLAUDE_HOME", os.environ.get("CLAUDE_HOME"))
-    return ch is None or _points_away(ch)
+    return ch is None or _points_away(ch, env)
 
 
 def install_from_worktree(c):
@@ -986,9 +997,13 @@ def is_sink(p):
         return jq_safe(p)
     if p.name in ("grep", "egrep", "fgrep", "rg") and grep_quiet(p.argv[1:]):
         return True  # -c, -l, -q, and clusters such as -ci
+    if p.name == "gh" and gh_sub(p.argv)[:2] == ["secret", "set"] and not shellparse.opt(p.argv[1:], "-b", "--body") and not any(
+            a.startswith(("--body=", "-b")) for a in p.argv[1:]):
+        return True  # `gh auth token | gh secret set X` reads stdin and stores it
     if p.name == "kubectl":
         verb, _ = kubectl_verb(p.argv[1:])
-        if verb in ("apply", "create", "replace") and ("-" in p.argv) and not shellparse.opt(p.argv[1:], "-o", "--output"):
+        stdin = "-" in p.argv or any(a.endswith("=/dev/stdin") or a == "--from-file=/dev/stdin" for a in p.argv)
+        if verb in ("apply", "create", "replace") and stdin and not shellparse.opt(p.argv[1:], "-o", "--output"):
             return True
     return False
 
@@ -1068,7 +1083,7 @@ def arg_consumer(parent, child=None):
 
 GH_HEADER_SLOT = ({"-H", "--header"}, re.compile(r"(--header=|-H)\S"))
 CRED_URL = re.compile(r"^[A-Za-z][\w+.-]*://[^/@\s]*(\$\(|`)[^@]*@")
-GIT_URL_SUBS = {"clone", "fetch", "push", "pull", "ls-remote", "submodule"}
+GIT_URL_SUBS = {"fetch", "push", "pull", "ls-remote", "submodule"}  # clone and remote set-url|add persist the URL: stores_secret
 NPM_AUTH_KEY = re.compile(r"_auth(Token)?\b|_password\b|:_auth", re.I)
 
 
@@ -1102,7 +1117,7 @@ def credential_slot(name, args):
         return False
     if name == "git":
         pos = shellparse.positional(args, {"-C", "-c"})
-        if not (pos[:1] and (pos[0] in GIT_URL_SUBS or pos[:2] in (["remote", "set-url"], ["remote", "add"]))):
+        if not (pos[:1] and pos[0] in GIT_URL_SUBS):
             return False
         return all(CRED_URL.match(args[i]) for i in subs)
     if name in ("kubectl", "oc"):
@@ -1124,8 +1139,9 @@ STORE_OPTS = {
     "nerdctl": ({"--build-arg"}, re.compile(r"--build-arg=")),
 }
 STORE_HINT = (
-    "Never tier: this would store the secret in state or image layers. Use a file "
-    "(-var-file, `docker build --secret`) or an env var (`TF_VAR_name=$(…) terraform …`)."
+    "Never tier: this would store the secret in state or image layers (or .git/config, for a git URL). Use a file "
+    "(-var-file, `docker build --secret`), an env var (`TF_VAR_name=$(…) terraform …`) or, for git, "
+    "`GH_TOKEN=$(gh auth token) gh repo clone` / `git -c credential.helper='!gh auth git-credential'`."
 )
 
 
@@ -1133,6 +1149,11 @@ def stores_secret(c):
     """`terraform -var t=$(…)`, `docker build --build-arg T=$(…)`: the value is
     not printed, but it lands in plan/state files or the image history."""
     p = c.parent
+    if c.captured in ("arg", "assign") and p is not None and p.name == "git":
+        pos = shellparse.positional(p.argv[1:], {"-C", "-c"})
+        if (pos[:1] == ["clone"] or pos[:2] in (["remote", "set-url"], ["remote", "add"])) and any(
+                CRED_URL.match(a) for a in p.argv[1:]):
+            return "git " + " ".join(pos[:2] if pos[0] == "remote" else pos[:1]) + " (the URL lands in .git/config)"
     if c.captured not in ("arg", "assign") or p is None or not p.argv or p.name not in STORE_OPTS:
         return None
     if subs_in_slots(p.argv[1:], STORE_OPTS[p.name]):
@@ -1159,12 +1180,28 @@ def container_env_only(args):
         names.append(m.group(1))
     # the container command must not print it: `… alpine env`, `sh -c 'echo $T'`
     rest = [a for i, a in enumerate(args) if i not in subs]
-    for a in rest:
-        if re.search(r"(?:^|[\s;&|(/])(?:env|printenv|set)(?:$|[\s;&|)])", a):
+    for i, a in enumerate(rest):
+        if re.fullmatch(r"(?:\S*/)?env", a):  # `env`, `/usr/bin/env`: a dump only with no command after it
+            if all(re.fullmatch(r"-\S+|\w+=\S*", x) for x in rest[i + 1:]):
+                return False
+        elif CONTAINER_PRINTER.search(a):
             return False
-        if any(re.search(r"\$\{?" + re.escape(n) + r"\b", a) for n in names):
+        if CONTAINER_ECHO.search(a) and any(re.search(r"\$\{?" + re.escape(n) + r"\b", a) for n in names):
             return False
     return True
+
+
+# A container command that dumps its environment: `printenv`, a bare `env`
+# (not `env node app.js`), a bare `set` or `set -x` (not `set -e`, not
+# `npm config set k v`).
+_END = r"\s*(?:$|[;&|)])"
+CONTAINER_PRINTER = re.compile(
+    r"(?:^|[\s;&|(/])(?:printenv\b"
+    r"|env(?:\s+(?:-\S+|\w+=\S*))*" + _END +
+    r"|set(?:\s+-[A-Za-z]*x[A-Za-z]*|\s+-o\s+xtrace)?" + _END + ")")
+# A word that writes its arguments out: only then does `$NAME` print.
+CONTAINER_ECHO = re.compile(
+    r"\b(?:echo|printf|cat|tee|print|base64|xxd|od|head|tail|awk|sed|perl|python3?|ruby|node|curl|wget|nc|logger|cut)\b")
 
 
 def written_files(c, cwd):
@@ -1322,6 +1359,34 @@ def gh_sub(argv):
             out.append(a)
         i += 1
     return out
+
+
+GH_POST_OPTS = ("--body", "-b", "--title", "-t", "--message", "-m", "--field", "-F", "--raw-field", "-f")
+
+
+def gh_posted_secret_var(c, tainted, loop_vars=(), values=()):
+    """`gh pr comment --body "$T"`, `gh api … -f body="token: $GH_TOKEN"`: a
+    secret variable (named like one, or holding a secret earlier) in a text
+    gh publishes. Returns its name or None."""
+    args, texts = c.argv[1:], []
+    for i, a in enumerate(args):
+        if a in GH_POST_OPTS and i + 1 < len(args):
+            texts.append(args[i + 1])
+        else:
+            m = re.match(r"(--[a-z-]+)=(.*)", a, re.S)
+            if m and m.group(1) in GH_POST_OPTS:
+                texts.append(m.group(2))
+            elif re.match(r"-[bmtfF](?!-)\S", a):
+                texts.append(a[2:])
+    for t in texts:
+        for k, v in zip(tainted, values):
+            if v and v in t:  # the line's own `T=$(…)` is already expanded in argv
+                return k
+        for x, y in re.findall(r"\$([A-Za-z_]\w*)|\$\{([A-Za-z_]\w*)(?!\w)(?!:?[+?])", t):
+            n = x or y
+            if (SECRET_VAR.search(n) or n in tainted) and n not in loop_vars:
+                return n
+    return None
 
 
 def gh_api_posts_file(c, cwd, tainted_files=()):
@@ -1736,14 +1801,15 @@ def kube_target(c, args, ctx_flag, cfg, shell_vars, line):
     return False, None
 
 
-# One list of write statements for every SQL/Mongo client (DB_WRITE) and for
-# anything sent through a tunnel (SQL_WRITE adds the redis verbs as words).
+# One list of write statements for every SQL/Mongo client (DB_WRITE), also
+# for anything sent through a tunnel (redis-cli goes through redis_write).
 # `copy … from` / `\copy … from` load data; `copy … to` is an export (a read).
 DB_WRITE = re.compile(
-    r"\b(insert|update|delete|alter|drop|truncate|create|grant|revoke|vacuum|reindex|cluster|upsert)\b"
+    r"\b(insert|update|delete|alter|drop|truncate|create|grant|revoke|upsert)\b"
+    r"|(?:^|;)\s*(?:vacuum|reindex|cluster)\b"  # statement start: `cluster` is also a host or column name
     r"|\\?\bcopy\s+[\w.\"]+(?:\s*\([^)]*\))?\s+from\b|\brefresh\s+materialized\b|\b(replace|merge)\s+into\b|\bload\s+data\b"
     r"|\.(insert|update|delete|replace)(One|Many)\s*\(|\.drop(Database)?\s*\(|findOneAnd(Update|Delete|Replace)",
-    re.I)
+    re.I | re.M)
 REDIS_WRITE = {
     "set", "setex", "setnx", "psetex", "mset", "msetnx", "getset", "getdel", "getex", "append", "setrange",
     "incr", "incrby", "incrbyfloat", "decr", "decrby", "del", "unlink", "expire", "pexpire", "expireat",
@@ -1754,20 +1820,38 @@ REDIS_WRITE = {
     "sdiffstore", "zadd", "zrem", "zincrby", "zpopmin", "zpopmax", "bzpopmin", "bzpopmax", "zmpop", "bzmpop",
     "zremrangebyscore", "zremrangebyrank", "zremrangebylex", "zunionstore", "zinterstore", "zdiffstore",
     "zrangestore", "xadd", "xdel", "xtrim", "xgroup", "xack", "xclaim", "xautoclaim", "pfadd", "pfmerge",
-    "geoadd", "setbit", "bitop", "bitfield", "eval", "evalsha", "eval_ro", "fcall", "function", "publish",
+    "geoadd", "setbit", "bitop", "bitfield", "eval", "evalsha", "fcall", "function", "publish",
     "spublish", "shutdown", "replicaof", "slaveof", "failover", "debug", "module", "bgrewriteaof", "save",
     "bgsave", "sort",
 }
+REDIS_READ_SUB = {"function": {"list", "stats", "dump"}, "debug": {"object"}}  # reads of a write verb
 REDIS_WRITE_SUB = {"config": {"set", "rewrite", "resetstat"}, "script": {"flush", "load", "kill"},
                    "acl": {"setuser", "deluser", "load", "save"}, "client": {"kill", "pause", "no-evict"},
                    "cluster": {"reset", "failover", "forget", "addslots", "delslots", "meet", "setslot",
                                "flushslots", "replicate"}}
 REDIS_VALUE_OPTS = {"-h", "-p", "-s", "-a", "-u", "-n", "-r", "-i", "-d", "--user", "--pass", "--askpass",
                     "--cacert", "--cacertdir", "--cert", "--key", "--sni", "--tls-ciphers", "--tls-ciphersuites",
-                    "-e", "--rdb", "--functions-rdb", "--pattern", "--count", "--quoted-pattern", "--memkeys-samples",
+                    "--rdb", "--functions-rdb", "--pattern", "--count", "--quoted-pattern", "--memkeys-samples",
                     "--eval", "--hotkeys", "-t", "--pipe-timeout", "--resp"}
-SQL_WRITE = re.compile(DB_WRITE.pattern + r"|\b(" + "|".join(sorted(REDIS_WRITE | set(REDIS_WRITE_SUB))) + r")\b",
-                       re.I)
+# Options whose value is the statement text; every other argument is a host,
+# user, database or file name and never SQL.
+STATEMENT_OPTS = {"-c", "--command", "-e", "--execute", "--eval", "-Q", "-q", "--query", "--sql"}
+
+
+def statement_args(args):
+    """The statement text of a DB client call: values of -c/-e/--eval…, not the
+    connection arguments (`-h app.cluster-ro.rds…`)."""
+    out = []
+    for i, a in enumerate(args):
+        if a in STATEMENT_OPTS and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif a.startswith("--") and "=" in a and a.split("=", 1)[0] in STATEMENT_OPTS:
+            out.append(a.split("=", 1)[1])
+        elif re.match(r"-[ceQq].", a) and not a.startswith("--"):
+            out.append(a[2:])
+    return " ".join(out)
+
+
 DB_CLIENTS = {"psql", "mysql", "mariadb", "mongosh", "mongo", "redis-cli", "pg_restore", "sqlcmd", "cqlsh"}
 
 
@@ -1779,8 +1863,12 @@ def tunnel_write(c):
         data = any(re.match(r"-(d|F|T)$|--(data|json|form|upload-file)", a) for a in args)
         return method in ("POST", "PUT", "PATCH", "DELETE") or (data and method != "GET")
     if name in DB_CLIENTS:
-        text = " ".join(args) + "\n" + (c.heredoc() or "") + (c.herestring() or "")
-        return (name == "pg_restore" or bool(SQL_WRITE.search(text)) or "-f" in args or "--file" in args
+        texts = [c.heredoc() or "", c.herestring() or ""]
+        if name == "redis-cli":
+            write = redis_write(c, texts)
+        else:
+            write = any(DB_WRITE.search(t) for t in [statement_args(args)] + texts)
+        return (name == "pg_restore" or write or "-f" in args or "--file" in args
                 or any(op == "<" for op, _fd, _t in c.redirects))
     return False
 
@@ -1847,6 +1935,8 @@ def redis_line_write(words):
     if not words:
         return False
     cmd = words[0].lower()
+    if len(words) > 1 and words[1].lower() in REDIS_READ_SUB.get(cmd, ()):
+        return False
     if cmd in REDIS_WRITE:
         return cmd != "sort" or any(w.lower() == "store" for w in words[1:])
     subs = REDIS_WRITE_SUB.get(cmd)
@@ -1877,7 +1967,7 @@ def db_write(c, cwd, upstream=()):
     here-string, -f file, `<` file, or SQL piped in by echo/printf/cat). An
     unreadable script, or SQL from any other producer, counts as a write."""
     args = c.argv[1:]
-    texts = [" ".join(args), c.heredoc() or "", c.herestring() or ""]
+    texts = [statement_args(args), c.heredoc() or "", c.herestring() or ""]
     for u in upstream:
         texts += [u.heredoc() or "", u.herestring() or ""]
         uargs = u.argv[1:]
@@ -2037,13 +2127,20 @@ REPO_RULES = re.compile(
     r"|(?:repos/[^/\s]+/[^/\s]+|orgs/[^/\s]+|enterprises/[^/\s]+)/rulesets(?:/[^\s?]*)?)(?:\?|$)")
 
 
+RULES_MUTATION = re.compile(r"\b(?:create|update|delete)(?:BranchProtectionRule|RepositoryRuleset)\b")
+
+
 def repo_rules_write(c):
     """`gh api -X DELETE repos/o/r/branches/main/protection`, PATCH/DELETE on
-    rulesets, or the same through curl to api.github.com."""
+    rulesets, the same through curl to api.github.com, or a GraphQL mutation
+    of a branch protection rule or ruleset."""
     args = c.argv[1:]
     if c.name == "gh":
         if gh_sub(c.argv)[:1] != ["api"]:
             return None
+        if "graphql" in args and any(RULES_MUTATION.search(a) for a in args):
+            return "gh api graphql " + RULES_MUTATION.search(" ".join(args)).group(0) + (
+                " (branch protection and rulesets are repo settings: Ask tier)")
         method = ""
         for i, a in enumerate(args):
             if a in ("-X", "--method") and i + 1 < len(args):
@@ -2441,6 +2538,11 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
                     c, list(tainted_vars), list(tainted_vars.values())):
                 found.append(("secret", c.name + " of a variable holding a secret"
                               + (" (set -x echoes it)" if xtrace and not prints_vars(c) else "")))
+                continue
+        if c.name == "gh":
+            hit = gh_posted_secret_var(c, list(tainted_vars), loop_vars, list(tainted_vars.values()))
+            if hit:
+                found.append(("secret", "gh posts $" + hit + " (a secret) in a body, title or field"))
                 continue
         if xtrace:
             hit = sorted(n for n in var_names(c) if SECRET_VAR.search(n) and n not in loop_vars)
