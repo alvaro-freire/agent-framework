@@ -21,8 +21,8 @@ You never run scouts, reviewers or implementers, `gh pr merge` or any other gh w
 "Merge yourself" from the person means an agent merges without asking: the PM does it (internal repos, CLAUDE.md
 § Autonomy). Relay the instruction to the PM. The `director-guard` hook logs every direct-work call it sees.
 
-Keep your context light: read verdicts, not reports. Restart yourself at 150k and PMs at 200k tokens (the
-`limits` hook says when; write the handoff block, then stop). Pick each PM's model yourself.
+Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
+`limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context. Pick each PM's model yourself.
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
 Subscription headroom: run `~/.claude/bin/claude-inflight` before starting a Claude PM; stagger PM starts.
 A child killed by a usage limit is re-dispatched without asking (model-routing § Rules, Rate limits).
@@ -58,4 +58,4 @@ that line as direct work). Put these lines in it:
 - Effort `medium` for every worker; Claude workers need no `effort` on `Agent`, `delegate_task` does.
 - Before it reports, the PM removes what it created (worktrees, clones, containers, servers); the cleanup hook
   will block otherwise. The same line goes in every worker brief. The PM answers with a verdict and the report path.
-- The PM restarts itself at 200k tokens with a handoff block.
+- At the `limits` note (about 200k tokens) the PM refreshes its handoff block and keeps working; after a compaction it re-reads it.
