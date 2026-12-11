@@ -226,17 +226,22 @@ scope on purpose (each was a reviewer payload):
   without a verbose or debug flag, DB clients, `gh api` **headers only**
   (`-H "X: $(…)"`), registry logins, `docker|podman run|create|exec -e
   NAME=$(…)` when the container command doesn't print it (`env`, `printenv`,
-  `set` or `$NAME` in it is a print), credential slots (a token in a git remote
-  URL for clone/fetch/push/`remote set-url`, `kubectl --token`, `argocd login
+  a bare `set`/`set -x`, or `$NAME` next to a printing command is a print;
+  `set -e` and `env node …` are not), credential slots (a token in a git remote
+  URL for fetch/push/pull/ls-remote, `kubectl --token`, `argocd login
   --auth-token|--password`, `npm config set …:_authToken`),
   `export`/`declare` and `test`. Anything else that gets it as text prints or
   publishes it (`gh pr comment --body`, `git commit -m`, `gh api -f|-F|--field|
   --raw-field body=$(…)`, envsubst, `kubectl create secret --from-literal=…`;
-  use `--from-file` or stdin there). `gh api -F k=@<secret file>` and `--input
+  use `--from-file` or stdin there; piping into `gh secret set` or
+  `kubectl create secret … --from-file=/dev/stdin` is fine). The same goes for a
+  secret variable (`$GH_TOKEN`, `T=$(…)`) in a `gh` body, title or field. `gh api -F k=@<secret file>` and `--input
   <secret file>` (or a copy that holds a secret) post the file and are denied.
   `terraform -var k=$(…)` and `docker build --build-arg K=$(…)` are denied with
   their own reason: they store the value in plan/state files or image layers
-  (use `-var-file`, `TF_VAR_k=…`, or `docker build --secret`).
+  (use `-var-file`, `TF_VAR_k=…`, or `docker build --secret`). A token in a URL
+  for `git clone` or `git remote set-url|add` is stored in `.git/config`, so it
+  is denied too (use `GH_TOKEN=$(gh auth token) gh repo clone`).
   `set -x` (or `bash -x`) makes every later expansion a print. A `sed -i` edit
   of `.env` without a `p`/`l`/`=` command, `s///p` or `w` prints nothing and is
   allowed.

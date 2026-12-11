@@ -560,6 +560,10 @@ class DirectorPmOnly(HookCase):
         self.assertLogged("Bash", {"command": "gh api graphql -f query='# c\n  mutation { addStar(input:{starrableId:1}){clientMutationId} }'"}, "gh-write")
         self.assertLogged("Bash", {"command": "gh api graphql -F query=@q.graphql"}, "gh-write")
         self.assertLogged("Bash", {"command": "gh api graphql --input q.json"}, "gh-write")
+        for ep in ("/graphql", "https://api.github.com/graphql"):
+            self.assertLogged("Bash", {"command": "gh api %s -f query='mutation{addStar(input:{starrableId:1}){clientMutationId}}'" % ep}, "gh-write")
+            self.assertLogged("Bash", {"command": "gh api %s -F query=@q.graphql" % ep}, "gh-write")
+            self.assertNotLogged("Bash", {"command": "gh api %s -f query='query{viewer{login}}'" % ep})
 
     def test_new_gh_writes_logged(self):
         self.director()
@@ -2237,8 +2241,6 @@ class R5CredentialSlots(R3Base):
 
     def test_slots_allowed(self):
         self.allowed((
-            "git clone https://x-access-token:$(gh auth token)@github.com/o/r.git",
-            "git remote set-url origin https://x-access-token:$(gh auth token)@github.com/o/r.git",
             "git -C r fetch https://x-access-token:\"$(gh auth token)\"@github.com/o/r.git main",
             "kubectl --token=$(gcloud auth print-access-token) get pods",
             "kubectl --token \"$(gcloud auth print-access-token)\" get pods",
@@ -2283,6 +2285,312 @@ class R5SedInPlace(R3Base):
             "sed 's/a/b/' .env",
             "sed -i -n '/PASS/p;w /dev/stdout' .env",
         ), word="Never tier")
+
+
+class R6Nits(R3Base):
+    """Issue #12: the eight review nits left over from #9."""
+
+    def test_docker_set_env_not_printers(self):  # nit 1
+        self.allowed((
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set -e; ./run.sh'",
+            "docker run --rm -e GH_TOKEN=\"$(gh auth token)\" node:20 sh -c 'set -e; npm ci; npm test'",
+            "docker run --rm -e T=\"$(gh auth token)\" img /usr/bin/env node app.js",
+            "docker run --rm -e NPM_TOKEN=\"$(gh auth token)\" node:20 sh -c "
+            "'npm config set //npm.pkg.github.com/:_authToken=$NPM_TOKEN && npm ci'",
+        ))
+        self.denied((
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set -x; ./run.sh'",
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set'",
+            "docker run --rm -e T=\"$(gh auth token)\" img env",
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'env | sort'",
+            "docker run --rm -e T=\"$(gh auth token)\" alpine sh -c 'printf %s $T'",
+        ), word="Never tier")
+
+    def test_secret_variable_posted(self):  # nit 2
+        self.denied((
+            "T=$(gh auth token); gh pr comment 5 --body \"$T\"",
+            "T=$(gh auth token); gh api repos/o/r/issues/5/comments -f body=\"$T\"",
+            "gh pr comment 5 --body \"token: $GH_TOKEN\"",
+            "gh issue create --title x -b \"$API_KEY\"",
+            "gh api repos/o/r/issues/5/comments --raw-field body=\"${GH_TOKEN}\"",
+        ), word="gh posts")
+        self.allowed((
+            "gh pr comment 5 --body \"done, see $PR_URL\"",
+            "gh api repos/o/r/issues/5/comments -f body=\"$MESSAGE\"",
+        ))
+
+    def test_graphql_rule_mutations_ask(self):  # nit 3
+        self.denied((
+            "gh api graphql -f query='mutation{deleteBranchProtectionRule(input:{branchProtectionRuleId:\"x\"})"
+            "{clientMutationId}}'",
+            "gh api graphql -f query='mutation{updateRepositoryRuleset(input:{rulesetId:\"x\",enforcement:DISABLED})"
+            "{clientMutationId}}'",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "gh api graphql -f query='query{viewer{login}}'",
+        ))
+
+    def test_secret_piped_into_gh_secret_set(self):  # nit 4
+        self.allowed((
+            "gh auth token | gh secret set GH_PAT",
+            "gcloud auth print-access-token | gh secret set GCP_TOKEN",
+            "gh auth token | kubectl create secret generic s --from-file=tok=/dev/stdin",
+        ))
+        self.denied((
+            "gh auth token | gh secret set GH_PAT --body x",
+            "gh auth token | gh secret list",
+        ), word="Never tier")
+
+    def test_credential_url_clone_and_remote_store(self):  # nit 5
+        self.denied((
+            "git clone https://x-access-token:$(gh auth token)@github.com/o/r.git && cd r && git remote -v",
+            "git remote set-url origin https://x-access-token:$(gh auth token)@github.com/o/r.git",
+            "git remote add up https://x-access-token:$(gh auth token)@github.com/o/r.git",
+        ), word=".git/config")
+        self.assertIn("gh repo clone", self.sh(
+            "git clone https://x-access-token:$(gh auth token)@github.com/o/r.git")["permissionDecisionReason"])
+        self.allowed((
+            "git -C r push https://x-access-token:$(gh auth token)@github.com/o/r.git main",
+            "git ls-remote https://x-access-token:$(gh auth token)@github.com/o/r.git",
+        ))
+
+    def test_db_write_words_only_in_statements(self):  # nit 6
+        self.allowed((
+            "psql -h app-prod.cluster-ro-abc.eu-west-1.rds.amazonaws.com -U ro -d app -c \"select count(*) from orders\"",
+            "psql -h db.acme.internal -c \"select name, cluster from nodes\"",
+            "psql -h db.acme.internal -d reindex -c \"select 1\"",
+        ))
+        self.denied((
+            "psql -h db.acme.internal -c \"vacuum full t\"",
+            "psql -h db.acme.internal -c \"select 1; reindex table t\"",
+            "psql -h db.acme.internal --command=\"cluster t using i\"",
+            "psql -h db.acme.internal -c \"update t set a = 1\"",
+            "psql -h db.acme.internal <<'S'\nselect 1;\nvacuum t;\nS",
+        ), word="PROD_WRITE_OK")
+
+    def test_tunnel_uses_the_right_write_list(self):  # nit 7
+        tunnel = "kubectl --context gke_x_prodcluster port-forward svc/pg 5432:5432 & sleep 2; "
+        self.allowed((
+            tunnel + "psql -h localhost -c \"select * from client\"",
+            "redis-cli -h db.acme.internal function list",
+            "redis-cli -h db.acme.internal function stats",
+            "redis-cli -h db.acme.internal debug object k",
+            "redis-cli -h db.acme.internal eval_ro \"return 1\" 0",
+        ))
+        self.denied((
+            tunnel + "psql -h localhost -c \"delete from client\"",
+            "redis-cli -h db.acme.internal -e SET k v",
+            "redis-cli -h db.acme.internal function load code",
+            "redis-cli -h db.acme.internal debug sleep 1",
+            "redis-cli -h db.acme.internal eval \"return 1\" 0",
+        ), word="PROD_WRITE_OK")
+
+    def test_install_from_worktree_expands_env(self):  # nit 8
+        self.extra_env = {"TMPDIR": "/tmp/zz-s", "AF_SCRATCH": "/tmp/zz-s"}
+        self.allowed((
+            "HOME=\"$TMPDIR/fh\" ./install.sh --from-worktree",
+            "HOME=${TMPDIR}/fh CLAUDE_HOME=$TMPDIR/fh/.claude ./install.sh --from-worktree",
+        ))
+        self.assertDeny(self.sh("HOME=\"$AF_SCRATCH/fh\" ./install.sh --from-worktree"), "not allow-listed")
+        self.denied((
+            "HOME=\"$UNSET_AF_VAR/fh\" ./install.sh --from-worktree",
+            "HOME=\"$CLAUDE_HOME\" ./install.sh --from-worktree",
+            "TMPDIR=%s HOME=\"$TMPDIR/x\" ./install.sh --from-worktree" % self.claude_home,
+        ), word="Never tier")
+
+
+class R6Round1(R3Base):
+    """PR #19 fix round 1."""
+
+    TUNNEL = "kubectl --context gke_x_prodcluster port-forward svc/pg 5432:5432 & sleep 2; "
+
+    def test_clustered_statement_flags(self):  # 1
+        H = "-h db.acme.internal "
+        self.denied((
+            "psql " + H + "-tAc \"vacuum t\"",
+            "psql " + H + "-Xc \"delete from t\"",
+            "psql " + H + "-Xqc \"update t set a=1\"",
+            "psql " + H + "-qc \"drop table t\"",
+            "psql " + H + "-c \"select 1\" -c \"vacuum t\"",
+            "psql " + H + "-c\"delete from t\"",
+            "mysql " + H + "-ve \"delete from t\"",
+            "mysql " + H + "-NBe \"update t set a=1\"",
+            "sqlcmd " + H + "-Q \"delete from t\"",
+            self.TUNNEL + "psql -h localhost -tAc \"delete from client\"",
+            self.TUNNEL + "psql -h localhost -Xqc \"update t set a=1\"",
+            self.TUNNEL + "mysql -h 127.0.0.1 -NBe \"drop table t\"",
+            self.TUNNEL + "psql -h localhost -c \"select 1\" -c \"vacuum t\"",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "psql " + H + "-tAc \"select count(*) from t\"",
+            "psql -h app-prod.cluster-ro-abc.eu-west-1.rds.amazonaws.com -U ro -Xqtc \"select 1\"",
+            "mysql " + H + "-NBe \"select cluster from nodes\"",
+            "psql -hdb.acme.internal -Udelete -d reindex -tAc \"select 1\"",
+            self.TUNNEL + "psql -h localhost -tAc \"select * from client\"",
+        ))
+
+    def test_install_env_expansion_limits(self):  # 2
+        self.extra_env = {"TMPDIR": "/tmp/zz-s"}
+        self.allowed(("HOME=\"$TMPDIR/fh\" ./install.sh --from-worktree",))
+        self.denied((
+            "cd ~ && HOME=\"$PWD\" ~/wt/install.sh --from-worktree",
+            "HOME=\"$PWD\" ./install.sh --from-worktree",
+            "HOME=\"$OLDPWD\" ./install.sh --from-worktree",
+            "cd wt && HOME=\"$TMPDIR/fh\" ./install.sh --from-worktree",
+        ), word="Never tier")
+
+    def test_git_url_store_more(self):  # 3
+        self.denied((
+            "git submodule add https://x-access-token:$(gh auth token)@github.com/o/r.git sub",
+            "T=$(gh auth token); git clone https://x:$T@github.com/o/r.git",
+            "git clone https://x:$GH_TOKEN@github.com/o/r.git",
+            "git clone https://x:${GH_TOKEN}@github.com/o/r.git",
+            "git remote add up https://x:$API_KEY@github.com/o/r.git",
+        ), word=".git/config")
+        self.allowed((
+            "git clone https://x:$USER_NAME@github.com/o/r.git",
+            "git submodule update --init",
+        ))
+
+    def test_kubectl_stdin_only_for_secrets(self):  # 4
+        self.allowed(("gh auth token | kubectl create secret generic s --from-file=tok=/dev/stdin",))
+        self.denied((
+            "gh auth token | kubectl create configmap c --from-file=tok=/dev/stdin",
+        ), word="Never tier")
+
+    def test_graphql_slash_and_files(self):  # 5
+        q = "mutation{deleteBranchProtectionRule(input:{branchProtectionRuleId:\"x\"}){clientMutationId}}"
+        with open(os.path.join(self.dir, "q.graphql"), "w") as f:
+            f.write(q)
+        with open(os.path.join(self.dir, "ok.graphql"), "w") as f:
+            f.write("query{viewer{login}}")
+        self.denied((
+            "gh api /graphql -f query='%s'" % q,
+            "gh api graphql -F query=@%s/q.graphql" % self.dir,
+            "gh api graphql --input %s/q.graphql" % self.dir,
+            "gh api graphql -F query=@%s/missing.graphql" % self.dir,
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "gh api graphql -F query=@%s/ok.graphql" % self.dir,
+            "gh api /graphql -f query='query{viewer{login}}'",
+        ))
+
+    def test_container_printers_more(self):  # 6
+        self.denied((
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set -e -o xtrace; ./run.sh'",
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set -ex; ./run.sh'",
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'env -u FOO'",
+            "docker run --rm -e T=\"$(gh auth token)\" img env -u FOO",
+            "docker run --rm -e T=\"$(gh auth token)\" img env --unset FOO",
+        ), word="Never tier")
+        self.allowed((
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set -e -o pipefail; ./run.sh'",
+            "docker run --rm -e T=\"$(gh auth token)\" img env -u FOO node app.js",
+        ))
+
+    def test_gh_post_more_options(self):  # 7, 8
+        self.denied((
+            "gh release create v1 --notes \"$GH_TOKEN\"",
+            "gh release create v1 -n \"$GH_TOKEN\"",
+            "gh gist create --description \"$API_KEY\" f",
+            "gh repo edit -d \"$GH_TOKEN\"",
+        ), word="--body-file")
+
+
+class R6Round2(R3Base):
+    """PR #19 fix round 2."""
+
+    TUNNEL = "kubectl --context gke_x_prodcluster port-forward svc/pg 5432:5432 & sleep 2; "
+
+    def test_value_options_per_client(self):  # 1
+        H = "-h db.acme.internal "
+        self.denied((
+            "psql " + H + "-W -c\"drop table t\"",
+            "psql " + H + "-S -c\"drop table t\"",
+            "psql " + H + "-w -c\"delete from t\"",
+            "mysql " + H + "-u root -p -e\"drop table t\"",
+            "mariadb " + H + "-uroot -psecret -e\"drop table t\"",
+            self.TUNNEL + "psql -h localhost -W -c\"drop table t\"",
+            self.TUNNEL + "mysql -h 127.0.0.1 -u root -p -e\"drop table t\"",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "psql " + H + "-W -c\"select 1\"",
+            "mysql " + H + "-u root -p -e\"select 1\"",
+            "mysql " + H + "-uroot -psecret -e\"select cluster from n\"",
+        ))
+
+    def test_script_files_in_clusters(self):  # 1
+        with open(os.path.join(self.dir, "migrate.sql"), "w") as f:
+            f.write("delete from t;")
+        with open(os.path.join(self.dir, "ro.sql"), "w") as f:
+            f.write("select 1;")
+        m, r, H = self.dir + "/migrate.sql", self.dir + "/ro.sql", "-h db.acme.internal "
+        self.denied((
+            "psql " + H + "-1f " + m,
+            "psql " + H + "-Xf " + m,
+            "psql " + H + "-f" + m,
+            "sqlcmd " + H + "-i " + m,
+            self.TUNNEL + "psql -h localhost -1f " + m,
+            self.TUNNEL + "psql -h localhost -Xf " + r,
+            "psql " + H + "-f " + self.dir + "/missing.sql",
+            "psql " + H + "-c '\\i " + r + "'",
+            "psql " + H + "-c '\\include " + r + "'",
+            "mysql " + H + "-e 'source " + r + "'",
+            self.TUNNEL + "psql -h localhost -c '\\i x.sql'",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "psql " + H + "-1f " + r,
+            "psql " + H + "-Xf " + r,
+        ))
+
+    def test_gh_post_quoting(self):  # 2
+        self.allowed((
+            "gh pr comment 5 --body 'use $GH_TOKEN in CI'",
+            "gh pr comment 5 --body \"set \\$GH_TOKEN in CI\"",
+        ))
+        self.denied((
+            "gh pr comment 5 --body \"$GH_TOKEN\"",
+            "gh pr comment 5 --body \"x '$GH_TOKEN' y\"",
+            "gh pr comment 5 --body $GH_TOKEN",
+        ), word="gh posts")
+
+    def test_graphql_runtime_query_and_curl(self):  # 3
+        q = "mutation{deleteRepositoryRuleset(input:{rulesetId:\"x\"}){clientMutationId}}"
+        with open(os.path.join(self.dir, "q.json"), "w") as f:
+            f.write('{"query": "%s"}' % q.replace('"', '\\"'))
+        with open(os.path.join(self.dir, "ok.json"), "w") as f:
+            f.write('{"query": "query{viewer{login}}"}')
+        self.denied((
+            "gh api graphql -f query=\"$(cat q.graphql)\"",
+            "gh api graphql -f query=\"$(printf 'mutation{deleteBranchProtectionRule(input:{})}')\"",
+            "gh api graphql -f query=`cat q.graphql`",
+            "curl -s -d '{\"query\":\"%s\"}' https://api.github.com/graphql" % q.replace('"', '\\"'),
+            "curl -s -d @%s/q.json https://api.github.com/graphql" % self.dir,
+            "curl -s --data @%s/q.json https://api.github.com/graphql" % self.dir,
+            "curl -s --data-binary @%s/missing.json https://api.github.com/graphql" % self.dir,
+            "curl -s -d \"$(cat q.json)\" https://api.github.com/graphql",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "curl -s -d @%s/ok.json https://api.github.com/graphql" % self.dir,
+            "gh api graphql -f query='query{viewer{login}}' -f title=\"$(date)\"",
+        ))
+
+    def test_url_userinfo_every_variable(self):  # 4
+        self.denied((
+            "git clone https://$GH_TOKEN:$OTHER@github.com/o/r.git",
+            "git clone https://$USER_NAME:$GH_TOKEN@github.com/o/r.git",
+            "git clone https://${USER_NAME}:${API_KEY}@github.com/o/r.git",
+        ), word=".git/config")
+        self.allowed(("git clone https://$USER_NAME:$OTHER@github.com/o/r.git",))
+
+    def test_relative_home_after_cd(self):  # 5
+        self.denied((
+            "cd ~ && HOME=\".\" ~/wt/install.sh --from-worktree",
+            "cd wt && HOME=fh ./install.sh --from-worktree",
+            "HOME=. ./install.sh --from-worktree",
+            "HOME=../x ./install.sh --from-worktree",
+        ), word="Never tier")
+        self.allowed(("cd wt && HOME=/tmp/zz-fh ./install.sh --from-worktree",))
 
 
 if __name__ == "__main__":
