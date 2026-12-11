@@ -2382,16 +2382,115 @@ class R6Nits(R3Base):
         ), word="PROD_WRITE_OK")
 
     def test_install_from_worktree_expands_env(self):  # nit 8
-        self.extra_env = {"AF_SCRATCH": "/tmp/zz-s"}
+        self.extra_env = {"TMPDIR": "/tmp/zz-s", "AF_SCRATCH": "/tmp/zz-s"}
         self.allowed((
-            "HOME=\"$AF_SCRATCH/fh\" ./install.sh --from-worktree",
-            "HOME=${AF_SCRATCH}/fh CLAUDE_HOME=$AF_SCRATCH/fh/.claude ./install.sh --from-worktree",
+            "HOME=\"$TMPDIR/fh\" ./install.sh --from-worktree",
+            "HOME=${TMPDIR}/fh CLAUDE_HOME=$TMPDIR/fh/.claude ./install.sh --from-worktree",
         ))
+        self.assertDeny(self.sh("HOME=\"$AF_SCRATCH/fh\" ./install.sh --from-worktree"), "not allow-listed")
         self.denied((
             "HOME=\"$UNSET_AF_VAR/fh\" ./install.sh --from-worktree",
             "HOME=\"$CLAUDE_HOME\" ./install.sh --from-worktree",
-            "AF_SCRATCH=%s HOME=\"$AF_SCRATCH/x\" ./install.sh --from-worktree" % self.claude_home,
+            "TMPDIR=%s HOME=\"$TMPDIR/x\" ./install.sh --from-worktree" % self.claude_home,
         ), word="Never tier")
+
+
+class R6Round1(R3Base):
+    """PR #19 fix round 1."""
+
+    TUNNEL = "kubectl --context gke_x_prodcluster port-forward svc/pg 5432:5432 & sleep 2; "
+
+    def test_clustered_statement_flags(self):  # 1
+        H = "-h db.acme.internal "
+        self.denied((
+            "psql " + H + "-tAc \"vacuum t\"",
+            "psql " + H + "-Xc \"delete from t\"",
+            "psql " + H + "-Xqc \"update t set a=1\"",
+            "psql " + H + "-qc \"drop table t\"",
+            "psql " + H + "-c \"select 1\" -c \"vacuum t\"",
+            "psql " + H + "-c\"delete from t\"",
+            "mysql " + H + "-ve \"delete from t\"",
+            "mysql " + H + "-NBe \"update t set a=1\"",
+            "sqlcmd " + H + "-Q \"delete from t\"",
+            self.TUNNEL + "psql -h localhost -tAc \"delete from client\"",
+            self.TUNNEL + "psql -h localhost -Xqc \"update t set a=1\"",
+            self.TUNNEL + "mysql -h 127.0.0.1 -NBe \"drop table t\"",
+            self.TUNNEL + "psql -h localhost -c \"select 1\" -c \"vacuum t\"",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "psql " + H + "-tAc \"select count(*) from t\"",
+            "psql -h app-prod.cluster-ro-abc.eu-west-1.rds.amazonaws.com -U ro -Xqtc \"select 1\"",
+            "mysql " + H + "-NBe \"select cluster from nodes\"",
+            "psql -hdb.acme.internal -Udelete -d reindex -tAc \"select 1\"",
+            self.TUNNEL + "psql -h localhost -tAc \"select * from client\"",
+        ))
+
+    def test_install_env_expansion_limits(self):  # 2
+        self.extra_env = {"TMPDIR": "/tmp/zz-s"}
+        self.allowed(("HOME=\"$TMPDIR/fh\" ./install.sh --from-worktree",))
+        self.denied((
+            "cd ~ && HOME=\"$PWD\" ~/wt/install.sh --from-worktree",
+            "HOME=\"$PWD\" ./install.sh --from-worktree",
+            "HOME=\"$OLDPWD\" ./install.sh --from-worktree",
+            "cd wt && HOME=\"$TMPDIR/fh\" ./install.sh --from-worktree",
+        ), word="Never tier")
+
+    def test_git_url_store_more(self):  # 3
+        self.denied((
+            "git submodule add https://x-access-token:$(gh auth token)@github.com/o/r.git sub",
+            "T=$(gh auth token); git clone https://x:$T@github.com/o/r.git",
+            "git clone https://x:$GH_TOKEN@github.com/o/r.git",
+            "git clone https://x:${GH_TOKEN}@github.com/o/r.git",
+            "git remote add up https://x:$API_KEY@github.com/o/r.git",
+        ), word=".git/config")
+        self.allowed((
+            "git clone https://x:$USER_NAME@github.com/o/r.git",
+            "git submodule update --init",
+        ))
+
+    def test_kubectl_stdin_only_for_secrets(self):  # 4
+        self.allowed(("gh auth token | kubectl create secret generic s --from-file=tok=/dev/stdin",))
+        self.denied((
+            "gh auth token | kubectl create configmap c --from-file=tok=/dev/stdin",
+        ), word="Never tier")
+
+    def test_graphql_slash_and_files(self):  # 5
+        q = "mutation{deleteBranchProtectionRule(input:{branchProtectionRuleId:\"x\"}){clientMutationId}}"
+        with open(os.path.join(self.dir, "q.graphql"), "w") as f:
+            f.write(q)
+        with open(os.path.join(self.dir, "ok.graphql"), "w") as f:
+            f.write("query{viewer{login}}")
+        self.denied((
+            "gh api /graphql -f query='%s'" % q,
+            "gh api graphql -F query=@%s/q.graphql" % self.dir,
+            "gh api graphql --input %s/q.graphql" % self.dir,
+            "gh api graphql -F query=@%s/missing.graphql" % self.dir,
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "gh api graphql -F query=@%s/ok.graphql" % self.dir,
+            "gh api /graphql -f query='query{viewer{login}}'",
+        ))
+
+    def test_container_printers_more(self):  # 6
+        self.denied((
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set -e -o xtrace; ./run.sh'",
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set -ex; ./run.sh'",
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'env -u FOO'",
+            "docker run --rm -e T=\"$(gh auth token)\" img env -u FOO",
+            "docker run --rm -e T=\"$(gh auth token)\" img env --unset FOO",
+        ), word="Never tier")
+        self.allowed((
+            "docker run --rm -e T=\"$(gh auth token)\" img sh -c 'set -e -o pipefail; ./run.sh'",
+            "docker run --rm -e T=\"$(gh auth token)\" img env -u FOO node app.js",
+        ))
+
+    def test_gh_post_more_options(self):  # 7, 8
+        self.denied((
+            "gh release create v1 --notes \"$GH_TOKEN\"",
+            "gh release create v1 -n \"$GH_TOKEN\"",
+            "gh gist create --description \"$API_KEY\" f",
+            "gh repo edit -d \"$GH_TOKEN\"",
+        ), word="--body-file")
 
 
 if __name__ == "__main__":
