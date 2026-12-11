@@ -520,7 +520,7 @@ GIT_WRITE = {
 }
 GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 WRITE_CODE = re.compile(
-    r"open\([^)]*['\"][wax]\+?b?['\"]|\.write\(|write_text|write_bytes|unlink|remove\(|rmtree"
+    r"open\([^\n]*?['\"](?:[wax]\+?|r\+)b?['\"]|\.write\(|write_text|write_bytes|unlink|remove\(|rmtree"
     r"|rename|replace\(|os\.system|subprocess|Popen|json\.dump\(|truncate|chmod|symlink"
     r"|shutil|writeFile|appendFile|rmSync|unlinkSync|renameSync|copyFile|>\s*\"|system\(",
 )
@@ -543,17 +543,52 @@ def code_of(c):
 GUARD_PARTS = re.compile(r"^(settings[^/]*\.json|hooks|bin|director|agent-framework\.local\.json)$", re.I)
 
 
+_LIT = r"""(?:'[^'\n]*'|"[^"\n]*")"""
+# open(LIT), open(LIT, 'r'|'rb'|'rt'), optionally through os.path.expanduser, and
+# Path(LIT).read_text() / .read_bytes(). Anything else (assigned to a variable,
+# write modes, extra arguments, concatenation) is not matched and stays a touch.
+READ_ONLY_OPEN = re.compile(
+    r"\bopen\(\s*(?:os\.path\.expanduser\(\s*" + _LIT + r"\s*\)|" + _LIT + r")\s*"
+    r"(?:,\s*(?:'r[bt]?'|\"r[bt]?\")\s*)?\)"
+    r"|\bPath\(\s*" + _LIT + r"\s*\)\.read_(?:text|bytes)\(\s*\)")
+MODE_LIT = re.compile(r"^[rwxa][+bt]*$")
+
+
 def code_touches_guard(code, cwd):
     """True when program text names a guard path in a string literal: a whole
     path (`'~/.claude/settings.json'`), or `.claude` plus a guard file name as
     separate parts (`join(home, '.claude', 'settings.json')`)."""
     code = re.sub(r"'''.*?'''|\"\"\".*?\"\"\"", "", code, flags=re.S)  # text blocks, not paths
+    code = READ_ONLY_OPEN.sub("", code)  # a guard file that is only read is not a write target
     lits = [a or b for a, b in re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", code)]
     lits = [x for x in lits if x and not re.search(r"\s", x)]
+    in_guard = relates(cwd)
     for x in lits:
         if ("/" in x or x.startswith("~")) and relates(shellparse.resolve(x, cwd)):
             return True
+        # a bare name (`open('settings.json', 'w')`) lands in the cwd
+        if in_guard and "/" not in x and not x.startswith("~") and not MODE_LIT.match(x):
+            return True
     return any(x.strip("/").lower() == ".claude" for x in lits) and any(GUARD_PARTS.match(x) for x in lits)
+
+
+def interp_path_args(name, args, code, cwd):
+    """Resolved path arguments of an interpreter call: not the inline program
+    text (`-c CODE`, awk's program), the `-` stdin marker or the `-m` module,
+    which are not paths. With a script file, the script itself is skipped as
+    before (running a guard script is fine; handing it to a program is not)."""
+    if name in ("awk", "gawk"):
+        pos = [a for a in shellparse.positional(args) if a]
+        if code and pos and pos[0] == code:
+            pos = pos[1:]
+    else:
+        pos = [a for a in shellparse.positional(args, takes_value=INLINE_FLAGS) if a and a != "-"]
+        if not code and pos and not (INLINE_FLAGS & set(args)):
+            pos = pos[1:]  # the script file
+    return [shellparse.resolve(a, cwd) for a in pos]
+
+
+INLINE_FLAGS = {"-c", "-e", "-E", "--eval", "-p", "-m"}
 
 
 def in_place(name, args):
@@ -731,7 +766,7 @@ def self_reason(c, cwd, mention):
         code = code_of(c) or ""
         if code and WRITE_CODE.search(code) and code_touches_guard(code, cwd):
             return name + " code writing a guard file"
-        script_args = [p for p in paths[1:]] if pos and not code else paths
+        script_args = interp_path_args(name, args, code, cwd)
         if any(relates(p) for p in script_args):
             return name + " given a guard file to change"
         return None
@@ -974,8 +1009,70 @@ def awk_unsafe(prog):
     return bool(re.search(r"\bsystem\s*\(|\bgetline\b|(?<!\|)\|(?!\|)", prog or ""))
 
 
+NAMES_SED = re.compile(r"s/=\.\*/[^\\&/\n;]*/?")  # s/=.*/=…/ and s/=.*//: no backreference, no flags
+NAMES_AWK = re.compile(r"\s*\{\s*print\s+\$1\s*\}\s*")
+
+
+def names_only_filter(p):
+    """`sed 's/=.*/=…/'`, `cut -d= -f1`, `awk -F= '{print $1}'`, with or
+    without a file: they print KEY of KEY=value lines, never the value. Only
+    these exact shapes; a partial mask (`s/:[^:@]*@/:***@/`) or a
+    backreference prints the value."""
+    args = p.argv[1:]
+    if p.name in ("sed", "gsed"):
+        pos, i = [], 0
+        for a in args:
+            if a in ("-E", "-r", "-u") and not pos:
+                continue
+            if a.startswith("-") and len(a) > 1:
+                return False  # -n, -i, -e, -f, -s...: not the plain filter
+            pos.append(a)
+        return bool(pos) and bool(NAMES_SED.fullmatch(pos[0]))
+    if p.name == "cut":
+        delim, field, files, i = None, None, [], 0
+        while i < len(args):
+            a = args[i]
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            if a == "-d" and nxt is not None:
+                delim, i = nxt, i + 2
+            elif a.startswith("-d") and len(a) > 2:
+                delim, i = a[2:], i + 1
+            elif a.startswith("--delimiter="):
+                delim, i = a.split("=", 1)[1], i + 1
+            elif a == "-f" and nxt is not None:
+                field, i = nxt, i + 2
+            elif a.startswith("-f") and len(a) > 2:
+                field, i = a[2:], i + 1
+            elif a.startswith("--fields="):
+                field, i = a.split("=", 1)[1], i + 1
+            elif a.startswith("-") and len(a) > 1:
+                return False  # -s, --complement, -b, -c...
+            else:
+                files.append(a)
+                i += 1
+        return delim == "=" and field == "1"
+    if p.name in ("awk", "gawk"):
+        sep, pos, i = None, [], 0
+        while i < len(args):
+            a = args[i]
+            if a == "-F" and i + 1 < len(args):
+                sep, i = args[i + 1], i + 2
+            elif a.startswith("-F") and len(a) > 2:
+                sep, i = a[2:], i + 1
+            elif a.startswith("-") and len(a) > 1:
+                return False  # -f prog.awk, -v var=...
+            else:
+                pos.append(a)
+                i += 1
+        return sep == "=" and bool(pos) and bool(NAMES_AWK.fullmatch(pos[0]))
+    return False
+
+
 def is_sink(p):
     """A consumer that never echoes what it reads."""
+    if names_only_filter(p) and not any(
+            op in (">", ">>", ">|", "&>", "&>>") and TTY.match(t) for op, _fd, t in p.redirects):
+        return True  # variable names only (a terminal redirect keeps the deny: nothing asked for it)
     if p.name == "md5" and any(re.fullmatch(r"-[a-z]*[ps][a-z]*", a) for a in p.argv[1:]):
         return False  # md5 -p echoes stdin, -s echoes its string
     if p.name in HASHERS:
@@ -1012,7 +1109,9 @@ def contained(c):
     if c.captured == "arg" and c.parent is not None and arg_consumer(c.parent, c):
         return True  # `curl -H "Bearer $(gcloud auth print-access-token)"`
     for p in c.pipe_next:
-        if is_sink(p) or p.stdout_to():
+        # names-only filters trust one KEY=value per line; an environment dump
+        # has multi-line values (JSON keys) whose continuation lines pass through
+        if (is_sink(p) and not (names_only_filter(p) and env_dump(c))) or p.stdout_to():
             return True
         if not is_filter(p):
             return False
@@ -1456,6 +1555,8 @@ def secret_source(c, cwd):
         if sed_in_place_quiet(c):
             return None  # `sed -i 's/^DEBUG=.*/DEBUG=1/' .env` edits, prints nothing
         if name in ("grep", "egrep", "fgrep", "rg") and (grep_quiet(args) or grep_names_only(args)):
+            return None
+        if names_only_filter(c) and is_sink(c):
             return None
         if name == "openssl" and not (args[:1] and args[0] in ("rsa", "pkey", "ec", "pkcs8", "pkcs12")
                                       and "-out" not in args and "-noout" not in args):

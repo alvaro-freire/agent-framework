@@ -393,6 +393,9 @@ def file_args(c):
     return program or "", files
 
 
+LOOP_CONTROL = {":", "break", "continue"}
+
+
 def free_command(c, cwd):
     """True when one simple command is bookkeeping."""
     for op, _fd, t in c.redirects:
@@ -407,8 +410,10 @@ def free_command(c, cwd):
     line = " ".join(c.argv)
     if FREE_BASH.match(line):
         return True
-    if re.match(r"^(sleep|true|false|test|\[)\b", line):
+    if re.match(r"^((sleep|true|false|test)\b|\[\s)", line):
         return True
+    if c.name in LOOP_CONTROL and len(c.argv) <= 2:
+        return True  # `while :; do ...; break; done`: control flow, runs nothing
     if c.name not in FREE_FILE_CMDS:
         return False
     program, files = file_args(c)

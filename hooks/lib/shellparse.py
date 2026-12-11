@@ -405,6 +405,7 @@ def _expand(value, vars_):
 def _raw_segments(toks, bodies):
     """Group tokens into simple commands: [(words, redirects, sep_after)]."""
     segs, words, redirs, last_op = [], [], [], None
+    case_depth, case_pat = 0, False
     k = 0
     while k < len(toks):
         t = toks[k]
@@ -425,8 +426,30 @@ def _raw_segments(toks, bodies):
                 k += 1
                 continue  # a line ending in a pipe or && continues
             sep = ";" if t[0] == "nl" or t[1] in ("(", ")", ";;") else t[1]
+            op = t[1] if t[0] == "op" else None
             if words or redirs:
-                segs.append((words, redirs, sep))
+                lead = words
+                while lead and lead[0].value in KEYWORDS_LEAD and not lead[0].quoted:
+                    lead = lead[1:]
+                first = lead[0] if lead and not lead[0].quoted else None
+                drop = False
+                if first is not None and first.value == "case" and any(
+                        w.value == "in" and not w.quoted for w in words):
+                    case_depth += 1  # the head holds the first pattern word(s)
+                    case_pat = op != ")"
+                elif first is not None and first.value == "esac" and len(lead) == 1:
+                    case_depth, case_pat = max(0, case_depth - 1), False
+                elif case_pat and op in ("|", ")") and not redirs and not any(w.subs for w in words) and lead is words:
+                    # `a|b)` / `*)`: a case pattern, not a command. Only this exact
+                    # shape is dropped; a pattern with `$(...)` still runs its command.
+                    drop = True
+                    case_pat = op != ")"
+                else:
+                    case_pat = False
+                if not drop:
+                    segs.append((words, redirs, sep))
+                    if op == ";;" and case_depth > 0:
+                        case_pat = True
             words, redirs = [], []
             last_op = sep if t[0] == "op" else None
         k += 1

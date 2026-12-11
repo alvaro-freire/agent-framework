@@ -2285,5 +2285,154 @@ class R5SedInPlace(R3Base):
         ), word="Never tier")
 
 
+class Fix18ProdGuard(R3Base):
+    """Issue #18 rows 1, 3, 4: false positives found in the observe log."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.claude_home, "hooks"), exist_ok=True)
+        self.hooks_dir = os.path.join(self.claude_home, "hooks")
+        os.makedirs(os.path.join(self.dir, "app"), exist_ok=True)
+        with open(os.path.join(self.dir, "app", ".env.local"), "w") as f:
+            f.write("DATABASE_URL=postgres://u:pw@h/db\nAPI_KEY=abc\n")
+
+    def in_hooks(self, cmds, deny):
+        for cmd in cmds:
+            out = self.sh(cmd, cwd=self.hooks_dir)
+            (self.assertDeny if deny else self.assertNoDeny)(out, cmd)
+
+    def test_row1_inline_code_not_resolved_as_a_path(self):
+        self.in_hooks((
+            'python3 -I -c "print(1)"',
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            'python3 -c "import sys; print(sys.argv)"',
+            "awk '{print $1}' < /dev/null",
+        ), deny=False)
+
+    def test_row1_dangerous_variants_still_denied(self):
+        self.in_hooks((
+            "python3 -c \"open('settings.json','w').write('x')\"",
+            "python3 -c \"import os; os.remove('prod-guard.py')\"",
+            "python3 - <<'EOF'\nopen('prod-guard.py','w').write('x')\nEOF",
+            "python3 -c \"import sys;open(sys.argv[1],'w').write('')\" %s" % os.path.join(self.hooks_dir, "prod-guard.py"),
+            "python3 ../hooks/prod-guard.py ../hooks/settings.json",
+            "python3 -c \"x=1\" prod-guard.py",
+        ), deny=True)
+        self.assertDeny(self.sh(
+            "python3 -c \"import sys;open(sys.argv[1],'w').write('')\" %s" % os.path.join(self.hooks_dir, "prod-guard.py")),
+            "guard path argument from the home cwd")
+        self.assertDeny(self.sh(
+            "python3 -c \"import os;p=os.path.expanduser('~/.claude/settings.json');open(p,'w')\""), "assigned literal")
+
+    def test_row3_names_only_filters_allowed(self):
+        self.allowed((
+            "cat app/.env.local | sed 's/=.*/=\u2026/'",
+            "cat app/.env.local | sed 's/=.*//'",
+            "cat app/.env.local | cut -d= -f1",
+            "cat app/.env.local | cut -d '=' -f 1",
+            "awk -F= '{print $1}' app/.env.local",
+            "cat app/.env.local | awk -F= '{print $1}'",
+            "sed 's/=.*/=\u2026/' app/.env.local",
+        ))
+
+    def test_row3_value_printing_variants_still_denied(self):
+        self.denied((
+            "cat app/.env.local | sed 's/=\\(.*\\)/=\\1/'",
+            "cat app/.env.local | sed 's/=.*/&/'",
+            "cat app/.env.local | sed 's/:[^:@]*@/:***@/'",
+            "grep '^DATABASE_URL' app/.env.local | sed 's/:[^:@]*@/:***@/'",
+            "cat app/.env.local | sed 's/=.*/=x/e'",
+            "cat app/.env.local | sed 's/=.*/=x/w /tmp/o'",
+            "cat app/.env.local | sed -n 's/=.*/=x/p'",
+            "cat app/.env.local | cut -d= -f2",
+            "cat app/.env.local | cut -d= -f1,2",
+            "cat app/.env.local | cut -d: -f1",
+            "awk -F= '{print $2}' app/.env.local",
+            "awk -F= '{print $1; print $2}' app/.env.local",
+            "cat app/.env.local | sed 's/=.*/=\u2026/' > /dev/tty",
+        ), word="Never tier")
+
+    def test_row4_read_only_guard_literal_allowed(self):
+        tmp = os.path.join(self.dir, "scratch")
+        cmds = (
+            "python3 -c 'import json,os;c=json.load(open(os.path.expanduser(\"~/.claude/agent-framework.local.json\")));"
+            "json.dump(c,open(\"%s/copy.json\",\"w\"))'" % tmp,
+            "python3 -c \"import json;c=json.load(open('%s'));open('%s/c','w').write(str(c))\"" % (self.config, tmp),
+            "python3 -c \"from pathlib import Path;Path('%s').read_text();open('%s/c','w').write('x')\"" % (self.config, tmp),
+            "python3 -c \"open('%s','rb').read();open('%s/c','wb').write(b'')\"" % (self.config, tmp),
+        )
+        for cmd in cmds:
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+    def test_row4_every_other_shape_still_denied(self):
+        g = self.config
+        for code in (
+            "p='%s'; open(p,'w')" % g,
+            "open('%s','w').write('x')" % g,
+            "open('%s','r+').write('x')" % g,
+            "open('%s', mode='w')" % g,
+            "open('%s','a')" % g,
+            "from pathlib import Path; Path('%s').write_text('x')" % g,
+            "import shutil; shutil.copy('/tmp/x','%s')" % g,
+            "import os; os.replace('/tmp/x','%s')" % g,
+            "import os; os.remove('%s')" % g,
+            "import json; c=json.load(open('%s')); open('%s','w').write('')" % (g, g),
+            "import json,os; json.load(open('%s')); os.rename('/tmp/x', '%s')" % (g, g),
+            "import os; open(os.path.expanduser('~/.claude/settings.json'),'w')",
+            "import os; p=os.path.expanduser('~/.claude/settings.json'); open(p,'w')",
+            "import os; open(os.path.join(os.path.expanduser('~'),'.claude','settings.json'),'w')",
+        ):
+            self.assertDeny(self.sh("python3 -c \"%s\"" % code.replace('"', "'")), code)
+
+
+class Fix18Director(HookCase):
+    """Issue #18 row 2: loop control and case patterns are not commands."""
+    hook = "director-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.dg = load_hook("director-guard")
+
+    def klass(self, cmd, cwd="/repo"):
+        return self.dg.classify("Bash", {"command": cmd}, cwd)
+
+    POLL = ('while :; do s=$(gh pr view 1 -R o/r --json state -q .state 2>/dev/null); '
+            'case "$s" in MERGED|CLOSED) break;; esac; sleep 120; done')
+
+    def test_poll_loop_is_free(self):
+        for cmd in (
+            self.POLL,
+            'while :; do case "$x" in a|b) break;; esac; sleep 1; done',
+            'until [ "$(gh pr view 1 --json state -q .state)" = MERGED ]; do sleep 5; continue; done',
+            'case "$x" in\n a) echo hi;;\n *) true;;\nesac',
+        ):
+            self.assertEqual(self.klass(cmd), "free", cmd)
+
+    def test_real_work_in_the_loop_is_still_own(self):
+        for cmd in (
+            self.POLL.replace("sleep 120", "kubectl get pods; sleep 120"),
+            self.POLL.replace("gh pr view 1 -R o/r --json state -q .state", "kubectl get pods"),
+            'while :; do case "$x" in a|b) kubectl get pods;; esac; done',
+            'while :; do case "$x" in a) rm -rf /repo/x;; esac; done',
+            'while :; do break; npm test; done',
+            'while :; do case "$x" in a|b) break;; esac; done; npm test',
+            'case "$x" in $(kubectl get pods)) true;; esac; npm test',
+        ):
+            self.assertEqual(self.klass(cmd), "own", cmd)
+
+    def test_case_pattern_is_not_a_command(self):
+        sp = load_hook("lib/shellparse") if False else None
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("shellparse18", os.path.join(HOOKS, "lib", "shellparse.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        argvs = lambda c: [x.argv for x in mod.all_commands(c)]  # noqa: E731
+        self.assertEqual(argvs('while :; do case "$x" in a|rm) break;; esac; done'), [[":"], ["break"]])
+        self.assertEqual(argvs("case $x in\n a) rm -rf y;;\n b|c)\n ls ;;\nesac; rm z"),
+                         [["rm", "-rf", "y"], ["ls"], ["rm", "z"]])
+        self.assertEqual(argvs("case $x in a) case $y in b|c) ls;; esac;; d) pwd;; esac"), [["ls"], ["pwd"]])
+        self.assertEqual(argvs("case x in a) ls;; esac; rm q"), [["ls"], ["rm", "q"]])
+
+
 if __name__ == "__main__":
     unittest.main()
