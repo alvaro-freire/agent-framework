@@ -560,6 +560,10 @@ class DirectorPmOnly(HookCase):
         self.assertLogged("Bash", {"command": "gh api graphql -f query='# c\n  mutation { addStar(input:{starrableId:1}){clientMutationId} }'"}, "gh-write")
         self.assertLogged("Bash", {"command": "gh api graphql -F query=@q.graphql"}, "gh-write")
         self.assertLogged("Bash", {"command": "gh api graphql --input q.json"}, "gh-write")
+        for ep in ("/graphql", "https://api.github.com/graphql"):
+            self.assertLogged("Bash", {"command": "gh api %s -f query='mutation{addStar(input:{starrableId:1}){clientMutationId}}'" % ep}, "gh-write")
+            self.assertLogged("Bash", {"command": "gh api %s -F query=@q.graphql" % ep}, "gh-write")
+            self.assertNotLogged("Bash", {"command": "gh api %s -f query='query{viewer{login}}'" % ep})
 
     def test_new_gh_writes_logged(self):
         self.director()
@@ -2491,6 +2495,102 @@ class R6Round1(R3Base):
             "gh gist create --description \"$API_KEY\" f",
             "gh repo edit -d \"$GH_TOKEN\"",
         ), word="--body-file")
+
+
+class R6Round2(R3Base):
+    """PR #19 fix round 2."""
+
+    TUNNEL = "kubectl --context gke_x_prodcluster port-forward svc/pg 5432:5432 & sleep 2; "
+
+    def test_value_options_per_client(self):  # 1
+        H = "-h db.acme.internal "
+        self.denied((
+            "psql " + H + "-W -c\"drop table t\"",
+            "psql " + H + "-S -c\"drop table t\"",
+            "psql " + H + "-w -c\"delete from t\"",
+            "mysql " + H + "-u root -p -e\"drop table t\"",
+            "mariadb " + H + "-uroot -psecret -e\"drop table t\"",
+            self.TUNNEL + "psql -h localhost -W -c\"drop table t\"",
+            self.TUNNEL + "mysql -h 127.0.0.1 -u root -p -e\"drop table t\"",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "psql " + H + "-W -c\"select 1\"",
+            "mysql " + H + "-u root -p -e\"select 1\"",
+            "mysql " + H + "-uroot -psecret -e\"select cluster from n\"",
+        ))
+
+    def test_script_files_in_clusters(self):  # 1
+        with open(os.path.join(self.dir, "migrate.sql"), "w") as f:
+            f.write("delete from t;")
+        with open(os.path.join(self.dir, "ro.sql"), "w") as f:
+            f.write("select 1;")
+        m, r, H = self.dir + "/migrate.sql", self.dir + "/ro.sql", "-h db.acme.internal "
+        self.denied((
+            "psql " + H + "-1f " + m,
+            "psql " + H + "-Xf " + m,
+            "psql " + H + "-f" + m,
+            "sqlcmd " + H + "-i " + m,
+            self.TUNNEL + "psql -h localhost -1f " + m,
+            self.TUNNEL + "psql -h localhost -Xf " + r,
+            "psql " + H + "-f " + self.dir + "/missing.sql",
+            "psql " + H + "-c '\\i " + r + "'",
+            "psql " + H + "-c '\\include " + r + "'",
+            "mysql " + H + "-e 'source " + r + "'",
+            self.TUNNEL + "psql -h localhost -c '\\i x.sql'",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "psql " + H + "-1f " + r,
+            "psql " + H + "-Xf " + r,
+        ))
+
+    def test_gh_post_quoting(self):  # 2
+        self.allowed((
+            "gh pr comment 5 --body 'use $GH_TOKEN in CI'",
+            "gh pr comment 5 --body \"set \\$GH_TOKEN in CI\"",
+        ))
+        self.denied((
+            "gh pr comment 5 --body \"$GH_TOKEN\"",
+            "gh pr comment 5 --body \"x '$GH_TOKEN' y\"",
+            "gh pr comment 5 --body $GH_TOKEN",
+        ), word="gh posts")
+
+    def test_graphql_runtime_query_and_curl(self):  # 3
+        q = "mutation{deleteRepositoryRuleset(input:{rulesetId:\"x\"}){clientMutationId}}"
+        with open(os.path.join(self.dir, "q.json"), "w") as f:
+            f.write('{"query": "%s"}' % q.replace('"', '\\"'))
+        with open(os.path.join(self.dir, "ok.json"), "w") as f:
+            f.write('{"query": "query{viewer{login}}"}')
+        self.denied((
+            "gh api graphql -f query=\"$(cat q.graphql)\"",
+            "gh api graphql -f query=\"$(printf 'mutation{deleteBranchProtectionRule(input:{})}')\"",
+            "gh api graphql -f query=`cat q.graphql`",
+            "curl -s -d '{\"query\":\"%s\"}' https://api.github.com/graphql" % q.replace('"', '\\"'),
+            "curl -s -d @%s/q.json https://api.github.com/graphql" % self.dir,
+            "curl -s --data @%s/q.json https://api.github.com/graphql" % self.dir,
+            "curl -s --data-binary @%s/missing.json https://api.github.com/graphql" % self.dir,
+            "curl -s -d \"$(cat q.json)\" https://api.github.com/graphql",
+        ), word="PROD_WRITE_OK")
+        self.allowed((
+            "curl -s -d @%s/ok.json https://api.github.com/graphql" % self.dir,
+            "gh api graphql -f query='query{viewer{login}}' -f title=\"$(date)\"",
+        ))
+
+    def test_url_userinfo_every_variable(self):  # 4
+        self.denied((
+            "git clone https://$GH_TOKEN:$OTHER@github.com/o/r.git",
+            "git clone https://$USER_NAME:$GH_TOKEN@github.com/o/r.git",
+            "git clone https://${USER_NAME}:${API_KEY}@github.com/o/r.git",
+        ), word=".git/config")
+        self.allowed(("git clone https://$USER_NAME:$OTHER@github.com/o/r.git",))
+
+    def test_relative_home_after_cd(self):  # 5
+        self.denied((
+            "cd ~ && HOME=\".\" ~/wt/install.sh --from-worktree",
+            "cd wt && HOME=fh ./install.sh --from-worktree",
+            "HOME=. ./install.sh --from-worktree",
+            "HOME=../x ./install.sh --from-worktree",
+        ), word="Never tier")
+        self.allowed(("cd wt && HOME=/tmp/zz-fh ./install.sh --from-worktree",))
 
 
 if __name__ == "__main__":

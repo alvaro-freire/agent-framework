@@ -513,7 +513,7 @@ def gh_kind(argv):
         method = (shellparse.opt(args, "-X", "--method") or "").upper()
         text = " ".join(args)
         body = any(a in GH_BODY_FLAGS or a.startswith(("--field=", "--raw-field=", "--input=")) for a in args)
-        if len(pos) > 1 and pos[1] == "graphql":
+        if len(pos) > 1 and (pos[1].strip("/") == "graphql" or pos[1].split("?")[0].endswith("api.github.com/graphql")):
             return gql_kind(args)
         if method in GH_WRITE_METHODS or (body and not method):
             return "gh-merge" if GH_MERGE_ROUTE.search(text) else "gh-write"
