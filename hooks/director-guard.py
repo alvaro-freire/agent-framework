@@ -29,7 +29,10 @@ Every tool call in a director session is one of three kinds:
               except preview/device; ToolSearch, Skill, TodoWrite,
               AskUserQuestion, waits. Every tool with a `command` (Bash,
               Monitor, PowerShell) is classified like Bash; ~/.claude/bin
-              scripts are not free, except ~/.claude/bin/slack-wait.sh. A Bash line is free only when every
+              scripts are not free, except ~/.claude/bin/slack-wait.sh. `python3 -` / `python3 -c`
+              is free only when lib/pysafe.py proves the script safe (stdlib allowlist, no exec/eval/
+              subprocess/os.system/removal, every open()/Path() path a literal that is a free path;
+              sys.argv and relative paths are unresolvable, so own). A Bash line is free only when every
               command in it is: the cwd never makes a command free, and a pipe
               filter must be on an allowlist (never awk with system/|/getline,
               sed with e/w, or xargs).
@@ -75,6 +78,10 @@ try:
     import shellparse
 except Exception:
     shellparse = None  # every Bash call then counts as own work
+try:
+    import pysafe
+except Exception:
+    pysafe = None  # an interpreter is then never free
 
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
@@ -215,7 +222,8 @@ GH_MERGE_ROUTE = re.compile(r"pulls/\d+/merge|/merge(\s|$|\?)|mergePullRequest")
 
 DENY_MSG = (
     "Director: ask your PM (a PM brief or status request) instead of "
-    "doing it here. Free: inbox, memory, research files. "
+    "doing it here. Free: inbox, memory, research files "
+    "(use Edit/Write for inbox and memory edits). "
     "The user can type /hands-on for {n} more calls."
 )
 
@@ -396,6 +404,31 @@ def file_args(c):
 LOOP_CONTROL = {":", "break", "continue"}
 
 
+def python_source(c):
+    """The script of `python3 - <<EOF` or `python3 -c CODE`, or None for any
+    other way to run python (a file, a module, flags, extra args, a pipe)."""
+    if c.via or c.piped_in:
+        return None
+    if c.argv[1:] == ["-"]:
+        body = c.heredoc()
+        return body if isinstance(body, str) else None
+    if len(c.argv) == 3 and c.argv[1] == "-c":
+        return c.argv[2]
+    return None
+
+
+def free_python(c):
+    """An interpreter is free only when pysafe proves the script touches free
+    files alone. `$` or a backtick anywhere could be shell expansion (the
+    heredoc may be unquoted), so those stay own work."""
+    if pysafe is None:
+        return False
+    src = python_source(c)
+    if src is None or "$" in src or "`" in src:
+        return False
+    return pysafe.safe(src, free_path)
+
+
 def free_command(c, cwd):
     """True when one simple command is bookkeeping."""
     for op, _fd, t in c.redirects:
@@ -414,6 +447,8 @@ def free_command(c, cwd):
         return True
     if c.name in LOOP_CONTROL and len(c.argv) <= 2:
         return True  # `while :; do ...; break; done`: control flow, runs nothing
+    if c.name in ("python", "python3") and c.argv[0] == c.name:
+        return free_python(c)
     if c.name not in FREE_FILE_CMDS:
         return False
     program, files = file_args(c)

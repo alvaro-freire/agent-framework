@@ -34,6 +34,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, and commands that print secrets or tokens |
 | `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations; observe-only `director-direct-work` log for work the director should leave to a PM (Agent/Task, a `delegate_task` brief (`task`/`prompt`) not starting "Act as the PM", `gh pr merge` and other gh writes (graphql only for mutations), `git commit`/`push`/`merge`/`rebase`/`reset`/`tag`/`cherry-pick`/`revert`, `kubectl`, `curl`/`wget`), gated by `pm_only_enforce_from` (no default) |
 | `hooks/lib/shellparse.py` | shared, quote-aware parsing of Bash commands for the guards (not linked into `~/.claude`) |
+| `hooks/lib/pysafe.py` | `ast` proof that a `python3 -`/`-c` script only touches free files, used by director-guard (not linked into `~/.claude`) |
 | `skills/hands-on` | `/hands-on`: the user grants a director session 15 own-work calls |
 | `hooks/cleanup.py` | PreToolUse + PostToolUse + Stop + SubagentStop: records worktrees, clones, containers, clusters and servers an agent creates; blocks the stop until they're removed or kept with `leftover keep` |
 | `bin/leftover` | `leftover keep <id> <reason>`: keep a recorded item on purpose (signed, logged to the inbox); `leftover list` |
