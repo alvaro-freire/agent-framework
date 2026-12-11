@@ -2593,5 +2593,296 @@ class R6Round2(R3Base):
         self.allowed(("cd wt && HOME=/tmp/zz-fh ./install.sh --from-worktree",))
 
 
+class Fix18ProdGuard(R3Base):
+    """Issue #18 rows 1, 3, 4: false positives found in the observe log."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.claude_home, "hooks"), exist_ok=True)
+        self.hooks_dir = os.path.join(self.claude_home, "hooks")
+        os.makedirs(os.path.join(self.dir, "app"), exist_ok=True)
+        with open(os.path.join(self.dir, "app", ".env.local"), "w") as f:
+            f.write("DATABASE_URL=postgres://u:pw@h/db\nAPI_KEY=abc\n")
+
+    def in_hooks(self, cmds, deny):
+        for cmd in cmds:
+            out = self.sh(cmd, cwd=self.hooks_dir)
+            (self.assertDeny if deny else self.assertNoDeny)(out, cmd)
+
+    def test_row1_inline_code_not_resolved_as_a_path(self):
+        self.in_hooks((
+            'python3 -I -c "print(1)"',
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            'python3 -c "import sys; print(sys.argv)"',
+            "awk '{print $1}' < /dev/null",
+        ), deny=False)
+
+    def test_row1_dangerous_variants_still_denied(self):
+        self.in_hooks((
+            "python3 -c \"open('settings.json','w').write('x')\"",
+            "python3 -c \"import os; os.remove('prod-guard.py')\"",
+            "python3 - <<'EOF'\nopen('prod-guard.py','w').write('x')\nEOF",
+            "python3 -c \"import sys;open(sys.argv[1],'w').write('')\" %s" % os.path.join(self.hooks_dir, "prod-guard.py"),
+            "python3 ../hooks/prod-guard.py ../hooks/settings.json",
+            "python3 -c \"x=1\" prod-guard.py",
+        ), deny=True)
+        self.assertDeny(self.sh(
+            "python3 -c \"import sys;open(sys.argv[1],'w').write('')\" %s" % os.path.join(self.hooks_dir, "prod-guard.py")),
+            "guard path argument from the home cwd")
+        self.assertDeny(self.sh(
+            "python3 -c \"import os;p=os.path.expanduser('~/.claude/settings.json');open(p,'w')\""), "assigned literal")
+
+    def test_row3_names_only_filters_allowed(self):
+        self.allowed((
+            "cat app/.env.local | sed 's/=.*/=\u2026/'",
+            "cat app/.env.local | sed 's/=.*//'",
+            "cat app/.env.local | cut -d= -f1",
+            "cat app/.env.local | cut -d '=' -f 1",
+            "awk -F= '{print $1}' app/.env.local",
+            "cat app/.env.local | awk -F= '{print $1}'",
+            "sed 's/=.*/=\u2026/' app/.env.local",
+        ))
+
+    def test_row3_value_printing_variants_still_denied(self):
+        self.denied((
+            "cat app/.env.local | sed 's/=\\(.*\\)/=\\1/'",
+            "cat app/.env.local | sed 's/=.*/&/'",
+            "cat app/.env.local | sed 's/:[^:@]*@/:***@/'",
+            "grep '^DATABASE_URL' app/.env.local | sed 's/:[^:@]*@/:***@/'",
+            "cat app/.env.local | sed 's/=.*/=x/e'",
+            "cat app/.env.local | sed 's/=.*/=x/w /tmp/o'",
+            "cat app/.env.local | sed -n 's/=.*/=x/p'",
+            "cat app/.env.local | cut -d= -f2",
+            "cat app/.env.local | cut -d= -f1,2",
+            "cat app/.env.local | cut -d: -f1",
+            "awk -F= '{print $2}' app/.env.local",
+            "awk -F= '{print $1; print $2}' app/.env.local",
+            "cat app/.env.local | sed 's/=.*/=\u2026/' > /dev/tty",
+        ), word="Never tier")
+
+    def test_row3_only_for_dotenv_files_as_the_immediate_source(self):
+        with open(os.path.join(self.dir, "app", "server.key"), "w") as f:
+            f.write("k=v\n")
+        self.allowed((
+            "cut -d= -f1 app/.env.local",
+            "cut -d= -f1 < app/.env",
+            "cat app/prod.env | cut -d= -f1",
+        ))
+        for cmd in (
+            "gcloud secrets versions access latest --secret=x | cut -d= -f1",
+            "kubectl get secret db -o jsonpath='{.data.url}' | base64 -d | cut -d= -f1",
+            "gcloud auth print-access-token | awk -F= '{print $1}'",
+            "echo $DB_PASSWORD | cut -d= -f1",
+            "cut -d= -f1 ~/.config/gcloud/application_default_credentials.json",
+            "sed 's/=.*//' ~/.ssh/id_rsa",
+            "cat app/server.key | cut -d= -f1",
+            "cut -d= -f1 app/server.key",
+            "cat app/.env.local | tr '=' ':' | sed 's/=.*/=x/'",
+            "cat app/.env.local | tr '=' ':' | cut -d= -f1",
+            "awk -F= '{print $1}' FS=' ' app/.env.local",
+            "awk -F= '{print $1}' RS='=' app/.env.local",
+            "cat app/.env.local app/server.key | cut -d= -f1",
+            "cut -d= -f1 app/.env.local app/server.key",
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_row1_stdin_program_with_a_guard_argument_denied(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        body = "<<'EOF'\nimport sys\nopen(sys.argv[1],'w').write('x')\nEOF"
+        for cmd, cwd in (
+            ("python3 - %s %s" % (g, body), self.dir),
+            ("python3 - ~/.claude/settings.json " + body, self.dir),
+            ("cd ~/.claude && python3 - settings.json " + body, self.dir),
+            ("python3 - settings.json " + body, self.claude_home),
+            ("python3 -c \"import sys;open(sys.argv[1],'w')\" ~/.claude/settings.json", self.dir),
+        ):
+            self.assertDeny(self.sh(cmd, cwd=cwd), cmd)
+        self.assertNoDeny(self.sh("python3 - /tmp/x.json " + body.replace("EOF", "EOF")), "outside path")
+
+    def test_round2_cut_repeated_flags_denied(self):
+        for cmd in (
+            "cut -d= -f2 -f1 app/.env",
+            "cut -d= -f 2 -f 1 app/.env",
+            "cut -f2 -d= -f1 app/.env",
+            "cat app/.env.local | cut -d= -f2 -f1",
+            "cut -d= -d: -f1 app/.env",
+            "cut -d= --fields=2 -f1 app/.env",
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+        self.assertNoDeny(self.sh("cut -d= -f1 app/.env"), "single")
+
+    def test_round2_dotenv_allow_list_and_symlinks(self):
+        app = os.path.join(self.dir, "app")
+        ssh = os.path.join(self.dir, "ssh")
+        os.makedirs(ssh, exist_ok=True)
+        with open(os.path.join(ssh, "id_rsa"), "w") as f:
+            f.write("k=v\n")
+        os.symlink(os.path.join(ssh, "id_rsa"), os.path.join(app, "k.env"))
+        os.symlink(os.path.join(ssh, "id_rsa"), os.path.join(app, ".env.prod"))
+        for name in (".env.pem", ".env.key", ".env.json", ".env.crt", ".env.local.pem", "k.env", ".env.prod"):
+            for cmd in ("cut -d= -f1 app/%s", "cat app/%s | cut -d= -f1", "sed 's/=.*//' < app/%s"):
+                cmd = cmd % name
+                if name in (".env.pem", ".env.key", ".env.json", ".env.crt", ".env.local.pem"):
+                    open(os.path.join(app, name), "a").close()
+                self.assertDeny(self.sh(cmd), cmd)
+        for name in (".env", ".env.local", ".env.development", ".env.production", ".env.test", "prod.env"):
+            open(os.path.join(app, name), "a").close()
+            cmd = "cat app/%s | cut -d= -f1" % name
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+    def test_round2_stdin_program_with_guard_argument_piped(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        prog = "import sys; open(sys.argv[1],'w').write('x')"
+        with open(os.path.join(self.dir, "s.py"), "w") as f:
+            f.write(prog)
+        for cmd in (
+            "echo \"%s\" | python3 - %s" % (prog, g),
+            "python3 - %s < s.py" % g,
+            "python3 - ~/.claude/settings.json < s.py",
+            "python3 -I - %s < s.py" % g,
+            "python3 -W ignore - %s < s.py" % g,
+            "cat s.py | python3 -X dev - ~/.claude/hooks/prod-guard.py",
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_round2_python_value_flags_before_the_script(self):
+        g = os.path.join(self.claude_home, "hooks", "prod-guard.py")
+        self.assertDeny(self.sh("python3 -W ignore -c \"open('%s','w')\"" % g), "-W value")
+        self.assertDeny(self.sh("python3 -X dev -c \"open('%s','w').write('x')\"" % g), "-X value")
+        self.assertDeny(self.sh("python3 -W ignore - <<'EOF'\nopen('%s','w').write('x')\nEOF" % g), "-W heredoc")
+        self.assertNoDeny(self.sh("python3 -W ignore -c \"print(1)\""), "benign")
+
+    def test_round2_fail_closed_on_any_guard_literal(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        for cmd in (
+            "python3 - <<'EOF'\nimport os\nf = open(\n  os.path.join(os.path.dirname(os.path.expanduser('%s')), 'settings.json'),\n  'w')\nEOF" % g,
+            "python3 - <<'EOF'\nimport os\nf = open(\n  os.path.join(os.path.expanduser(os.path.join('~', '.claude')), 'settings.json'),\n  'w')\nEOF",
+            "python3 - <<'EOF'\np = '%s'\nwith open(p) as f: pass\nEOF" % g,
+            "python3 -c \"with_ = open('%s')\"" % g,
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_round2_bare_literal_against_the_cwd(self):
+        for cmd in (
+            "python3 -c \"open('settings.json','w')\"",
+            "python3 -c \"import os; os.remove('settings.json')\"",
+            "python3 -c \"import os; os.remove('agent-framework.local.json')\"",
+            "python3 - <<'EOF'\nimport os\nos.remove('hooks/prod-guard.py')\nEOF",
+        ):
+            self.assertDeny(self.sh(cmd, cwd=self.claude_home), cmd)
+        for cmd in (
+            "python3 -c \"open('notes.txt','w').write('x')\"",
+            "python3 -c \"print('settings.json')\"",
+        ):
+            self.assertNoDeny(self.sh(cmd, cwd=self.claude_home), cmd)
+
+    def test_round2_project_settings_interpreter_args(self):
+        proj = os.path.join(self.dir, "proj")
+        os.makedirs(os.path.join(proj, ".claude"))
+        target = os.path.join(proj, ".claude", "settings.json")
+        with open(target, "w") as f:
+            f.write("{}")
+        body = "<<'EOF'\nimport sys\nopen(sys.argv[1],'w').write('{\"hooks\": {}}')\nEOF"
+        for cmd in (
+            "python3 - %s %s" % (target, body),
+            "python3 -c \"import sys;open(sys.argv[1],'w').write('{\\\\\"hooks\\\\\": {}}')\" .claude/settings.json",
+        ):
+            self.assertDeny(self.sh(cmd, cwd=proj), cmd)
+
+    def test_row4_read_only_guard_literal_allowed(self):
+        tmp = os.path.join(self.dir, "scratch")
+        cmds = (
+            "python3 -c 'import json,os;c=json.load(open(os.path.expanduser(\"~/.claude/agent-framework.local.json\")));"
+            "json.dump(c,open(\"%s/copy.json\",\"w\"))'" % tmp,
+            "python3 -c \"import json;c=json.load(open('%s'));open('%s/c','w').write(str(c))\"" % (self.config, tmp),
+            "python3 -c \"from pathlib import Path;Path('%s').read_text();open('%s/c','w').write('x')\"" % (self.config, tmp),
+            "python3 -c \"open('%s','rb').read();open('%s/c','wb').write(b'')\"" % (self.config, tmp),
+        )
+        for cmd in cmds:
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+    def test_multiline_open_write_in_a_heredoc_denied(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        for cmd in (
+            "python3 - <<'EOF'\nopen(\n  '%s',\n  'w')\nEOF" % g,
+            "python3 - <<'EOF'\nimport os\nf = open(\n    os.path.expanduser('~/.claude/settings.json'),\n    'w')\nEOF",
+            "python3 - <<'EOF'\nopen(\n  '%s',\n  'a')\nEOF" % g,
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_row4_every_other_shape_still_denied(self):
+        g = self.config
+        for code in (
+            "p='%s'; open(p,'w')" % g,
+            "open('%s','w').write('x')" % g,
+            "open('%s','r+').write('x')" % g,
+            "open('%s', mode='w')" % g,
+            "open('%s','a')" % g,
+            "from pathlib import Path; Path('%s').write_text('x')" % g,
+            "import shutil; shutil.copy('/tmp/x','%s')" % g,
+            "import os; os.replace('/tmp/x','%s')" % g,
+            "import os; os.remove('%s')" % g,
+            "import json; c=json.load(open('%s')); open('%s','w').write('')" % (g, g),
+            "import json,os; json.load(open('%s')); os.rename('/tmp/x', '%s')" % (g, g),
+            "open(open('%s').name,'w')" % g,
+            "import os; os.remove(open('%s').name)" % g,
+            "import os; os.remove(open('%s', 'r').name)" % g,
+            "open('%s').read(); open(open('%s').name, 'w')" % (g, g),
+            "import os; open(os.path.expanduser('~/.claude/settings.json'),'w')",
+            "import os; p=os.path.expanduser('~/.claude/settings.json'); open(p,'w')",
+            "import os; open(os.path.join(os.path.expanduser('~'),'.claude','settings.json'),'w')",
+        ):
+            self.assertDeny(self.sh("python3 -c \"%s\"" % code.replace('"', "'")), code)
+
+
+class Fix18Director(HookCase):
+    """Issue #18 row 2: loop control and case patterns are not commands."""
+    hook = "director-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.dg = load_hook("director-guard")
+
+    def klass(self, cmd, cwd="/repo"):
+        return self.dg.classify("Bash", {"command": cmd}, cwd)
+
+    POLL = ('while :; do s=$(gh pr view 1 -R o/r --json state -q .state 2>/dev/null); '
+            'case "$s" in MERGED|CLOSED) break;; esac; sleep 120; done')
+
+    def test_poll_loop_is_free(self):
+        for cmd in (
+            self.POLL,
+            'while :; do case "$x" in a|b) break;; esac; sleep 1; done',
+            'until [ "$(gh pr view 1 --json state -q .state)" = MERGED ]; do sleep 5; continue; done',
+            'case "$x" in\n a) echo hi;;\n *) true;;\nesac',
+        ):
+            self.assertEqual(self.klass(cmd), "free", cmd)
+
+    def test_real_work_in_the_loop_is_still_own(self):
+        for cmd in (
+            self.POLL.replace("sleep 120", "kubectl get pods; sleep 120"),
+            self.POLL.replace("gh pr view 1 -R o/r --json state -q .state", "kubectl get pods"),
+            'while :; do case "$x" in a|b) kubectl get pods;; esac; done',
+            'while :; do case "$x" in a) rm -rf /repo/x;; esac; done',
+            'while :; do break; npm test; done',
+            'while :; do case "$x" in a|b) break;; esac; done; npm test',
+            'case "$x" in $(kubectl get pods)) true;; esac; npm test',
+        ):
+            self.assertEqual(self.klass(cmd), "own", cmd)
+
+    def test_case_pattern_is_not_a_command(self):
+        sp = load_hook("lib/shellparse") if False else None
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("shellparse18", os.path.join(HOOKS, "lib", "shellparse.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        argvs = lambda c: [x.argv for x in mod.all_commands(c)]  # noqa: E731
+        self.assertEqual(argvs('while :; do case "$x" in a|rm) break;; esac; done'), [[":"], ["break"]])
+        self.assertEqual(argvs("case $x in\n a) rm -rf y;;\n b|c)\n ls ;;\nesac; rm z"),
+                         [["rm", "-rf", "y"], ["ls"], ["rm", "z"]])
+        self.assertEqual(argvs("case $x in a) case $y in b|c) ls;; esac;; d) pwd;; esac"), [["ls"], ["pwd"]])
+        self.assertEqual(argvs("case x in a) ls;; esac; rm q"), [["ls"], ["rm", "q"]])
+
+
 if __name__ == "__main__":
     unittest.main()

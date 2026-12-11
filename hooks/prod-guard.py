@@ -520,10 +520,22 @@ GIT_WRITE = {
 }
 GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 WRITE_CODE = re.compile(
-    r"open\([^)]*['\"][wax]\+?b?['\"]|\.write\(|write_text|write_bytes|unlink|remove\(|rmtree"
+    r"open\([^)]*['\"][wax]\+?b?['\"]|open\([^\n]*?['\"](?:[wax]\+?|r\+)b?['\"]|open\((?:[^()]|\([^()]*\))*['\"](?:[wax]\+?|r\+)b?['\"]|\.write\(|write_text|write_bytes|unlink|remove\(|rmtree"
     r"|rename|replace\(|os\.system|subprocess|Popen|json\.dump\(|truncate|chmod|symlink"
     r"|shutil|writeFile|appendFile|rmSync|unlinkSync|renameSync|copyFile|>\s*\"|system\(",
 )
+
+
+INTERP_VALUE_FLAGS = {
+    "python": {"-W", "-X", "-Q", "--check-hash-based-pycs"},
+    "python3": {"-W", "-X", "-Q", "--check-hash-based-pycs"},
+    "python2": {"-W", "-X", "-Q", "--check-hash-based-pycs"},
+    "node": {"-r", "--require", "--import", "--loader", "--experimental-loader"},
+    "nodejs": {"-r", "--require", "--import", "--loader", "--experimental-loader"},
+    "perl": {"-I", "-M"},
+    "ruby": {"-I", "-r"},
+    "php": {"-d", "-c"},
+}
 
 
 def code_of(c):
@@ -531,29 +543,84 @@ def code_of(c):
     if c.name in ("awk", "gawk"):
         pos = [a for a in c.argv[1:] if not a.startswith("-")]
         return pos[0] if pos else None
+    vflags = INTERP_VALUE_FLAGS.get(os.path.basename(c.name), set())
+    skip = False
     for i, a in enumerate(c.argv[1:], 1):
-        if a in ("-c", "-e", "-E", "--eval", "-p") and i + 1 < len(c.argv):
+        if skip:
+            skip = False
+        elif a in vflags:
+            skip = True  # `python3 -W ignore -c CODE`: the value is not the program
+        elif a in ("-c", "-e", "-E", "--eval", "-p") and i + 1 < len(c.argv):
             return c.argv[i + 1]
-    script = [a for a in c.argv[1:] if not a.startswith("-")]
-    if script and script[0] != "-":
-        return None  # `python3 run.py <<EOF`: the heredoc is the script's input
+    skip = False
+    for a in c.argv[1:]:
+        if skip:
+            skip = False
+        elif a in vflags:
+            skip = True
+        elif a == "-":
+            return c.heredoc() or c.herestring()  # `python3 - arg ...`: stdin is the program
+        elif not a.startswith("-"):
+            return None  # `python3 run.py <<EOF`: the heredoc is the script's input
     return c.heredoc() or c.herestring()
 
 
 GUARD_PARTS = re.compile(r"^(settings[^/]*\.json|hooks|bin|director|agent-framework\.local\.json)$", re.I)
 
 
+_LIT = r"""(?:'[^'\n]*'|"[^"\n]*")"""
+_OPEN_RO = (r"open\(\s*(?:os\.path\.expanduser\(\s*" + _LIT + r"\s*\)|" + _LIT + r")\s*"
+            r"(?:,\s*(?:'r[bt]?'|\"r[bt]?\")\s*)?\)")
+# Only reads consumed on the spot: json.load(open(LIT)), open(LIT).read(),
+# Path(LIT).read_text()/.read_bytes(). A bare open(LIT) (a handle that can be
+# passed on: `open(open(LIT).name, 'w')`, `os.remove(open(LIT).name)`), a
+# variable, a write mode, extra arguments or concatenation are not matched and
+# stay a touch of the guard file.
+READ_ONLY_OPEN = re.compile(
+    r"\bjson\.load\(\s*" + _OPEN_RO + r"\s*\)"
+    r"|\b" + _OPEN_RO + r"\.read\(\s*\)"
+    r"|\bPath\(\s*" + _LIT + r"\s*\)\.read_(?:text|bytes)\(\s*\)")
+MODE_LIT = re.compile(r"^[rwxa][+bt]*$")
+
+
 def code_touches_guard(code, cwd):
-    """True when program text names a guard path in a string literal: a whole
-    path (`'~/.claude/settings.json'`), or `.claude` plus a guard file name as
-    separate parts (`join(home, '.claude', 'settings.json')`)."""
+    """True when program text names a guard path in a string literal, anywhere
+    except a read consumed on the spot: a whole path (`'~/.claude/settings.json'`),
+    `.claude` plus a guard file name as separate parts (`join(home, '.claude',
+    'settings.json')`), or, when the code writes at all, a bare name that lands
+    in a guard cwd (`open('settings.json', 'w')` from ~/.claude)."""
     code = re.sub(r"'''.*?'''|\"\"\".*?\"\"\"", "", code, flags=re.S)  # text blocks, not paths
+    writes = bool(WRITE_CODE.search(code))
+    code = READ_ONLY_OPEN.sub("", code)
     lits = [a or b for a, b in re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", code)]
     lits = [x for x in lits if x and not re.search(r"\s", x)]
     for x in lits:
         if ("/" in x or x.startswith("~")) and relates(shellparse.resolve(x, cwd)):
             return True
+        if writes and "/" not in x and not x.startswith("~") and not MODE_LIT.match(x) and relates(
+                shellparse.resolve(x, cwd)):
+            return True
     return any(x.strip("/").lower() == ".claude" for x in lits) and any(GUARD_PARTS.match(x) for x in lits)
+
+
+def interp_path_args(name, args, code, cwd, vflags=None):
+    """Resolved path arguments of an interpreter call: not the inline program
+    text (`-c CODE`, awk's program), the `-` stdin marker or the `-m` module,
+    which are not paths. With a script file, the script itself is skipped as
+    before (running a guard script is fine; handing it to a program is not)."""
+    if name in ("awk", "gawk"):
+        pos = [a for a in shellparse.positional(args) if a]
+        if code and pos and pos[0] == code:
+            pos = pos[1:]
+    else:
+        vflags = INTERP_VALUE_FLAGS.get(name, set())
+        pos = [a for a in shellparse.positional(args, takes_value=INLINE_FLAGS | vflags) if a and a != "-"]
+        if not code and pos and not (INLINE_FLAGS & set(args)) and "-" not in args:
+            pos = pos[1:]  # the script file; with `-` stdin is the program and every word is an argument
+    return [shellparse.resolve(a, cwd) for a in pos]
+
+
+INLINE_FLAGS = {"-c", "-e", "-E", "--eval", "-p", "-m"}
 
 
 def in_place(name, args):
@@ -746,9 +813,9 @@ def self_reason(c, cwd, mention):
         return None
     if name in shellparse.INTERPRETERS or name in ("awk", "gawk"):
         code = code_of(c) or ""
-        if code and WRITE_CODE.search(code) and code_touches_guard(code, cwd):
+        if code and code_touches_guard(code, cwd):
             return name + " code writing a guard file"
-        script_args = [p for p in paths[1:]] if pos and not code else paths
+        script_args = interp_path_args(name, args, code, cwd)
         if any(relates(p) for p in script_args):
             return name + " given a guard file to change"
         return None
@@ -860,6 +927,7 @@ def project_settings_bash(c, cwd, raw, upstream=()):
     if c.name in shellparse.INTERPRETERS:
         code = code_of(c) or ""
         if WRITE_CODE.search(code):
+            targets += interp_path_args(c.name, args, code, cwd)
             for lit in re.findall(r"['\"]([^'\"\s]*\.claude/settings[^'\"/\s]*\.json)['\"]", code):
                 targets.append(shellparse.resolve(lit, cwd))
     hits = [t for t in targets if is_project_settings(t) and not relates(t)]
@@ -991,6 +1059,109 @@ def awk_unsafe(prog):
     return bool(re.search(r"\bsystem\s*\(|\bgetline\b|(?<!\|)\|(?!\|)", prog or ""))
 
 
+NAMES_SED = re.compile(r"s/=\.\*/[^\\&/\n;]*/?")  # s/=.*/=…/ and s/=.*//: no backreference, no flags
+NAMES_AWK = re.compile(r"\s*\{\s*print\s+\$1\s*\}\s*")
+
+
+# `.env`, `.env.<stage>` (letters only, never a key/cert/json suffix), `.env.<stage>.local`, `*.env`
+DOTENV = re.compile(
+    r"\.env(\.(?!(?:pem|key|crt|cer|cert|der|p12|pfx|json|jks|p8|asc|gpg)(?:\.|$))[a-z]+(\.local)?)?|[^/]+\.env",
+    re.I)
+_EVAL_CWD = "/"
+
+
+def dotenv_file(f):
+    """A dotenv file by name, and (after symlinks) by the name of its target."""
+    if not DOTENV.fullmatch(os.path.basename(f)):
+        return False
+    try:
+        real = os.path.realpath(shellparse.resolve(f, _EVAL_CWD))
+    except (OSError, ValueError):
+        return False
+    return DOTENV.fullmatch(os.path.basename(real)) is not None
+
+
+def names_only_files(p):
+    """None unless `p` is one of the exact key-only filters: `sed 's/=.*/=x/'`
+    (or `s/=.*//`), `cut -d= -f1`, `awk -F= '{print $1}'`. Then the file
+    arguments (maybe none). No other flag, no extra awk assignment (`FS=' '`),
+    no backreference, no `e`/`w`. It only prints the key of KEY=value lines;
+    callers decide whether the *source* is a dotenv file."""
+    args = p.argv[1:]
+    if p.name in ("sed", "gsed"):
+        pos = []
+        for a in args:
+            if a.startswith("-") and len(a) > 1:
+                return None  # -n, -i, -e, -f, -s, -E...: not the plain filter
+            pos.append(a)
+        return pos[1:] if pos and NAMES_SED.fullmatch(pos[0]) else None
+    if p.name == "cut":
+        delim, field, files, i, nd, nf = None, None, [], 0, 0, 0
+        while i < len(args):
+            a = args[i]
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            if a == "-d" and nxt is not None:
+                delim, i, nd = nxt, i + 2, nd + 1
+            elif a.startswith("-d") and len(a) > 2:
+                delim, i, nd = a[2:], i + 1, nd + 1
+            elif a.startswith("--delimiter="):
+                delim, i, nd = a.split("=", 1)[1], i + 1, nd + 1
+            elif a == "-f" and nxt is not None:
+                field, i, nf = nxt, i + 2, nf + 1
+            elif a.startswith("-f") and len(a) > 2:
+                field, i, nf = a[2:], i + 1, nf + 1
+            elif a.startswith("--fields="):
+                field, i, nf = a.split("=", 1)[1], i + 1, nf + 1
+            elif a.startswith("-") and len(a) > 1:
+                return None  # -s, --complement, -b, -c...
+            else:
+                files.append(a)
+                i += 1
+        # BSD cut merges repeated -f lists (`-f2 -f1` prints the values): exactly one of each
+        return files if (delim, field, nd, nf) == ("=", "1", 1, 1) else None
+    if p.name in ("awk", "gawk"):
+        sep, pos, i = None, [], 0
+        while i < len(args):
+            a = args[i]
+            if a == "-F" and i + 1 < len(args):
+                sep, i = args[i + 1], i + 2
+            elif a.startswith("-F") and len(a) > 2:
+                sep, i = a[2:], i + 1
+            elif a.startswith("-") and len(a) > 1:
+                return None  # -f prog.awk, -v var=...
+            else:
+                pos.append(a)
+                i += 1
+        if sep != "=" or not pos or not NAMES_AWK.fullmatch(pos[0]):
+            return None
+        return None if any("=" in a for a in pos[1:]) else pos[1:]  # FS=' ' / RS=... assignments
+    return None
+
+
+def names_only_stdout_ok(p):
+    return not any(op in (">", ">>", ">|", "&>", "&>>") and TTY.match(t) for op, _fd, t in p.redirects)
+
+
+def dotenv_names_only(c):
+    """`cut -d= -f1 .env.local`, `awk -F= '{print $1}' .env`, `cut -d= -f1 < .env`:
+    the filter itself reads only dotenv files."""
+    files = names_only_files(c)
+    if files is None or not names_only_stdout_ok(c):
+        return False
+    srcs = list(files) + [t for op, _fd, t in c.redirects if op in ("<", "<>")]
+    return bool(srcs) and all(dotenv_file(f) for f in srcs)
+
+
+def dotenv_pipe_source(c):
+    """`cat .env.local | <names-only filter>`: `c` is a plain `cat` of dotenv
+    files only and the filter is its immediate consumer."""
+    if c.name != "cat" or c.redirects or not c.pipe_next:
+        return False
+    files = [a for a in c.argv[1:] if not a.startswith("-") or a == "-"]
+    return (bool(files) and all(dotenv_file(f) for f in files) and names_only_files(c.pipe_next[0]) == []
+            and names_only_stdout_ok(c.pipe_next[0]))
+
+
 def is_sink(p):
     """A consumer that never echoes what it reads."""
     if p.name == "md5" and any(re.fullmatch(r"-[a-z]*[ps][a-z]*", a) for a in p.argv[1:]):
@@ -1033,6 +1204,8 @@ def contained(c):
         return True  # the whole pipeline inside `X=$(…)` ends in the variable
     if c.captured == "arg" and c.parent is not None and arg_consumer(c.parent, c):
         return True  # `curl -H "Bearer $(gcloud auth print-access-token)"`
+    if dotenv_pipe_source(c):
+        return True  # keys of a dotenv file; the filter is the immediate consumer
     for p in c.pipe_next:
         if is_sink(p) or p.stdout_to():
             return True
@@ -1575,7 +1748,7 @@ def secret_source(c, cwd):
                     return "git " + sub[0] + " of secret file " + os.path.basename(path)
     # stdin from a secret file, for any command that isn't a counter
     for op, _fd, t in c.redirects:
-        if op in ("<", "<>") and secret_path(t, cwd) and not is_sink(c):
+        if op in ("<", "<>") and secret_path(t, cwd) and not (is_sink(c) or dotenv_names_only(c)):
             return name + " reading secret file " + os.path.basename(t)
     if name == "dd":
         src = [a[3:] for a in args if a.startswith("if=")]
@@ -1590,6 +1763,8 @@ def secret_source(c, cwd):
         if sed_in_place_quiet(c):
             return None  # `sed -i 's/^DEBUG=.*/DEBUG=1/' .env` edits, prints nothing
         if name in ("grep", "egrep", "fgrep", "rg") and (grep_quiet(args) or grep_names_only(args)):
+            return None
+        if dotenv_names_only(c):
             return None
         if name == "openssl" and not (args[:1] and args[0] in ("rsa", "pkey", "ec", "pkcs8", "pkcs12")
                                       and "-out" not in args and "-noout" not in args):
@@ -2601,6 +2776,7 @@ def sets_xtrace(c):
 
 
 def evaluate(command, cfg, cwd=None, tainted_files=None):
+    global _EVAL_CWD
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform (logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
@@ -2647,6 +2823,7 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
                             + [u.text for u in upstream.get(id(c), [])])
         c.line_vars = shell_vars
         c.after_cd = moved
+        _EVAL_CWD = cwd
         reason = self_reason(c, cwd, mentions_guard(seg_text)) or project_settings_bash(
             c, cwd, command, upstream.get(id(c), []))
         if reason:
