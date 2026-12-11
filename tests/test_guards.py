@@ -2391,6 +2391,96 @@ class Fix18ProdGuard(R3Base):
             self.assertDeny(self.sh(cmd, cwd=cwd), cmd)
         self.assertNoDeny(self.sh("python3 - /tmp/x.json " + body.replace("EOF", "EOF")), "outside path")
 
+    def test_round2_cut_repeated_flags_denied(self):
+        for cmd in (
+            "cut -d= -f2 -f1 app/.env",
+            "cut -d= -f 2 -f 1 app/.env",
+            "cut -f2 -d= -f1 app/.env",
+            "cat app/.env.local | cut -d= -f2 -f1",
+            "cut -d= -d: -f1 app/.env",
+            "cut -d= --fields=2 -f1 app/.env",
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+        self.assertNoDeny(self.sh("cut -d= -f1 app/.env"), "single")
+
+    def test_round2_dotenv_allow_list_and_symlinks(self):
+        app = os.path.join(self.dir, "app")
+        ssh = os.path.join(self.dir, "ssh")
+        os.makedirs(ssh, exist_ok=True)
+        with open(os.path.join(ssh, "id_rsa"), "w") as f:
+            f.write("k=v\n")
+        os.symlink(os.path.join(ssh, "id_rsa"), os.path.join(app, "k.env"))
+        os.symlink(os.path.join(ssh, "id_rsa"), os.path.join(app, ".env.prod"))
+        for name in (".env.pem", ".env.key", ".env.json", ".env.crt", ".env.local.pem", "k.env", ".env.prod"):
+            for cmd in ("cut -d= -f1 app/%s", "cat app/%s | cut -d= -f1", "sed 's/=.*//' < app/%s"):
+                cmd = cmd % name
+                if name in (".env.pem", ".env.key", ".env.json", ".env.crt", ".env.local.pem"):
+                    open(os.path.join(app, name), "a").close()
+                self.assertDeny(self.sh(cmd), cmd)
+        for name in (".env", ".env.local", ".env.development", ".env.production", ".env.test", "prod.env"):
+            open(os.path.join(app, name), "a").close()
+            cmd = "cat app/%s | cut -d= -f1" % name
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+    def test_round2_stdin_program_with_guard_argument_piped(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        prog = "import sys; open(sys.argv[1],'w').write('x')"
+        with open(os.path.join(self.dir, "s.py"), "w") as f:
+            f.write(prog)
+        for cmd in (
+            "echo \"%s\" | python3 - %s" % (prog, g),
+            "python3 - %s < s.py" % g,
+            "python3 - ~/.claude/settings.json < s.py",
+            "python3 -I - %s < s.py" % g,
+            "python3 -W ignore - %s < s.py" % g,
+            "cat s.py | python3 -X dev - ~/.claude/hooks/prod-guard.py",
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_round2_python_value_flags_before_the_script(self):
+        g = os.path.join(self.claude_home, "hooks", "prod-guard.py")
+        self.assertDeny(self.sh("python3 -W ignore -c \"open('%s','w')\"" % g), "-W value")
+        self.assertDeny(self.sh("python3 -X dev -c \"open('%s','w').write('x')\"" % g), "-X value")
+        self.assertDeny(self.sh("python3 -W ignore - <<'EOF'\nopen('%s','w').write('x')\nEOF" % g), "-W heredoc")
+        self.assertNoDeny(self.sh("python3 -W ignore -c \"print(1)\""), "benign")
+
+    def test_round2_fail_closed_on_any_guard_literal(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        for cmd in (
+            "python3 - <<'EOF'\nimport os\nf = open(\n  os.path.join(os.path.dirname(os.path.expanduser('%s')), 'settings.json'),\n  'w')\nEOF" % g,
+            "python3 - <<'EOF'\nimport os\nf = open(\n  os.path.join(os.path.expanduser(os.path.join('~', '.claude')), 'settings.json'),\n  'w')\nEOF",
+            "python3 - <<'EOF'\np = '%s'\nwith open(p) as f: pass\nEOF" % g,
+            "python3 -c \"with_ = open('%s')\"" % g,
+        ):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_round2_bare_literal_against_the_cwd(self):
+        for cmd in (
+            "python3 -c \"open('settings.json','w')\"",
+            "python3 -c \"import os; os.remove('settings.json')\"",
+            "python3 -c \"import os; os.remove('agent-framework.local.json')\"",
+            "python3 - <<'EOF'\nimport os\nos.remove('hooks/prod-guard.py')\nEOF",
+        ):
+            self.assertDeny(self.sh(cmd, cwd=self.claude_home), cmd)
+        for cmd in (
+            "python3 -c \"open('notes.txt','w').write('x')\"",
+            "python3 -c \"print('settings.json')\"",
+        ):
+            self.assertNoDeny(self.sh(cmd, cwd=self.claude_home), cmd)
+
+    def test_round2_project_settings_interpreter_args(self):
+        proj = os.path.join(self.dir, "proj")
+        os.makedirs(os.path.join(proj, ".claude"))
+        target = os.path.join(proj, ".claude", "settings.json")
+        with open(target, "w") as f:
+            f.write("{}")
+        body = "<<'EOF'\nimport sys\nopen(sys.argv[1],'w').write('{\"hooks\": {}}')\nEOF"
+        for cmd in (
+            "python3 - %s %s" % (target, body),
+            "python3 -c \"import sys;open(sys.argv[1],'w').write('{\\\\\"hooks\\\\\": {}}')\" .claude/settings.json",
+        ):
+            self.assertDeny(self.sh(cmd, cwd=proj), cmd)
+
     def test_row4_read_only_guard_literal_allowed(self):
         tmp = os.path.join(self.dir, "scratch")
         cmds = (
