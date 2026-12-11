@@ -78,6 +78,7 @@ PATH_UNSAFE_ON_UNKNOWN = PATH_IO | PATH_PURE | {
 SAFE_NODES_BLOCKED = (
     ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.Global, ast.Nonlocal,
     ast.Await, ast.Yield, ast.YieldFrom, ast.AsyncFor, ast.AsyncWith,
+    ast.Match,  # `case p:` binds a name that the single-assignment check would miss
 )
 
 
@@ -254,6 +255,12 @@ class Checker(ast.NodeVisitor):
             a = node.attr
             if a in ATTR_BAN or a.startswith(ATTR_BAN_PREFIX):
                 _fail("attribute %s" % a)
+            # a bound method (`w = p.write_text; w('x')`, `map(p.write_text, ...)`)
+            # would dodge the per-call path check: only a direct call is checked
+            if a in PATH_UNSAFE_ON_UNKNOWN or a == "replace" or a.startswith(("read_", "write_")):
+                par = self.parent.get(node)
+                if not (isinstance(par, ast.Call) and par.func is node):
+                    _fail("method %s used as a value" % a)
         elif isinstance(node, ast.Call):
             self.check_call(node)
 

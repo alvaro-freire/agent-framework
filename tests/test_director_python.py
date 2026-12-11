@@ -124,6 +124,41 @@ class FreePython(unittest.TestCase):
         self.own(heredoc("print(1)") + "\nkubectl get pods")
         self.free(heredoc("print(1)") + "\nls")
 
+    def test_bound_methods_stay_own(self):
+        for code in (
+            "from pathlib import Path\np = Path('/etc/x')\nw = p.write_text\nw('x')",
+            "from pathlib import Path\np = Path('%s')\nlist(map(p.write_text, ['x']))" % INBOX,
+            "from pathlib import Path\nsorted(['a'], key=Path('%s').read_text)" % INBOX,
+            "import re\nfrom pathlib import Path\np = Path('%s')\nre.sub('.', p.read_text, 'a')" % INBOX,
+            "from pathlib import Path\no = Path('/repo/a.py').open\no('w')",
+            "f = open\nf('%s', 'w')" % INBOX,
+        ):
+            self.own(heredoc(code))
+
+    def test_rebinding_stays_own(self):
+        for code in (
+            "p = %r\nmatch '~/.bashrc':\n    case p:\n        pass\nopen(p, 'w')" % INBOX,
+            "p = %r\nif (p := '/etc/x'):\n    open(p, 'w')" % INBOX,
+            "p = %r\nfor p in ['/etc/x']:\n    pass\nopen(p, 'w')" % INBOX,
+            "p = %r\nwith open(%r) as p:\n    pass\nopen(p, 'w')" % (INBOX, INBOX),
+            "p = %r\ntry:\n    pass\nexcept Exception as p:\n    pass\nopen(p, 'w')" % INBOX,
+            "p = %r\nq = [p for p in ['/etc/x']]\nopen(p, 'w')" % INBOX,
+            "p = %r\ndel p\nopen(p, 'w')" % INBOX,
+            "p = %r\nglobal p\nopen(p, 'w')" % INBOX,
+        ):
+            self.own(heredoc(code))
+
+    def test_cwd_and_env_prefixes(self):
+        self.own("cd /repo && python3 -c 'import json'")
+        self.own("pushd /repo; python3 -c 'import json'")
+        self.own("PYTHONPATH=/x python3 -c 'import json'")
+        self.own("export PYTHONPATH=/x; python3 -c 'import json'")
+        self.own("PYTHONPATH=/x python3 -I -c 'import json'")
+        self.free("cd /repo && python3 -I -c 'import json'")
+        self.free("python3 -I -c 'import json'")
+        self.free("python3 -I - <<'EOF'\nimport json\nEOF")
+        self.free("python3 -c 'import json'")
+
     def test_deny_message_points_to_edit_write(self):
         self.assertIn("Edit/Write", dg.DENY_MSG)
 

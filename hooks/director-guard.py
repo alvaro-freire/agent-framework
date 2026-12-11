@@ -32,7 +32,7 @@ Every tool call in a director session is one of three kinds:
               scripts are not free, except ~/.claude/bin/slack-wait.sh. `python3 -` / `python3 -c`
               is free only when lib/pysafe.py proves the script safe (stdlib allowlist, no exec/eval/
               subprocess/os.system/removal, every open()/Path() path a literal that is a free path;
-              sys.argv and relative paths are unresolvable, so own). A Bash line is free only when every
+              sys.argv and relative paths are unresolvable, so own; `python3 -I` is the safe form: plain python3 is own after a cd or an env assignment). A Bash line is free only when every
               command in it is: the cwd never makes a command free, and a pipe
               filter must be on an allowlist (never awk with system/|/getline,
               sed with e/w, or xargs).
@@ -223,7 +223,7 @@ GH_MERGE_ROUTE = re.compile(r"pulls/\d+/merge|/merge(\s|$|\?)|mergePullRequest")
 DENY_MSG = (
     "Director: ask your PM (a PM brief or status request) instead of "
     "doing it here. Free: inbox, memory, research files "
-    "(use Edit/Write for inbox and memory edits). "
+    "(use Edit/Write for inbox and memory edits; python3 -I is the free form of a safe script). "
     "The user can type /hands-on for {n} more calls."
 )
 
@@ -404,32 +404,41 @@ def file_args(c):
 LOOP_CONTROL = {":", "break", "continue"}
 
 
-def python_source(c):
+def python_source(c, moved=False):
     """The script of `python3 - <<EOF` or `python3 -c CODE`, or None for any
-    other way to run python (a file, a module, flags, extra args, a pipe)."""
-    if c.via or c.piped_in:
+    other way to run python (a file, a module, extra args, a pipe, an env
+    assignment). Plain `python3 -`/`-c` put the cwd first on sys.path (a planted
+    json.py would run), so they are free only when no cd/pushd/popd or
+    assignment came before; `python3 -I` ignores cwd and PYTHON* and is the
+    safe form."""
+    if c.via or c.piped_in or c.assigns:
         return None
-    if c.argv[1:] == ["-"]:
+    argv = c.argv[1:]
+    if argv[:1] == ["-I"]:
+        argv = argv[1:]
+    elif moved:
+        return None
+    if argv == ["-"]:
         body = c.heredoc()
         return body if isinstance(body, str) else None
-    if len(c.argv) == 3 and c.argv[1] == "-c":
-        return c.argv[2]
+    if len(argv) == 2 and argv[0] == "-c":
+        return argv[1]
     return None
 
 
-def free_python(c):
+def free_python(c, moved=False):
     """An interpreter is free only when pysafe proves the script touches free
     files alone. `$` or a backtick anywhere could be shell expansion (the
     heredoc may be unquoted), so those stay own work."""
     if pysafe is None:
         return False
-    src = python_source(c)
+    src = python_source(c, moved)
     if src is None or "$" in src or "`" in src:
         return False
     return pysafe.safe(src, free_path)
 
 
-def free_command(c, cwd):
+def free_command(c, cwd, moved=False):
     """True when one simple command is bookkeeping."""
     for op, _fd, t in c.redirects:
         if op in ("<<", "<<-", "<<<"):
@@ -448,7 +457,7 @@ def free_command(c, cwd):
     if c.name in LOOP_CONTROL and len(c.argv) <= 2:
         return True  # `while :; do ...; break; done`: control flow, runs nothing
     if c.name in ("python", "python3") and c.argv[0] == c.name:
-        return free_python(c)
+        return free_python(c, moved)
     if c.name not in FREE_FILE_CMDS:
         return False
     program, files = file_args(c)
@@ -473,11 +482,15 @@ def free_bash(command, cwd=None):
         cmds = shellparse.all_commands(command)
     except ValueError:
         return False
+    moved = False  # a cd or an assignment earlier in the line
     for c in cmds:
         if c.argv and c.name == "cd":
             cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
+            moved = True
             continue
-        if not free_command(c, cwd):
+        if c.assigns or (c.argv and c.name in ("pushd", "popd")):
+            moved = True
+        if not free_command(c, cwd, moved):
             return False
     return True
 
