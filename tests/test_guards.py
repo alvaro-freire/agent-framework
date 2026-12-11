@@ -2835,6 +2835,33 @@ class Fix18ProdGuard(R3Base):
             self.assertDeny(self.sh("python3 -c \"%s\"" % code.replace('"', "'")), code)
 
 
+    def test_24_read_only_python_naming_guard_paths_allowed(self):
+        home = self.home
+        for code in (
+            "import os,json\nwith open(os.path.expanduser('~/.claude/agent-framework.local.json')) as f: c=json.load(f); print(len(c))",
+            "import os,json\nLIT='~/.claude/agent-framework.local.json'\njson.load(open(os.path.expanduser(LIT), encoding='utf-8'))",
+            "import os\nprint(os.listdir('%s/.claude/hooks'))" % home,
+            "import sys\nfor l in sys.stdin:\n    if l.startswith('%s/.claude/hooks/'): print(l)" % home,
+            "from pathlib import Path\nprint(Path('%s/.claude/settings.json').exists())" % home,
+        ):
+            cmd = "python3 - <<'EOF'\n%s\nEOF" % code
+            self.assertNoDeny(self.sh(cmd), code)
+
+    def test_24_guard_literal_with_each_write_form_denied(self):
+        g = os.path.join(self.claude_home, "settings.json")
+        for code in (
+            "open('%s','w')" % g,
+            "from pathlib import Path\nPath('%s').write_text('x')" % g,
+            "import os\nos.remove('%s')" % g,
+            "import shutil\nshutil.copy('/tmp/x','%s')" % g,
+            "p='%s'\nopen(p, mode='a')" % g,
+            "open('%s','r+')" % g,
+            "import os\nprint(os.listdir('%s/.claude/hooks'))\nopen('x','w')" % self.home,
+        ):
+            cmd = "python3 - <<'EOF'\n%s\nEOF" % code
+            self.assertDeny(self.sh(cmd), code)
+
+
 class Fix18Director(HookCase):
     """Issue #18 row 2: loop control and case patterns are not commands."""
     hook = "director-guard.py"

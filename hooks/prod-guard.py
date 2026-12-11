@@ -581,6 +581,12 @@ READ_ONLY_OPEN = re.compile(
     r"|\b" + _OPEN_RO + r"\.read\(\s*\)"
     r"|\bPath\(\s*" + _LIT + r"\s*\)\.read_(?:text|bytes)\(\s*\)")
 MODE_LIT = re.compile(r"^[rwxa][+bt]*$")
+WRITE_MODE_LIT = re.compile(r"^(?:[wxa][bt]?\+?|r[bt]?\+|[wxa]\+[bt]?)$")
+MODE_KWARG = re.compile(r"\bmode\s*=")
+# A handle or path the guard cannot follow: `f = open(...)` (the handle escapes
+# to later code) and `open(p)` on a variable. Not provably read-only, so they
+# count as writes (kept from the #19/#20 fail-closed tests).
+OPAQUE_OPEN = re.compile(r"(?<![=!<>])=\s*(?:\w+\.)*open\(|\bopen\(\s*[A-Za-z_]\w*\s*[,)]")
 
 
 def code_touches_guard(code, cwd):
@@ -588,19 +594,26 @@ def code_touches_guard(code, cwd):
     except a read consumed on the spot: a whole path (`'~/.claude/settings.json'`),
     `.claude` plus a guard file name as separate parts (`join(home, '.claude',
     'settings.json')`), or, when the code writes at all, a bare name that lands
-    in a guard cwd (`open('settings.json', 'w')` from ~/.claude)."""
+    in a guard cwd (`open('settings.json', 'w')` from ~/.claude).
+
+    A guard literal is only denied when the code can write: a WRITE_CODE call
+    name, a `mode=` keyword, or a write-mode literal (`'w'`, `'a'`, `'x'`,
+    `'r+'`, any `+` mode), or an opaque open (`f = open(...)`,
+    `open(var)`). Read-only python that merely names a guard path (`os.listdir`, `Path(...).exists()`, `.startswith(...)`) is allowed."""
     code = re.sub(r"'''.*?'''|\"\"\".*?\"\"\"", "", code, flags=re.S)  # text blocks, not paths
-    writes = bool(WRITE_CODE.search(code))
     code = READ_ONLY_OPEN.sub("", code)
     lits = [a or b for a, b in re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", code)]
     lits = [x for x in lits if x and not re.search(r"\s", x)]
+    writes = (bool(WRITE_CODE.search(code)) or bool(MODE_KWARG.search(code))
+              or bool(OPAQUE_OPEN.search(code))
+              or any(WRITE_MODE_LIT.match(x) for x in lits))
     for x in lits:
-        if ("/" in x or x.startswith("~")) and relates(shellparse.resolve(x, cwd)):
+        if writes and ("/" in x or x.startswith("~")) and relates(shellparse.resolve(x, cwd)):
             return True
         if writes and "/" not in x and not x.startswith("~") and not MODE_LIT.match(x) and relates(
                 shellparse.resolve(x, cwd)):
             return True
-    return any(x.strip("/").lower() == ".claude" for x in lits) and any(GUARD_PARTS.match(x) for x in lits)
+    return writes and any(x.strip("/").lower() == ".claude" for x in lits) and any(GUARD_PARTS.match(x) for x in lits)
 
 
 def interp_path_args(name, args, code, cwd, vflags=None):
