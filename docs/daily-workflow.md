@@ -7,8 +7,8 @@ run; it is how the pings are routed. The person should talk to one session.
 
 | Role | Lifetime | Model tier | Does |
 |---|---|---|---|
-| Director | one day, or until 150k tokens | top | Reads PM status lines and the inbox. Owns the person's inbox. Its only children are PMs (via `delegate_task`); it never starts workers, merges, runs gh writes, git commit/push, kubectl or curl, and never reads diffs or writes code. |
-| PM (one per workstream) | until ~200k tokens, then respawned from its handoff | top | Brief starts "Act as the PM". Decomposes the work, writes briefs, dispatches workers (scouts for live status, investigator then fresh implementer, `review-panel` reviewers), synthesises reviews, merges when the tiers allow, runs CI and cleanup. |
+| Director | one day | top | Reads PM status lines and the inbox. Owns the person's inbox. Its only children are PMs (via `delegate_task`); it never starts workers, merges, runs gh writes, git commit/push, kubectl or curl, and never reads diffs or writes code. |
+| PM (one per workstream) | until its workstream is done; compacts itself when needed | top | Brief starts "Act as the PM". Decomposes the work, writes briefs, dispatches workers (scouts for live status, investigator then fresh implementer, `review-panel` reviewers), synthesises reviews, merges when the tiers allow, runs CI and cleanup. |
 | Worker | one unit of work | chosen by the PM per unit: top for ill-defined work, normal for well-defined work, small for search | One issue, one branch, one worktree, one report file. |
 | Reviewer | one PR at one head SHA | see `review-panel` | Returns the JSON verdict. Read-only. |
 
@@ -61,11 +61,12 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
   notification that changes nothing gets no reply.
 - PRs: a background `gh` loop that exits when checks or reviews change.
 
-## Restart rules
+## Handoff rules
 
-- Director: restart daily, or at 150k tokens.
-- PM: at 200k tokens, write the handoff block (≤15 lines: date, facts with SHA
-  or link, next steps, open threads) and spawn a fresh PM from it.
+- Director: restart daily (end of day), not for token count.
+- PM: write the handoff block (≤15 lines: date, facts with SHA
+  or link, next steps, open threads) at the `limits` note, then keep working;
+  auto-compaction handles the context and the PM re-reads the block after it.
 - Handoffs stay short: keep the newest block on top; move old blocks to an archive.
 - `/clear` between unrelated asks in any thread a person types in.
 

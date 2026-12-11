@@ -59,6 +59,26 @@ class Base(unittest.TestCase):
         open(os.path.join(d, sid), "w").close()
 
 
+class CompactNoteTests(Base):
+    def start(self, source, **extra):
+        return run_hook(self.env, {"hook_event_name": "SessionStart", "session_id": "s1",
+                                   "source": source, **extra})
+
+    def test_compact_returns_note(self):
+        out = json.loads(self.start("compact").stdout)["hookSpecificOutput"]
+        self.assertEqual(out["hookEventName"], "SessionStart")
+        self.assertIn("re-read your handoff", out["additionalContext"])
+        for word in ("stop", "fresh session", "new session", "resume", "restart"):
+            self.assertNotIn(word, out["additionalContext"].lower())
+
+    def test_other_sources_silent(self):
+        for source in ("startup", "resume", "clear"):
+            self.assertEqual(self.start(source).stdout, "", source)
+
+    def test_subagent_silent(self):
+        self.assertEqual(self.start("compact", agent_id="a1").stdout, "")
+
+
 class ContextTests(Base):
     def test_below_limit_is_silent(self):
         self.write_transcript(120_000)
@@ -71,7 +91,19 @@ class ContextTests(Base):
         out = json.loads(self.post().stdout)["hookSpecificOutput"]
         self.assertEqual(out["hookEventName"], "PostToolUse")
         self.assertIn("Context 201k, past the 200k limit", out["additionalContext"])
+        self.assertIn("keep working", out["additionalContext"])
         self.assertEqual(self.post().stdout, "")  # once per band
+
+    def test_notes_never_tell_to_stop(self):
+        self.director("d1")
+        self.write_transcript(260_000)
+        notes = [
+            json.loads(self.post(sid=s).stdout)["hookSpecificOutput"]["additionalContext"]
+            for s in ("d1", "plain")
+        ]
+        for note in notes:
+            for word in ("stop", "fresh session", "new session", "resume", "restart"):
+                self.assertNotIn(word, note.lower())
 
     def test_repeats_every_50k(self):
         self.write_transcript(205_000)
@@ -86,7 +118,8 @@ class ContextTests(Base):
         self.write_transcript(160_000)
         out = json.loads(self.post(sid="d1").stdout)["hookSpecificOutput"]
         self.assertIn("director limit of 150k", out["additionalContext"])
-        self.assertIn("resume-project", out["additionalContext"])
+        self.assertIn("handoff block", out["additionalContext"])
+        self.assertIn("keep working", out["additionalContext"])
         self.assertEqual(self.post(sid="other").stdout, "")  # 160k < 200k for others
 
     def test_user_prompt_submit(self):

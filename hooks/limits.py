@@ -7,12 +7,17 @@ context for the model, keeps a small state directory and appends to the inbox.
     UserPromptSubmit, PostToolUse
         Reads the last main-thread `usage` from `transcript_path` (hook input
         carries no token count) and, past the limit, tells the model once to
-        write its handoff and stop. Directors (a marker file per session, written
+        refresh its handoff on disk and keep working (auto-compaction handles
+        the context; the session never stops for it). Directors (a marker file per session, written
         by the director guard) get a lower limit than everyone else. It repeats
-        every `context_repeat_k` above the limit, and re-arms when the context
+        every `context_repeat_k` above the limit (each repeat means "refresh the
+        handoff"), and re-arms when the context
         drops below the band it last announced (after a compaction). Only usage
         after the latest compact boundary counts. Skipped inside subagents,
         whose hook input carries the parent's transcript.
+    SessionStart with source "compact" (main session only)
+        Tells the model the context was compacted and to re-read its handoff
+        block or report file before the next step. Other sources add nothing.
     SessionStart, UserPromptSubmit, PostToolUse, SubagentStart
         Marks this session (or subagent) as a live Claude run in
         ~/.claude/state/claude-inflight/. `claude-inflight` counts them.
@@ -171,14 +176,24 @@ def context_note(data, cfg):
         f.write(str(band))
     if director:
         return (
-            "Context %dk, past the director limit of %dk: write the handoff block "
-            "(resume-project § End of day) and stop; the next session resumes with "
-            "/resume-project." % (k, limit)
+            "Context %dk, past the director limit of %dk: write or refresh your handoff "
+            "block (the End of day block) on disk now, then keep working. "
+            "Auto-compaction summarises the context when it is needed." % (k, limit)
         )
     return (
-        "Context %dk, past the %dk limit: finish the step in hand, write your state "
-        "and next steps to your report or handoff file, and stop so a fresh session "
-        "continues from it." % (k, limit)
+        "Context %dk, past the %dk limit: write or refresh your state and next steps "
+        "in your report or handoff file on disk now, then keep working. "
+        "Auto-compaction summarises the context when it is needed." % (k, limit)
+    )
+
+
+def compact_note(data):
+    """additionalContext after a compaction of a main session, or None."""
+    if data.get("source") != "compact" or data.get("agent_id"):
+        return None
+    return (
+        "Context was compacted: re-read your handoff block (director) or your "
+        "report or handoff file before your next step."
     )
 
 
@@ -331,6 +346,8 @@ def handle(data):
         inbox_limit_line(data, cfg)
     if event in ("UserPromptSubmit", "PostToolUse"):
         note = context_note(data, cfg)
+    if event == "SessionStart":
+        note = compact_note(data)
     if note:
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": note}}
     return None

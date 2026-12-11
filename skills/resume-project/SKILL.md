@@ -41,7 +41,7 @@ read only the block or blocks with the newest date.
 - Message the person only through the inbox: numbered questions, each with a
   default. Write it as soon as an item would block work.
 
-## End of day, or at 150k tokens (the `limits` hook says when)
+## End of day
 
 1. Add a block of at most 15 lines to the top of the handoff: date, facts with SHA
    or link, tomorrow's steps, open threads with their last `ts`.
@@ -51,3 +51,6 @@ read only the block or blocks with the newest date.
    list today's merges, sends and spend in 5 lines or fewer.
 4. Run any extra end-of-day steps listed in `projects.local.md`, stop the
    background waits, and say: `/resume-project <project>`.
+
+At the `limits` hook note (past the context limit) do not stop: write or refresh
+this same block, then continue. After a compaction, re-read it before the next step.

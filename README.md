@@ -39,7 +39,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `hooks/cleanup.py` | PreToolUse + PostToolUse + Stop + SubagentStop: records worktrees, clones, containers, clusters and servers an agent creates; blocks the stop until they're removed or kept with `leftover keep` |
 | `bin/leftover` | `leftover keep <id> <reason>`: keep a recorded item on purpose (signed, logged to the inbox); `leftover list` |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
-| `hooks/limits.py` | tells a session past its context limit (150k directors, 200k others) to hand off and stop; marks live Claude runs; writes usage-limit deaths to the inbox under "Limits hit". Never blocks |
+| `hooks/limits.py` | tells a session past its context limit (150k directors, 200k others) to refresh its handoff and keep working, and after a compaction to re-read it; marks live Claude runs; writes usage-limit deaths to the inbox under "Limits hit". Never blocks |
 | `hooks/effort-guard.py` | PreToolUse on `Agent` and `delegate_task`: denies the top effort level or `high`/`xhigh`/`max` effort (also the keyword in a brief, and an unset effort on a Claude `delegate_task`) without an `Effort: high because <reason>` line in the brief; logs every grant. Observe-only until its date |
 | `agents/` | pinned subagent definitions: `reviewer` (top, read-only), `implementer` (normal), `scout` (small, read-only) |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread (`SLACK_WAIT_FROM`, `SLACK_WAIT_MATCH` narrow it) |
