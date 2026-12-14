@@ -40,7 +40,7 @@ for f in files:
     is_sub = '/subagents/' in f
     proj = re.sub(r'^-(Users|home)-[^-]+-', '', f[len(ROOT)+1:].split('/')[0])
     s = dict(file=f, proj=proj, sub=is_sub, prompts=0, interrupts=0, rejects=0, compacts=0,
-             tools=collections.Counter(), tok=collections.Counter(), models=collections.Counter(),
+             skills=collections.Counter(), tools=collections.Counter(), tok=collections.Counter(), models=collections.Counter(),
              first=None, last=None, errors=0, title=None, mode=collections.Counter(), cost=None,
              entrypoint=None, prompt_chars=0)
     seen_msg = set()
@@ -120,6 +120,7 @@ for f in files:
                             mcp_tot['__'.join(n.split('__')[:2])] += 1
                         if n == 'Skill':
                             skill_tot[inp.get('skill')] += 1
+                            s['skills'][inp.get('skill')] += 1
                         if n in ('Agent', 'Task'):
                             agent_types[inp.get('subagent_type', 'default')] += 1
                             agent_models[inp.get('model', 'inherit')] += 1
@@ -135,6 +136,7 @@ for f in files:
         print('ERR', f, e)
     first = file_prompts[0] if file_prompts else None
     child = bool(first) and filters.child_session(first[1], first[2])
+    s['child'] = child
     for ts, d, txt in file_prompts:
         rule = filters.drop_rule(d, txt, child)
         cand.append((proj, ts, os.path.basename(f)[:8], txt, rule))
@@ -227,7 +229,11 @@ print('\nKEY METRICS  (raw -> filtered)')
 for _k in ('human prompts', 'bare approvals', "'what is left for me'", "'X replied' relays",
            "'session opened' notices", 'admin-bypass requests', '! commands'):
     print(f"  {_k:25}  {_o[_k]} -> {_n[_k]}")
-print(f"  share of cache reads from sessions >200k ctx/turn  {_big/_cr:.0%}")
-print(f"  subagent models          {dict(agent_models)}")
-print(f"  skills                   {dict(skill_tot)}")
+print(f"  share of cache reads from sessions >200k ctx/turn  {_big/_cr:.0%} -> {_big/_cr:.0%} (not prompt-based)")
+print(f"  subagent models          {dict(agent_models)} -> same (not prompt-based)")
+_fs = collections.Counter()
+for _s in main:
+    if not _s['child']:
+        _fs.update(_s['skills'])
+print(f"  skills                   {dict(skill_tot)} -> {dict(_fs)} (excl. child sessions)")
 print(f"  prompts dropped by rule  {dict(dropped.most_common())}")

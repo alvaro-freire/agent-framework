@@ -26,8 +26,15 @@ class Filter(unittest.TestCase):
         self.assertTrue(filters.child_session(first, "[T3 Code: the agent in T3 thread x]"))
         self.assertFalse(filters.child_session(first, "si"))
         self.assertFalse(filters.child_session(HUMAN, "Delegated task quoted"))
-        self.assertEqual(rule("any text", SDK, child=True), "child-session")
+        self.assertEqual(rule("<task-notification>x", SDK, child=True), "child-session")
         self.assertEqual(rule("hola", {"isSidechain": True}), "child-session")
+
+    def test_human_typing_in_child_session_kept(self):
+        self.assertIsNone(rule("dont wait for codex, use claude", SDK, child=True))
+
+    def test_pasted_gh_error_not_admin(self):
+        t = "To use administrator privileges, add the `--admin` flag to merge"
+        self.assertFalse(filters.is_admin_request(t))
 
     def test_task_notification(self):
         self.assertEqual(rule("<task-notification><task-id>1</task-id></task-notification>"), "notification")

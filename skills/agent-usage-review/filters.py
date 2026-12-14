@@ -3,12 +3,14 @@
 A "human prompt" is text Alvaro typed. Everything else is dropped, with a rule name:
 
 Metadata rules (preferred, read from the transcript JSONL entry):
-  child-session  the entry is in a subagent transcript (`/subagents/` path, `isSidechain`),
+  child-session  (label) the entry is in a subagent transcript (`/subagents/` path, `isSidechain`),
                  or the session is a child: its first user message is a delegation brief
                  (see DELEGATION_PREFIXES) or carries origin.kind coordinator/peer.
   origin         the entry itself is not human: `promptSource` == "system", `turnOrigin` in
                  {task_notification, scheduled}, or `origin.kind` in {task-notification,
-                 coordinator, peer}.
+                 coordinator, peer}. In a child session a prompt that no origin/text rule drops
+                 is a human typing into the thread and is kept; a dropped one is labelled
+                 child-session. Subagent (sidechain) entries are always dropped.
   Fields used: isSidechain, origin.kind, promptSource, turnOrigin (+ file path, first message).
   Explicit human markers (`promptSource` typed/suggestion_accepted, `origin.kind` human) win
   over the text rules. T3 Code user turns also carry promptSource "sdk", so a plain "si"
@@ -77,8 +79,12 @@ def drop_rule(entry, txt, child=False):
         return "child-session"
     if is_human_marked(entry):
         return "long" if len(txt) > MAX_CHARS else None
-    if child:
-        return "child-session"
+    rule = _text_rule(entry, txt)
+    # In a child session a prompt that no origin/text rule drops is a human typing into the thread.
+    return "child-session" if (child and rule) else rule
+
+
+def _text_rule(entry, txt):
     if (entry.get("promptSource") == "system" or entry.get("turnOrigin") in NON_HUMAN_TURNS
             or _kind(entry) in NON_HUMAN_KINDS):
         return "origin"
@@ -103,8 +109,14 @@ _ADMIN = re.compile(r"--admin\b|\badmin(?:istrator)?\b.{0,20}\b(bypass|merge)\b|
                     re.I)
 
 
+_PASTED_ERR = re.compile(r"administrator privileges|is not mergeable|base branch policy prohibits|"
+                         r"^\s*(error|fatal|gh:)", re.I | re.M)
+
+
 def is_admin_request(txt):
-    """A request to use admin bypass; mentions under a negation do not count."""
+    """A request to use admin bypass; mentions under a negation or in pasted gh errors do not count."""
+    if _PASTED_ERR.search(txt):
+        return False
     for sent in re.split(r"[.;!?\n]+", txt):
         if _ADMIN.search(sent) and not _NEG.search(sent):
             return True
