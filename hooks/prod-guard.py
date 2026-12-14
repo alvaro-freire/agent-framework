@@ -2163,7 +2163,7 @@ DB_SHORT = {
     "psql": {"stmt": "c", "file": "f", "val": "hpUdoPFLTv", "attached": ""},
     "mysql": {"stmt": "e", "file": "", "val": "hPuDS", "attached": "p"},
     "mariadb": {"stmt": "e", "file": "", "val": "hPuDS", "attached": "p"},
-    "sqlcmd": {"stmt": "Qq", "file": "i", "val": "SUPdohltvwWHKNmaxy", "attached": ""},
+    "sqlcmd": {"stmt": "Qq", "file": "i", "val": "SUPdohltvwHKNmay", "attached": ""},
     "cqlsh": {"stmt": "e", "file": "f", "val": "upk", "attached": ""},
     "mongosh": {"stmt": "", "file": "", "val": "", "attached": ""},
     "mongo": {"stmt": "", "file": "", "val": "", "attached": ""},
