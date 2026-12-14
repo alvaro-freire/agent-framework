@@ -12,7 +12,7 @@ keep improving, not a product. Take what is useful.
 2. **The director doesn't do the work.** It gets every session to completion or
    escalates, keeps its context light, and replaces a PM whose context has bloated.
 3. **Reviews are checkable.** One reviewer per PR; on risky PRs a panel
-   (spec / correctness / correctness on a second vendor); a fixed JSON verdict with evidence
+   (spec on any vendor / correctness on a non-Anthropic vendor); a fixed JSON verdict with evidence
    per acceptance criterion; a new commit voids verdicts; at most two fix rounds.
 4. **Trust by tiers, not approvals.** Never (hook-blocked) / Ask (one batched
    inbox with defaults) / Do and log (action log, daily digest, spend cap) / Do
@@ -27,7 +27,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 |---|---|
 | `skills/direct` | `/direct <goal>`: this session directs, it doesn't do |
 | `skills/resume-project` | `/resume-project <name>`: resume a long-running project as its director |
-| `skills/review-panel` | one or three read-only reviewers, JSON verdicts, one triaged list |
+| `skills/review-panel` | one or two read-only reviewers, JSON verdicts, one triaged list |
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
 | `skills/slack-context` | read a Slack message + thread from a link or a name, then continue the task with it |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
