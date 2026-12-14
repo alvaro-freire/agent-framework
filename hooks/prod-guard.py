@@ -725,14 +725,10 @@ def _expand_env(v, skip=()):
     return re.sub(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", one, v)
 
 
-def _points_away(v, skip=(), expand=True, cwd=None):
+def _points_away(v, skip=(), expand=True):
     v = _expand_env(v, skip) if v and expand else v
-    if not v or "$" in v or "`" in v or v.startswith("~"):  # `~`, `~/x`, `~user`: not a scratch home
-        return False
-    if not os.path.isabs(v):
-        if not cwd or cwd == "/" or "$" in cwd or "`" in cwd:
-            return False  # a relative path with no known cwd: fail closed
-        v = shellparse.resolve(v, cwd)  # relative to the tracked cwd (after a cd too)
+    if not v or "$" in v or "`" in v or re.fullmatch(r"~(/.*)?", v) or not os.path.isabs(v):
+        return False  # a relative path means another place after a cd
     try:
         r = fold(os.path.realpath(os.path.expanduser(v)))
     except (OSError, ValueError):
@@ -748,11 +744,10 @@ def fake_home(c, shell_vars=None):
     CLAUDE_HOME, wherever it is set (the call, the line, or this environment)."""
     env = dict(shell_vars or {}, **c.assigns)
     expand = not getattr(c, "after_cd", False)  # after cd/pushd a relative value means another place
-    cwd = _EVAL_CWD if _EVAL_CWD_KNOWN else None  # None after a cd to a run-time target
-    if not _points_away(env.get("HOME"), env, expand, cwd):
+    if not _points_away(env.get("HOME"), env, expand):
         return False
     ch = env.get("CLAUDE_HOME", os.environ.get("CLAUDE_HOME"))
-    return ch is None or _points_away(ch, env, expand, cwd)
+    return ch is None or _points_away(ch, env, expand)
 
 
 def install_from_worktree(c):
@@ -1080,7 +1075,6 @@ DOTENV = re.compile(
     r"\.env(\.(?!(?:pem|key|crt|cer|cert|der|p12|pfx|json|jks|p8|asc|gpg)(?:\.|$))[a-z]+(\.local)?)?|[^/]+\.env",
     re.I)
 _EVAL_CWD = "/"
-_EVAL_CWD_KNOWN = True
 
 
 def dotenv_file(f):
@@ -1614,119 +1608,6 @@ def expanded_names(text):
     return out
 
 
-def source_segments(command):
-    """The simple-command spans of `command` as typed: heredoc bodies and `#`
-    comments dropped, split at unquoted `;` `&` `|` and newlines (not inside
-    quotes or parentheses). None when it cannot be split safely (an unclosed
-    quote or parenthesis): the caller then fails closed."""
-    text, _bodies = shellparse.cut_heredocs(command)
-    segs, cur, i, n = [], [], 0, len(text)
-    sq = dq = False
-    depth = 0
-    while i < n:
-        ch = text[i]
-        if sq:
-            sq = ch != "'"
-            cur.append(ch)
-        elif ch == "\\" and i + 1 < n:
-            cur.append(text[i:i + 2])
-            i += 1
-        elif dq:
-            if ch == '"':
-                dq = False
-            cur.append(ch)
-        elif ch == "'":
-            sq = True
-            cur.append(ch)
-        elif ch == '"':
-            dq = True
-            cur.append(ch)
-        elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        elif ch == "(":
-            depth += 1
-            cur.append(ch)
-        elif ch == ")":
-            depth = max(0, depth - 1)
-            cur.append(ch)
-        elif ch in ";&|\n" and depth == 0:
-            segs.append("".join(cur))
-            cur = []
-        else:
-            cur.append(ch)
-        i += 1
-    if sq or dq or depth:
-        return None
-    segs.append("".join(cur))
-    return [x for x in segs if x.strip()]
-
-
-def blank_quoted(text):
-    """`text` with the contents of quoted strings replaced by spaces (the quote
-    characters stay), so a pattern cannot match inside a quoted string."""
-    out, i, q = [], 0, None
-    while i < len(text):
-        ch = text[i]
-        if q == "'":
-            out.append(" " if ch != "'" else ch)
-            q = None if ch == "'" else q
-        elif ch == "\\" and i + 1 < len(text):
-            out.append("  " if q else text[i:i + 2])
-            i += 1
-        elif q == '"':
-            out.append(" " if ch != '"' else ch)
-            q = None if ch == '"' else q
-        else:
-            out.append(ch)
-            if ch in "'\"":
-                q = ch
-        i += 1
-    return "".join(out)
-
-
-def gh_live_names(command):
-    """Variables the shell expands in the gh command(s) of `command`, scanning
-    only each gh command's own source span. None = unknown: treat every
-    `$NAME` as expanded (fail closed)."""
-    # Quoting this scanner does not model: `$'…'`, backticks, a quote inside `$(…)`.
-    if "$'" in command or "`" in command or re.search(r"\$\([^)]*['\"]", command):
-        return None
-    try:
-        segs = source_segments(command)
-        parsed = sum(1 for x in shellparse.all_commands(command) if x.name == "gh")
-    except Exception:
-        return None
-    if segs is None:
-        return None
-    # every gh the parser sees must be a literal `gh` command word in the text (quoted
-    # contents blanked, so a quoted decoy `"; gh "` counts for nothing), else its name
-    # is built at run time (`$G`, `"g"h`, `g\h`): fail closed
-    cmd_gh = re.compile(r"(?:^|[;&|({`\n]|\$\(|\b(?:then|do|else|elif|if|while|until|time|exec|command|env|sudo|"
-                        r"nohup|xargs|timeout)\b)\s*(?:[A-Za-z_]\w*=\S*\s+|-\S+\s+|\d+\s+)*(?:\S*/)?gh(?=\s|$)")
-    blanked = [blank_quoted(x) for x in segs]
-    if sum(len(cmd_gh.findall(x)) for x in blanked) != parsed:
-        return None
-    mine = [x for x, b in zip(segs, blanked) if cmd_gh.search(b)]
-    if not mine or len(mine) > parsed:
-        return None
-    live = set()
-    for x in mine:
-        live |= expanded_names(x)
-    # a name copied through another variable (`U=$T`, `X="$GH_TOKEN"`) is expanded too
-    # once the copy is: follow the assignments to a fixpoint
-    while True:
-        more = set()
-        for x in segs:
-            for n in live:
-                for m in re.finditer(r"(?<![\w$])" + re.escape(n) + r"\+?=(.*)", x, re.S):
-                    more |= expanded_names(m.group(1))
-        if more <= live:
-            return live
-        live |= more
-
-
 GH_POST_OPTS = ("--body", "-b", "--title", "-t", "--message", "-m", "--notes", "-n", "--description", "-d",
                 "--field", "-F", "--raw-field", "-f")
 
@@ -1736,8 +1617,7 @@ def gh_posted_secret_var(c, tainted, loop_vars=(), values=(), command=None):
     secret variable (named like one, or holding a secret earlier) in a text
     gh publishes. Returns its name or None."""
     args, texts = c.argv[1:], []
-    # the gh command's own source text, quotes still there (c.text has them removed)
-    live = gh_live_names(command) if command is not None else expanded_names(c.text)
+    live = expanded_names(command if command is not None else c.text)  # the line as typed: quotes still there
     for i, a in enumerate(args):
         if a in GH_POST_OPTS and i + 1 < len(args):
             texts.append(args[i + 1])
@@ -1749,11 +1629,11 @@ def gh_posted_secret_var(c, tainted, loop_vars=(), values=(), command=None):
                 texts.append(a[2:])
     for t in texts:
         for k, v in zip(tainted, values):
-            if v and v in t and (live is None or k in live):  # `T=$(…)` is already expanded in argv
+            if v and v in t:  # the line's own `T=$(…)` is already expanded in argv
                 return k
         for x, y in re.findall(r"\$([A-Za-z_]\w*)|\$\{([A-Za-z_]\w*)(?!\w)(?!:?[+?])", t):
             n = x or y
-            if (SECRET_VAR.search(n) or n in tainted) and n not in loop_vars and (live is None or n in live):
+            if (SECRET_VAR.search(n) or n in tainted) and n not in loop_vars and n in live:
                 return n
     return None
 
@@ -2942,7 +2822,7 @@ def sets_xtrace(c):
 
 
 def evaluate(command, cfg, cwd=None, tainted_files=None):
-    global _EVAL_CWD, _EVAL_CWD_KNOWN
+    global _EVAL_CWD
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform (logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
@@ -2963,7 +2843,6 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     upstream = {}           # id(command) -> commands piping into it
     secret_flow = set()     # id(command) whose stdin carries a secret
     moved = False           # a cd/pushd came earlier on the line
-    cwd_known = True        # False after a cd/pushd to a run-time target
     # `for KEY in a b`: the loop variable holds the list, not a credential,
     # unless the list comes from a command.
     loop_vars = {m.group(1) for m in re.finditer(r"\bfor\s+([A-Za-z_]\w*)\s+in\b([^;\n]*)", command)
@@ -2978,19 +2857,9 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
                 if relates(shellparse.resolve(t, cwd)):
                     found.append(("self", "writes " + t))
             continue
-        if c.name in ("cd", "pushd", "popd"):
-            moved = True
-            if c.name == "popd":
-                cwd_known = False  # back to a directory the stack holds, not tracked here
-                continue
+        if c.name in ("cd", "pushd"):
             cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
-            targets = [a for a in c.argv[1:] if a == "-" or not a.startswith("-") or re.fullmatch(r"-\d+", a)]
-            if not targets or any(re.fullmatch(r"[+-]\d*", a) or "$" in a or "`" in a
-                                  or re.match(r"~(?!/|$)", a) for a in targets):
-                # `cd`, `cd -`, `pushd +1`, `cd ~-`, `cd ~user`, `cd "$X"`: where we are is not known
-                cwd_known = False
-            elif os.path.isabs(targets[-1]) or targets[-1] == "~" or targets[-1].startswith("~/"):
-                cwd_known = True
+            moved = True
             continue
         if sets_xtrace(c):
             xtrace = True
@@ -3001,7 +2870,6 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
         c.line_vars = shell_vars
         c.after_cd = moved
         _EVAL_CWD = cwd
-        _EVAL_CWD_KNOWN = cwd_known
         reason = self_reason(c, cwd, mentions_guard(seg_text)) or project_settings_bash(
             c, cwd, command, upstream.get(id(c), []))
         if reason:
