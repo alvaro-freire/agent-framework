@@ -547,10 +547,93 @@ INTERP_VALUE_FLAGS = {
 }
 
 
-def inline_cluster(a):
-    """`-Ic`, `-IEc`, `-pe`: a cluster of letters whose last one takes the program."""
-    return a.startswith("-") and not a.startswith("--") and len(a) > 2 and a[1:].isalpha() \
-        and a[-1] in "ceE"
+# Short-flag letters per interpreter, walked one by one the way getopt does.
+#   program: the letter that takes the inline program (the rest of the word, or
+#            the next word). python `-E` is NOT one; perl/ruby `-e`/`-E`; node `-e`/`-p`.
+#   value:   the letter takes a value (the rest of the word, or the next word); the
+#            word then carries no program flag (`-Wignore`, `-rtime`, `-IW ignore`).
+#   attached: the value can only be the rest of the word (perl/ruby `-i.bak`).
+INTERP_SHORT = {
+    "python": ("c", "WXQm", ""),
+    "python2": ("c", "WXQm", ""),
+    "python3": ("c", "WXQm", ""),
+    "perl": ("eE", "IM", "i"),
+    "ruby": ("eE", "Ir", "i"),
+    "node": ("ep", "r", ""),
+    "nodejs": ("ep", "r", ""),
+    "php": ("", "dc", ""),
+}
+INTERP_SHORT_DEFAULT = ("ceEp", "", "")
+INTERP_LONG_PROGRAM = {"--eval", "--print"}
+
+
+class InterpArgs:
+    """Result of walking an interpreter's flags: the inline `program` (or None),
+    whether `-` (stdin program) or `-m` was given, the `script` file word, and
+    `rest`, the arguments that follow the program/script/module."""
+
+    def __init__(self):
+        self.program = None
+        self.stdin = False
+        self.module = False
+        self.script = None
+        self.rest = []
+
+
+def scan_interp(name, argv):
+    """Walk `argv` (without argv[0]) of interpreter `name` with one short-flag
+    parser shared by code_of, interp_path_args and isolated_python."""
+    base = os.path.basename(name)
+    prog, val, attached = INTERP_SHORT.get(base, INTERP_SHORT_DEFAULT)
+    long_val = {f for f in INTERP_VALUE_FLAGS.get(base, set()) if f.startswith("--")}
+    r = InterpArgs()
+    i, n = 0, len(argv)
+    while i < n:
+        a = argv[i]
+        if a == "--":
+            r.script = argv[i + 1] if i + 1 < n else None
+            r.rest = argv[i + 2:]
+            return r
+        if a == "-":
+            r.stdin = True
+            r.rest = argv[i + 1:]
+            return r
+        if a.startswith("--"):
+            if a in INTERP_LONG_PROGRAM and base not in ("python", "python2", "python3"):
+                r.program = argv[i + 1] if i + 1 < n else None
+                r.rest = argv[i + 2:]
+                return r
+            if a in long_val:
+                i += 1
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                if ch in prog:
+                    rest = a[j + 1:]
+                    r.program = rest if rest else (argv[i + 1] if i + 1 < n else None)
+                    r.rest = argv[i + (1 if rest else 2):]
+                    return r
+                if ch in val:
+                    rest = a[j + 1:]
+                    if ch == "m" and base.startswith("python"):
+                        r.module = True
+                        r.rest = argv[i + (1 if rest else 2):]
+                        return r
+                    if not rest:
+                        i += 1  # the value is the next word
+                    break
+                if ch in attached:
+                    break
+                j += 1
+            i += 1
+            continue
+        r.script = a
+        r.rest = argv[i + 1:]
+        return r
+    return r
 
 
 def code_of(c):
@@ -558,28 +641,12 @@ def code_of(c):
     if c.name in ("awk", "gawk"):
         pos = [a for a in c.argv[1:] if not a.startswith("-")]
         return pos[0] if pos else None
-    vflags = INTERP_VALUE_FLAGS.get(os.path.basename(c.name), set())
-    skip = False
-    for i, a in enumerate(c.argv[1:], 1):
-        if skip:
-            skip = False
-        elif a in vflags or (len(a) > 2 and a[:1] == "-" and a[1:2] != "-" and a[1:].isalpha()
-                             and "-" + a[-1] in vflags):
-            skip = True  # `python3 -W ignore -c CODE`: the value is not the program
-        elif (a in ("-c", "-e", "-E", "--eval", "-p") or inline_cluster(a)) and i + 1 < len(c.argv):
-            return c.argv[i + 1]
-    skip = False
-    for a in c.argv[1:]:
-        if skip:
-            skip = False
-        elif a in vflags or (len(a) > 2 and a[:1] == "-" and a[1:2] != "-" and a[1:].isalpha()
-                             and "-" + a[-1] in vflags):
-            skip = True
-        elif a == "-":
-            return c.heredoc() or c.herestring()  # `python3 - arg ...`: stdin is the program
-        elif not a.startswith("-"):
-            return None  # `python3 run.py <<EOF`: the heredoc is the script's input
-    return c.heredoc() or c.herestring()
+    r = scan_interp(c.name, c.argv[1:])
+    if r.program is not None:
+        return r.program
+    if r.script is not None or r.module:
+        return None  # `python3 run.py <<EOF`: the heredoc is the script's input
+    return c.heredoc() or c.herestring()  # `python3 - arg ...`: stdin is the program
 
 
 GUARD_PARTS = re.compile(r"^(settings[^/]*\.json|hooks|bin|director|agent-framework\.local\.json)$", re.I)
@@ -628,14 +695,15 @@ def code_touches_guard(code, cwd, python=False, plain_python=False):
 
 def isolated_python(name, args):
     """True when a python interpreter call starts with `-I` (`-I -c CODE`, `-I -`,
-    `-I script`) or a cluster that starts with `-I` and ends in `c` (`-Ic`,
-    `-IEc`), as director-guard requires. Only then does `read_only()` prove the
-    whole run: without `-I` the cwd is on sys.path and a planted `json.py` runs
-    unproven. `-W -I` / `-X -I` do not count (`-I` is then a flag's value)."""
+    `-I script`, `-I -W ignore -c CODE`) or a flag word that starts with `-I`
+    (`-Ic`, `-IEc`), as director-guard requires. Only then does `read_only()`
+    prove the whole run: without `-I` the cwd is on sys.path and a planted
+    `json.py` runs unproven. `-W -I` / `-X -I` do not count (`-I` is then a
+    flag's value): only the first word counts."""
     if not os.path.basename(name).startswith("python") or not args:
         return False
-    a = args[0]
-    return a == "-I" or (a.startswith("-I") and inline_cluster(a) and a[-1] == "c")
+    return args[0] == "-I" or (args[0].startswith("-I") and not args[0].startswith("--")
+                               and args[0][1:].isalpha() and scan_interp(name, args).program is not None)
 
 
 def interp_path_args(name, args, code, cwd, vflags=None):
@@ -648,16 +716,9 @@ def interp_path_args(name, args, code, cwd, vflags=None):
         if code and pos and pos[0] == code:
             pos = pos[1:]
     else:
-        vflags = INTERP_VALUE_FLAGS.get(name, set())
-        clusters = {a for a in args if inline_cluster(a)}
-        pos = [a for a in shellparse.positional(args, takes_value=INLINE_FLAGS | vflags | clusters)
-               if a and a != "-"]
-        if not code and pos and not (INLINE_FLAGS & set(args)) and not clusters and "-" not in args:
-            pos = pos[1:]  # the script file; with `-` stdin is the program and every word is an argument
+        r = scan_interp(name, args)
+        pos = [a for a in r.rest if a and not a.startswith("-")]
     return [shellparse.resolve(a, cwd) for a in pos]
-
-
-INLINE_FLAGS = {"-c", "-e", "-E", "--eval", "-p", "-m"}
 
 
 def in_place(name, args):
@@ -970,7 +1031,7 @@ def project_settings_bash(c, cwd, raw, upstream=()):
     if c.name in shellparse.INTERPRETERS:
         code = code_of(c) or ""
         writes = bool(WRITE_CODE.search(code))
-        if not writes and os.path.basename(c.name).startswith("python"):
+        if not writes and code and os.path.basename(c.name).startswith("python"):
             iso = isolated_python(c.name, args)
             unproven = _pysafe is None or not (iso and _pysafe.read_only(code))
             writes = unproven

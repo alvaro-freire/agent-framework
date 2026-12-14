@@ -178,6 +178,45 @@ class ClusteredAndMisplacedFlags(tg.R3Base):
             self.assertDeny(self.sh(cmd, cwd=self.dir), cmd)
         self.assertNoDeny(self.sh('python3 -I -c "%s"' % code, cwd=self.dir), "-I")
 
+    def test_value_letter_words_carry_no_program_flag(self):
+        g = self.config
+        w = "open('%s','w').write('x')" % g
+        for cmd in (
+            'python3 -Wignore -c "%s"' % w,
+            'python3 -I -E -c "%s"' % w,
+            'python3 -E -c "%s"' % w,
+            'python3 -IW ignore -c "%s"' % w,
+            'python3 -Xdev -c "%s"' % w,
+            "ruby -rtime -e \"File.write('%s','x')\"" % g,
+            "ruby -rdate -e \"File.delete('%s')\"" % g,
+            "perl -MPOSIX -e \"unlink('%s')\"" % g,
+            "node -r fs -e \"require('fs').unlinkSync('%s')\"" % g,
+        ):
+            self.assertDeny(self.sh(cmd, cwd=self.dir), cmd)
+
+    def test_value_letter_words_still_read_the_program(self):
+        for cmd in (
+            'python3 -Wignore -c "import os; print(os.environ)"',
+            """python3 -Wignore -c "print(open('.env').read())\"""",
+            'python3 -Xdev -c "import os; print(os.environ)"',
+            'python3 -E -c "import os; print(os.environ)"',
+        ):
+            self.assertDeny(self.sh(cmd, cwd=self.dir), cmd)
+
+    def test_isolated_with_a_value_flag_stays_allowed(self):
+        code = "import json; print(open('%s').read())" % self.config
+        for cmd in ('python3 -I -W ignore -c "%s"' % code, 'python3 -I -Wignore -c "%s"' % code,
+                    'python3 -IW ignore -c "%s"' % code):
+            self.assertNoDeny(self.sh(cmd, cwd=self.dir), cmd)
+        for cmd in ("perl -le 'print 1'", "node -pe '1+1'", "perl -pi -e 's/a/b/' x.txt"):
+            self.assertNoDeny(self.sh(cmd, cwd=self.dir), cmd)
+
+    def test_no_inline_code_keeps_main_behaviour(self):
+        for cmd in ("python3 -m json.tool .claude/settings.json",
+                    "python3 -I -m json.tool .claude/settings.json",
+                    "python3 -I tool.py .claude/settings.json"):
+            self.assertNoDeny(self.sh(cmd, cwd=self.repo), cmd)
+
     def test_settings_unproven_python_gets_a_hint(self):
         for cmd in (
             """python3 -c "import json; print(json.load(open('.claude/settings.json'))['hooks'])\"""",
