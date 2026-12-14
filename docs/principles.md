@@ -40,13 +40,15 @@ the end.
 A review is only useful if someone can check that the reviewer actually looked.
 
 - One fresh, read-only reviewer per PR by default. Never several PRs in one reviewer.
-- Risky PRs (prod, infra/CD, CI secrets, auth, credentials, migrations, billing)
-  get a panel in parallel: **correctness** and **spec**. The reviewer vendor is
-  never the author vendor (Álvaro, 14/12/2026): models find fewer bugs in their own
-  vendor's code, and most code here is written by Claude agents. On a Claude-authored
-  change reviewer 1 is GPT-6.3 Astra (Codex), which found 5 of 12 known blockers in a
-  blind bake-off on 14/12/2026 against 3 for Opus; reviewer 2 is Gemini 4 Neon or an
-  adversarial Claude. Routing lives in `docs/model-routing.md`. A small blind study (9 PRs, 8 known
+- Review depth scales with risk. SMALL PRs get one reviewer. RISKY PRs (hooks and
+  guards, CI/CD, auth and secrets, migrations, billing, public API contracts, big
+  diffs, weakened tests; see `review-panel` § Depth) get two in parallel: the
+  non-author vendor plus a fresh adversarial reviewer.
+- The reviewer vendor is never the author vendor (Álvaro, 14/12/2026): models find
+  fewer bugs in their own vendor's code, and most code here is written by Claude
+  agents. On a Claude-authored change reviewer 1 is Astra (Codex), which found 5 of
+  12 known blockers in a blind bake-off on 14/12/2026 against 3 for Opus. Routing
+  lives in `docs/model-routing.md`. A small blind study (9 PRs, 8 known
   defects, 02/12/2026) found one top-tier pass as good as three lenses at half the
   cost, while spec plus cross-vendor correctness gave the arm with the most defects
   found (4 of 8, a one-defect lead). Separate tests, conventions and validator passes

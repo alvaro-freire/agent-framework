@@ -11,9 +11,8 @@ keep improving, not a product. Take what is useful.
    trigger, not the workflow.
 2. **The director doesn't do the work.** It gets every session to completion or
    escalates, keeps its context light, and replaces a PM whose context has bloated.
-3. **Reviews are checkable.** One reviewer per PR; on risky PRs a panel
-   (the reviewer vendor is never the author vendor: Astra, then Neon or an adversarial
-   Claude, on Claude-authored changes; Claude on others; see `docs/model-routing.md`); a fixed JSON verdict with evidence
+3. **Reviews are checkable.** The reviewer vendor is never the author vendor; one
+   reviewer on SMALL PRs, two on RISKY ones (see `docs/model-routing.md`); a fixed JSON verdict with evidence
    per acceptance criterion; a new commit voids verdicts; at most two fix rounds.
 4. **Trust by tiers, not approvals.** Never (hook-blocked) / Ask (one batched
    inbox with defaults) / Do and log (action log, daily digest, spend cap) / Do

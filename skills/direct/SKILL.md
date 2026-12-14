@@ -59,9 +59,9 @@ that line as direct work). Put these lines in it:
 - Investigation and implementation are two different agents. The investigator writes the issue (problem,
   evidence, done-when) and stops. A new agent with fresh context implements from the issue alone; never ask the
   investigator to "now fix it". If the implementer can't work from the issue alone, fix the issue first.
-- Review each PR separately with the `review-panel` skill: one reviewer by default, a panel on risky PRs. The reviewer vendor is never the author vendor
-  (a Claude-authored change gets Astra, then Neon or an adversarial Claude on a panel); the routing is in
-  `review-panel` and `docs/model-routing.md`. A new
+- Review each PR separately with the `review-panel` skill. Classify each PR SMALL or RISKY and record the rule that
+  fired in one line (for example `RISKY: (b) hooks/`): one reviewer on SMALL, two on RISKY. The reviewer vendor is never
+  the author's vendor; routing is in `review-panel` and `docs/model-routing.md`. A new
   commit voids the verdicts. After two fix rounds, stop and escalate. The PM merges when the tiers allow.
 - A merge that needs the person: write the ask with `~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <director thread id>`
   (the director's `$T3CODE_THREAD_ID`, which you put in this brief; the PM's own thread is recorded by default),
