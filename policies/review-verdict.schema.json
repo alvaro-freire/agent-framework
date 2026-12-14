@@ -9,7 +9,7 @@
   "properties": {
     "intent": {
       "enum": ["single", "spec", "correctness"],
-      "description": "single = the one reviewer on a SMALL PR, all lenses. On a RISKY PR, correctness = reviewer 1 (the non-author vendor) and spec = the fresh adversarial reviewer 2, which also checks the acceptance criteria. No reviewer runs on the author's vendor unless not_checked says 'no second vendor'."
+      "description": "single = the one reviewer on a SMALL PR, all lenses. On a RISKY PR, correctness = reviewer 1 (the non-author vendor) and spec = the fresh adversarial reviewer 2, which also checks the acceptance criteria. Reviewer 1 and the single reviewer are never the author's vendor, unless every non-author vendor is exhausted and not_checked says 'no second vendor'. The adversarial reviewer 2 may be the author's vendor when no third vendor is available (documented exception, no not_checked entry)."
     },
     "head_sha": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
     "verdict": {
