@@ -153,7 +153,13 @@ reads `guards.prod_guard.prod_patterns`, `prod_hosts`,
 `terraform_prod_backend_patterns` and `read_only_wrappers`; put your real prod
 context names there. By default a name is prod only when "prod" is its first or
 last part (`shop-prod`, `prod-cluster`, not `shop-prod-dev`). `kubectl exec` in
-prod is logged only until you set `exec_enforce_from`.
+prod is logged only until you set `exec_enforce_from`. A provably read-only exec
+(amtool `alert|silence query`, `config show`, `cluster show`; a `wget`/`curl` GET to
+localhost or `*.svc`; one `psql -c` / `mysql -e` select, with, show or explain; `ls`, `df`,
+`du`, `ps`, `date`, `hostname`, `uname`, `id`, `whoami`, `pwd`, `uptime`, `wc`; or an `sh -c`
+of those; never with `-i`) is not a finding and is logged as `exec-allowed`. In-pod
+`node -e` / `python -c` scripts are not allowed (their SQL cannot be proven read-only), so
+do not set `exec_enforce_from` until app databases have a read path that needs no exec.
 
 The director's PM-only check (`director-direct-work` records in `hook-observe.jsonl`) has its
 own key, `guards.director_guard.pm_only_enforce_from`, with no default. It only logs, with

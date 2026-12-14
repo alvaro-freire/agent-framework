@@ -963,7 +963,7 @@ class FixProdWrites(HookCase):
         self.assertIsNone(self.bash("cd %s && terraform apply -input=false x.plan" % clone))
 
     def test_prod_exec_observe_only_without_its_own_date(self):
-        cmd = "kubectl --context gke_x_prodcluster exec -n app deploy/x -- psql -c \"select 1\""  # A6
+        cmd = "kubectl --context gke_x_prodcluster exec -n app deploy/x -- psql -c \"delete from t\""  # A6 (a read-only select is allowed since #23)
         self.assertIsNone(self.bash(cmd))
         self.assertEqual(self.observed()[-1]["kind"], "prod-exec")
         self.write_config({"prod_guard": dict(self.cfg, exec_enforce_from="31/12/2026")})
