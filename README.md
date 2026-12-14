@@ -29,6 +29,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/resume-project` | `/resume-project <name>`: resume a long-running project as its director |
 | `skills/review-panel` | one or three read-only reviewers, JSON verdicts, one triaged list |
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
+| `skills/slack-context` | read a Slack message + thread from a link or a name, then continue the task with it |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
 | `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push (also through MCP file tools), merges outside internal repos; denies `git add -A`, `--admin` on `gh pr merge`/`gh api`, `gh alias set/import`, API merges and PR-merge MCP tools |
 | `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, and commands that print secrets or tokens |
