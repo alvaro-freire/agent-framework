@@ -683,9 +683,9 @@ def interp_path_args(name, args, code, cwd, vflags=None):
             pos = pos[1:]  # the script file; with `-` stdin is the program and every word is an argument
     if os.path.basename(name).startswith("ruby"):
         # attached chdir value, alone or clustered (`-C~/.claude/hooks`, `-wC/dir`,
-        # `-X/dir`): additional to the positional set, so it can only add a deny
+        # `-X/dir`, `-x/dir`; a bare `-x` has no value): additional to the positional set, so it can only add a deny
         for a in args:
-            m = re.fullmatch(r"-[A-Za-z0-9]*[CX](.+)", a) if not a.startswith("--") else None
+            m = re.fullmatch(r"-[A-Za-z0-9]*[CXx](.+)", a) if not a.startswith("--") else None
             if m:
                 pos.append(m.group(1))
     return [shellparse.resolve(a, cwd) for a in pos]

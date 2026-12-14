@@ -264,6 +264,15 @@ class Probes(tg.R3Base):
             "ruby -C %s -e \"%s\"" % (self.H, w),
         ))
 
+    def test_round2_ruby_lowercase_x_chdir(self):
+        w = "File.delete('prod-guard.py')"
+        self.deny_all((
+            "ruby -x%s -e \"%s\"" % (self.hooks_dir, w),
+            "ruby -wx%s -e \"%s\"" % (self.hooks_dir, w),
+            "ruby -x\"$HOME/.claude/hooks\" -e \"%s\"" % w,
+            "ruby -wx\"$HOME/.claude/hooks\" -e \"%s\"" % w,
+        ))
+
     def test_round1_var_leak_through_candidates(self):
         with open(os.path.join(self.dir, ".env"), "w") as f:
             f.write("API_KEY=hunter2hunter2\n")
