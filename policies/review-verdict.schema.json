@@ -9,7 +9,7 @@
   "properties": {
     "intent": {
       "enum": ["single", "spec", "correctness"],
-      "description": "single = one reviewer covering every lens; spec and correctness = the two-reviewer risky-path panel, where correctness runs on a non-Anthropic vendor."
+      "description": "single = one reviewer covering every lens; spec and correctness = the two-reviewer risky-path panel, where no reviewer runs on the author's vendor unless the verdict records 'no second vendor' in not_checked."
     },
     "head_sha": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
     "verdict": {

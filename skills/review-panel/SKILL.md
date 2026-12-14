@@ -38,8 +38,10 @@ changes are written by Claude agents). Routing and evidence are in `docs/model-r
     Anything built that the spec doesn't ask for? On a Claude-authored change it is
     Gemini 4 Neon (Antigravity, Gemini Enterprise) when it has quota; otherwise a
     fresh-context Claude reviewer with an adversarial brief ("find what the first
-    review missed"). On a change written by another vendor it is a Claude reviewer
-    from a different vendor than reviewer 1 where one is available.
+    review missed"). On a change written by another vendor it is a third vendor,
+    neither the author's nor Claude (Neon on a Codex-authored change, Astra on a
+    Gemini-authored one); with no third vendor, a second fresh-context Claude
+    reviewer with an adversarial brief.
   - Slower than a single pass (about 10 min). Models find fewer bugs in their own
     vendor's code ([model inversion](https://www.greptile.com/blog/model-inversion));
     the D4 metric in
@@ -75,8 +77,9 @@ A reviewer's provider at its limit (Codex, Antigravity or Claude): never wait fo
 Move at once to the next reviewer that is not the author's vendor, per
 `docs/model-routing.md`. If only the author's vendor is left (for example Claude on a
 Claude-authored change), run an adversarial fresh-context reviewer ("find what the
-first review missed") and keep "no second vendor" in the verdict's `not_checked`,
-plus the "Limits hit" inbox line. Never wait more than 10 minutes on a quota.
+first review missed") and keep "no second vendor" in the verdict's `not_checked`.
+Every switch gets a "Limits hit" inbox line. Without Astra on a Claude-authored panel,
+Neon takes reviewer 1 and an adversarial Claude takes reviewer 2. Never wait more than 10 minutes on a quota.
 
 ## Output contract
 
@@ -93,11 +96,15 @@ with `evidence` and `proof_level`, and `not_checked`.
 - A finding that already reproduces on the base branch is demoted: it does not
   block. File it as a follow-up issue and add one line to the merged list per
   demotion, with the base-branch evidence (file:line or command + output there).
-  Check this for every `block`/`fix` finding, most of all Astra's.
+  Check this for every `block`/`fix` finding, most of all Astra's. Exception: a
+  finding that is what the PR's issue asks to fix stays an unmet criterion.
 - You are the lead: merge duplicates (findings two reviewers raised independently go
   first), drop nits, and bucket the rest as act on / consider / noted / dismissed,
   one-line reason each.
-- A new commit voids every verdict. Re-run only the reviewers whose area the fix touched.
+- A new commit voids every verdict. Re-run only the reviewers whose area the fix touched,
+  but the current head must always have a passing verdict from a reviewer that is not the
+  author's vendor: if the re-run left only author-vendor verdicts, re-run that reviewer too
+  (or record "no second vendor" in `not_checked` when none is available).
 - At most two fix rounds. What is left after that goes to the inbox (blockers) or
   a follow-up issue (the rest). Never a third loop.
 - This skill never applies fixes, posts comments or merges; it returns the list.
