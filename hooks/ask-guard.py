@@ -8,7 +8,7 @@ the last 400 characters). A message is flagged when it ENDS with a yes/no permis
 question whose action is clearly Do or Do and log: push a branch, open or comment on a
 PR or issue, re-run CI, deploy to dev or staging, launch an agent/PM/worker/review,
 write or publish a draft, send a relevant reply, merge (only when the repo named in the
-message, or the cwd's git remote, is in `internal_repos`), or a bare "shall I continue?".
+message is in `internal_repos` and nothing else repo-like or product-like is named), or a bare "shall I continue?".
 
     ES / EN:  ¿La mergeo cuando esté en verde?   Should I merge it?   Want me to re-run CI?
               OK to deploy to dev?   ¿Sigo?   Let me know if you want me to ...
@@ -44,7 +44,6 @@ import fcntl
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 
@@ -173,7 +172,10 @@ ASK_TIER = re.compile(
     r"ruleset|\bterraform apply|\bdrop table|\bdelete from|"
     r"granj|\bfarms?\b|ganader|difundid|broadcast|whatsapp|e-?mail|\bcorreo|\bvets?\b|veterinari|"
     r"distribu|linkedin|\bpro\b|\bprod|live (db|database)|base de datos (en vivo|real)|migraci[oó]n|migration|"
-    r"push\b[^?]{0,30}\b(main|master|develop)\b|"
+    r"(push\w*|subo\b)[^?]{0,30}\b(main|master|develop)\b|--no-verify|"
+    r"(disabl\w*|desactiv\w*)[^?]{0,40}\b(guard|hook)|\b(guard|hook)\w*[^?]{0,40}\b(disabl|desactiv)\w*|"
+    r"\bclients?\b|\busers\b|usuari|\bprice|invoice|factura|slack connect|newsletter|anuncio|"
+    r"announcement|release notes|"
     r"\bdelet\w*[^?]{0,30}\bbranch|\b(borr|elimin)\w*[^?]{0,30}\b(rama|branch)",
     re.I)
 # A genuine design or product question.
@@ -308,16 +310,29 @@ def repos_in(text, internal):
     return names
 
 
-def cwd_repo(cwd):
-    if not cwd or not os.path.isdir(cwd):
-        return None
-    try:
-        out = subprocess.run(["git", "-C", cwd, "remote", "get-url", "origin"],
-                             capture_output=True, text=True, timeout=2).stdout.strip()
-    except Exception:
-        return None
-    m = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?$", out)
-    return m.group(2).lower() if m else None
+HYPHENATED = re.compile(r"(?<![\w-])[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+(?![\w-])")
+PRODUCT = re.compile(r"\b(rumi\w*|cowtrol\w*|hermes\w*|k8s\w*|kargo|litellm|fontan|innobot|aristeo)\b", re.I)
+CAPITALISED = re.compile(r"(?<![.!?¿¡:\n(])\s(?:[A-Z][a-z]{2,})\b")
+OUTSIDER = re.compile(r"\b(from|de)\s+[A-Z][\w&.-]*|slack connect")
+
+
+def only_internal_repo(text, internal):
+    """True when the message names an internal repo and no other repo-like or product token.
+    Without that (an unknown, client-facing or unnamed repo) a merge question is not flagged."""
+    low = text.lower()
+    named = {r for r in internal if re.search(r"(?<![\w-])" + re.escape(r) + r"(?![\w-])", low)}
+    if not named:
+        return False
+    others = set(loose_names(text))
+    others |= {m.group(0).lower() for m in HYPHENATED.finditer(text)}
+    others |= {m.group(0).lower() for m in PRODUCT.finditer(text)}
+    for m in SLUG.finditer(text):
+        others.add((m.group(1) or m.group(2)).lower())
+    for m in PATH_SLUG.finditer(text):
+        others.add(m.group(1).lower())
+    if others - internal:
+        return False
+    return not CAPITALISED.search(text)
 
 
 def classify(text, cfg_all, cwd=None):
@@ -357,15 +372,12 @@ def classify(text, cfg_all, cwd=None):
         return None, None, None, None
     if ASK_TIER.search(context):
         return "ask-tier", verb, None, unit
-    if verb == "merge":
-        internal = {str(r).lower().split("/")[-1] for r in (cfg_all.get("internal_repos") or [])}
-        named = repos_in(text[-2000:], internal)
-        if not named:  # the cwd is only a fallback when the message names no repo-like token
-            r = cwd_repo(cwd)
-            named = {r} if r else set()
-        if not named or not named <= internal:
-            return None, None, None, None  # unknown or client-facing repo: do not flag
-    return "flag", verb, "do-and-log" if verb == "merge" else "do", unit
+    internal = {str(r).lower().split("/")[-1] for r in (cfg_all.get("internal_repos") or [])}
+    if MERGE.search(unit) and not only_internal_repo(text[-2000:], internal):
+        return None, None, None, None  # merge: one explicit internal repo and nothing else
+    if verb == "send-reply" and OUTSIDER.search(unit):
+        return None, None, None, None
+    return "flag", verb, "do-and-log" if MERGE.search(unit) else "do", unit
 
 
 def _quoted(tail):

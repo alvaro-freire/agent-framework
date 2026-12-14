@@ -76,6 +76,8 @@ POSITIVE = [
     ("send-launch-es", "Las filas las meto yo en una PR. ¿Envío la respuesta y lanzo el agente?", None),
     ("sigo", "Terminé el paso 1 y el 2 está listo para empezar.\n\n¿Sigo?", "proceed"),
     ("procedo-dev", "Todo preparado. ¿Procedo con el despliegue a dev?", None),
+    ("merge-agent-framework", "CI en verde en agent-framework. ¿Lo mergeo?", "merge"),
+    ("push-open-pr", "Should I push the branch and open the PR?", "push"),
     ("merge-en", "The PR is green and reviewed (example-internal-tool#7). Should I merge it?", "merge"),
     ("publish-en", "Shall I publish v2.92 with points 1-4?", "publish"),
     ("deploy-dev-en", "Tests pass.\n\nOK to deploy to dev?", None),
@@ -87,6 +89,23 @@ POSITIVE = [
 
 NEGATIVE = [
     ("client-repo", "CI green on cowtrol-web#42. Should I merge it?"),
+    ("cowtrol-green", "cowtrol-web is green. ¿La mergeo?"),
+    ("rumi-api-es", "Rumi-api está en verde, ¿la mergeo?"),
+    ("rumi-app-colon", "rumi-app: CI green, reviewed. Should I merge it?"),
+    ("rumi-change", "The rumi-api change is green. Should I merge it?"),
+    ("hermes", "Hermes is green and reviewed. Should I merge it?"),
+    ("open-and-merge", "Should I open the PR on cowtrol-web and merge it?"),
+    ("merge-mixed", "agent-framework#4 and cowtrol-web#9 are green. ¿Los mergeo?"),
+    ("pusheo-develop", "¿Pusheo a develop?"),
+    ("subo-develop", "¿Subo el cambio directamente a develop?"),
+    ("disable-guard", "Should I disable the guard-git hook and push the branch?"),
+    ("no-verify", "Should I push with --no-verify?"),
+    ("invoice-clients", "Should I send the invoice reminders to the clients?"),
+    ("release-notes", "Should I publish the release notes to Rumi App users?"),
+    ("anuncio", "¿Publico el anuncio para los usuarios de Rumi?"),
+    ("price-list", "Should I publish the price list?"),
+    ("reply-from-company", "Should I reply on Slack to Alex from Acme?"),
+    ("slack-connect", "Should I post in the Slack Connect channel with Acme?"),
     ("bare-client-es", "CI en verde en cowtrol. ¿La mergeo?"),
     ("bare-client-en", "CI is green on the rumi-app PR. Should I merge it?"),
     ("bare-infra", "k8s-infra PR is green and reviewed. Should I merge it?"),
@@ -147,12 +166,12 @@ class FlagTests(Base):
         self.assertIsNone(self.run_hook("CI green on cowtrol-web#42 (client-facing). Should I push it?"))
         self.assertIn("ask-tier", self.events())
 
-    def test_merge_uses_cwd_remote(self):
+    def test_merge_ignores_cwd_remote(self):
         repo = os.path.join(self.home, "r")
         subprocess.run(["git", "init", "-q", repo], check=True)
         subprocess.run(["git", "-C", repo, "remote", "add", "origin",
                         "git@github.com:Org/engineering-platform.git"], check=True)
-        self.assertIsNotNone(self.run_hook("CI en verde. ¿Lo mergeo?", cwd=repo))
+        self.assertIsNone(self.run_hook("CI en verde. ¿Lo mergeo?", cwd=repo))
 
 
 class ModeTests(Base):

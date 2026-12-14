@@ -336,7 +336,7 @@ echo '{"tool_name":"Bash","tool_input":{"command":"git add -A"},"cwd":"'"$PWD"'"
 a message that ENDS with a yes/no permission question about work the autonomy policy allows ("¿La
 mergeo?", "Should I merge it?", "OK to deploy to dev?", "Want me to re-run CI?", "¿Sigo?"), or that asks
 to be told when a PR is merged. Merge questions count only for repos in `internal_repos` (named in the
-message, else the cwd's git remote). Ask-tier or Never-tier context (client-facing repo, prod,
+message, and nothing else repo-like or product-like is named). Ask-tier or Never-tier context (client-facing repo, prod,
 customers, pay, spend, admin bypass, force-push, secrets), design questions with options, questions
 mid-report, statements of intent and quotes or code blocks are never flagged. Until
 `guards.ask_guard.enforce_from` (default 2026-12-21) it only logs `ask-would-block` (fields `tier`,
