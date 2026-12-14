@@ -27,13 +27,15 @@ Metrics: bare approvals; "what is left for me" questions; "X replied" relays;
 reads from sessions above 200k context per turn; subagents inheriting the top
 model; uses of each of your skills.
 
+KEY METRICS prints every line as `raw -> filtered` (old filter -> new human-prompt filter in
+`filters.py`) plus how many prompts each rule dropped. Compare the *filtered* value to the baseline.
 Report each line as baseline → now with ↑/↓. Then name the two biggest
 remaining gaps. Do not re-list what improved.
 
 ## 3. Qualitative pass (only if a metric did not move)
 
-Split the human prompts into ~3 chunks (`### ` blocks of `prompts.txt`, dropping
-`<bash-…>`, `<task-notification>` and `<teammate-message>` blocks). Give each chunk
+Split the human prompts into ~3 chunks (`### ` blocks of `prompts.txt`, which already
+holds only filtered human prompts; `dropped.txt` lists the rest with the rule that dropped them). Give each chunk
 to a subagent on the small tier. Ask for: repeated workflows, corrections, relay
 toil, cost smells and quality smells, each with short quotes and session prefixes,
 in at most ~600 words.

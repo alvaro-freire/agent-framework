@@ -1,11 +1,14 @@
 """Summarise the last 14 days of local Claude Code transcripts.
 
 Usage: python3 extract.py <out_dir>
-Writes prompts.txt and sessions.json to <out_dir> and prints metrics ending in a
+Writes prompts.txt (filtered human prompts only), dropped.txt (the rest, with the rule)
+and sessions.json to <out_dir> and prints metrics ending in a
 KEY METRICS block. Reads ~/.claude/projects/**/*.jsonl; prints no raw transcript.
 The prompt regexes match English and Spanish phrasings; adapt them to yours.
 """
 import json, os, sys, time, glob, collections, re
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import filters
 
 ROOT = os.path.expanduser('~/.claude/projects')
 OUT = sys.argv[1]
@@ -13,6 +16,7 @@ cut = time.time() - 14*86400
 
 sessions = []
 prompts_out = open(os.path.join(OUT, 'prompts.txt'), 'w')
+cand = []  # every prompt the old filter would have kept: (proj, ts, file, entry, txt, child)
 tool_tot = collections.Counter()
 skill_tot = collections.Counter()
 model_tok = collections.defaultdict(lambda: collections.Counter())
@@ -36,10 +40,11 @@ for f in files:
     is_sub = '/subagents/' in f
     proj = re.sub(r'^-(Users|home)-[^-]+-', '', f[len(ROOT)+1:].split('/')[0])
     s = dict(file=f, proj=proj, sub=is_sub, prompts=0, interrupts=0, rejects=0, compacts=0,
-             tools=collections.Counter(), tok=collections.Counter(), models=collections.Counter(),
+             skills=collections.Counter(), tools=collections.Counter(), tok=collections.Counter(), models=collections.Counter(),
              first=None, last=None, errors=0, title=None, mode=collections.Counter(), cost=None,
              entrypoint=None, prompt_chars=0)
     seen_msg = set()
+    file_prompts = []
     try:
         for line in open(f):
             try:
@@ -92,9 +97,7 @@ for f in files:
                         prompts_out.write(f"### {proj} | {ts} | CMD {cm.group(1)} {re.search(r'<command-args>(.*?)</command-args>', txt, re.S).group(1)[:300] if '<command-args>' in txt else ''}\n")
                     continue
                 if txt.strip() and not is_sub:
-                    s['prompts'] += 1
-                    s['prompt_chars'] += len(txt)
-                    prompts_out.write(f"### {proj} | {ts} | {os.path.basename(f)[:8]}\n{txt[:1200]}\n")
+                    file_prompts.append((ts, d, txt))
             if t == 'assistant':
                 m = d.get('message', {})
                 mid = m.get('id')
@@ -117,6 +120,7 @@ for f in files:
                             mcp_tot['__'.join(n.split('__')[:2])] += 1
                         if n == 'Skill':
                             skill_tot[inp.get('skill')] += 1
+                            s['skills'][inp.get('skill')] += 1
                         if n in ('Agent', 'Task'):
                             agent_types[inp.get('subagent_type', 'default')] += 1
                             agent_models[inp.get('model', 'inherit')] += 1
@@ -130,8 +134,26 @@ for f in files:
                                 bash_first[k] += 1
     except Exception as e:
         print('ERR', f, e)
+    first = file_prompts[0] if file_prompts else None
+    child = bool(first) and filters.child_session(first[1], first[2])
+    s['child'] = child
+    for ts, d, txt in file_prompts:
+        rule = filters.drop_rule(d, txt, child)
+        cand.append((proj, ts, os.path.basename(f)[:8], txt, rule))
+        if rule is None:
+            s['prompts'] += 1
+            s['prompt_chars'] += len(txt)
     sessions.append(s)
 
+dropped = collections.Counter()
+dropped_out = open(os.path.join(OUT, 'dropped.txt'), 'w')
+for proj_, ts_, sid_, txt_, rule_ in cand:
+    if rule_ is None:
+        prompts_out.write(f"### {proj_} | {ts_} | {sid_}\n{txt_[:1200]}\n")
+    else:
+        dropped[rule_] += 1
+        dropped_out.write(f"### {rule_} | {proj_} | {ts_} | {sid_}\n{txt_[:300]}\n")
+dropped_out.close()
 prompts_out.close()
 
 def fmt(n):
@@ -187,31 +209,31 @@ for s in sorted(main, key=lambda s: -s['tok']['cache_read_input_tokens'])[:25]:
 json.dump([{k: (dict(v) if isinstance(v, collections.Counter) else v) for k, v in s.items()} for s in sessions], open(os.path.join(OUT, 'sessions.json'), 'w'), default=str)
 
 # ---- KEY METRICS (compare with your baseline file; see SKILL.md) ----
-import re as _re
-_hum = []
-for _b in open(os.path.join(OUT, 'prompts.txt')).read().split('\n### '):
-    _h, _, _body = _b.partition('\n')
-    if _body.lstrip().startswith('<') or '| CMD' in _h:
-        continue
-    _hum.append(_body.strip().lower())
-_bash_in = open(os.path.join(OUT, 'prompts.txt')).read().count('<bash-input>')
-_appr = sum(1 for t in _hum if len(t) < 30 and _re.fullmatch(r"(ok|si|sí|yes|go|dale|push|listo|merged)[ ,.!a-zá-ú]*", t))
-_pend = sum(1 for t in _hum if _re.search(r"falta (algo|exactamente)|por mi parte|puedo cerrar|what.?s (left|missing)|can i close", t))
-_relay = sum(1 for t in _hum if _re.search(r"contest[oó]|me dice|me pregunta|ya respondi", t))
-_opened = sum(1 for t in _hum if _re.search(r"\babiert[ao]s?\b|sesi[oó]n abierta", t))
-_admin = sum(1 for t in _hum if 'admin' in t and ('bypass' in t or 'merge' in t))
+# Each line prints `raw -> filtered`: raw = the old filter (every non-meta prompt of a main
+# transcript, minus text starting with "<", 1200-char truncation, loose admin match); filtered = the new
+# filter (filters.py). Prompts dropped per rule are printed below the block.
+def _old_texts():
+    return [t[:1200] for _, _, _, t, _ in cand if not t.lstrip().startswith('<')]
+def _new_texts():
+    return [t for _, _, _, t, r in cand if r is None]
+_o, _n = filters.metrics(_old_texts()), filters.metrics(_new_texts())
+_o['admin-bypass requests'] = sum(1 for t in _old_texts() if filters.old_admin(t))
+_n['admin-bypass requests'] = sum(1 for t in _new_texts() if filters.is_admin_request(t))
+_o['! commands'] = sum(t.count('<bash-input>') for _, _, _, t, _ in cand)
+_n['! commands'] = sum(t.count('<bash-input>') for _, _, _, t, r in cand if r in (None, 'harness'))
 _tot = sum(sum(s['tok'].values()) for s in sessions) or 1
 _cr = sum(s['tok']['cache_read_input_tokens'] for s in sessions) or 1
 _big = sum(s['tok']['cache_read_input_tokens'] for s in main
            if sum(s['models'].values()) > 20 and s['tok']['cache_read_input_tokens'] / sum(s['models'].values()) > 2e5)
-print('\nKEY METRICS')
-print(f"  human prompts            {len(_hum)}")
-print(f"  bare approvals           {_appr}")
-print(f"  'what is left for me'    {_pend}")
-print(f"  'X replied' relays       {_relay}")
-print(f"  'session opened' notices {_opened}")
-print(f"  admin-bypass requests    {_admin}")
-print(f"  ! commands               {_bash_in}")
-print(f"  share of cache reads from sessions >200k ctx/turn  {_big/_cr:.0%}")
-print(f"  subagent models          {dict(agent_models)}")
-print(f"  skills                   {dict(skill_tot)}")
+print('\nKEY METRICS  (raw -> filtered)')
+for _k in ('human prompts', 'bare approvals', "'what is left for me'", "'X replied' relays",
+           "'session opened' notices", 'admin-bypass requests', '! commands'):
+    print(f"  {_k:25}  {_o[_k]} -> {_n[_k]}")
+print(f"  share of cache reads from sessions >200k ctx/turn  {_big/_cr:.0%} -> {_big/_cr:.0%} (not prompt-based)")
+print(f"  subagent models          {dict(agent_models)} -> same (not prompt-based)")
+_fs = collections.Counter()
+for _s in main:
+    if not _s['child']:
+        _fs.update(_s['skills'])
+print(f"  skills                   {dict(skill_tot)} -> {dict(_fs)} (excl. child sessions)")
+print(f"  prompts dropped by rule  {dict(dropped.most_common())}")
