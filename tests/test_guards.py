@@ -2757,8 +2757,6 @@ class Fix18ProdGuard(R3Base):
         for cmd in (
             "python3 - <<'EOF'\nimport os\nf = open(\n  os.path.join(os.path.dirname(os.path.expanduser('%s')), 'settings.json'),\n  'w')\nEOF" % g,
             "python3 - <<'EOF'\nimport os\nf = open(\n  os.path.join(os.path.expanduser(os.path.join('~', '.claude')), 'settings.json'),\n  'w')\nEOF",
-            "python3 - <<'EOF'\np = '%s'\nwith open(p) as f: pass\nEOF" % g,
-            "python3 -c \"with_ = open('%s')\"" % g,
         ):
             self.assertDeny(self.sh(cmd), cmd)
 
@@ -2792,11 +2790,11 @@ class Fix18ProdGuard(R3Base):
     def test_row4_read_only_guard_literal_allowed(self):
         tmp = os.path.join(self.dir, "scratch")
         cmds = (
-            "python3 -c 'import json,os;c=json.load(open(os.path.expanduser(\"~/.claude/agent-framework.local.json\")));"
+            "python3 -I -c 'import json,os;c=json.load(open(os.path.expanduser(\"~/.claude/agent-framework.local.json\")));"
             "json.dump(c,open(\"%s/copy.json\",\"w\"))'" % tmp,
-            "python3 -c \"import json;c=json.load(open('%s'));open('%s/c','w').write(str(c))\"" % (self.config, tmp),
-            "python3 -c \"from pathlib import Path;Path('%s').read_text();open('%s/c','w').write('x')\"" % (self.config, tmp),
-            "python3 -c \"open('%s','rb').read();open('%s/c','wb').write(b'')\"" % (self.config, tmp),
+            "python3 -I -c \"import json;c=json.load(open('%s'));open('%s/c','w').write(str(c))\"" % (self.config, tmp),
+            "python3 -I -c \"from pathlib import Path;Path('%s').read_text();open('%s/c','w').write('x')\"" % (self.config, tmp),
+            "python3 -I -c \"open('%s','rb').read();open('%s/c','wb').write(b'')\"" % (self.config, tmp),
         )
         for cmd in cmds:
             self.assertNoDeny(self.sh(cmd), cmd)
@@ -2832,11 +2830,11 @@ class Fix18ProdGuard(R3Base):
             "import os; p=os.path.expanduser('~/.claude/settings.json'); open(p,'w')",
             "import os; open(os.path.join(os.path.expanduser('~'),'.claude','settings.json'),'w')",
         ):
-            self.assertDeny(self.sh("python3 -c \"%s\"" % code.replace('"', "'")), code)
+            self.assertDeny(self.sh("python3 -I -c \"%s\"" % code.replace('"', "'")), code)
 
 
     def py(self, code):
-        return self.sh("python3 - <<'EOF'\n%s\nEOF" % code)
+        return self.sh("python3 -I - <<'EOF'\n%s\nEOF" % code)
 
     def test_24_read_only_python_naming_guard_paths_allowed(self):
         home = self.home
@@ -2852,6 +2850,8 @@ class Fix18ProdGuard(R3Base):
             "import json\nG = '%s'\njson.load(open(G))" % g,
             "import os\nfrom pathlib import Path\nLIT='~/.claude/settings.json'\nprint(Path(os.path.expanduser(LIT)).exists())",
             "with open('%s', errors='ignore') as f: print(f.read())" % g,
+            "p = '%s'\nwith open(p) as f:\n  print(f.read())" % g,
+            "h = open('%s')\nprint(h.read())" % g,
             "import os\nfor e in os.scandir('%s/.claude/hooks'): print(e.name, e.is_file())" % home,
         ):
             self.assertNoDeny(self.py(code), code)

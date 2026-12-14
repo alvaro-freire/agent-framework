@@ -1,4 +1,4 @@
-"""director-guard: `python3 -` / `python3 -c` is free only when pysafe proves it safe."""
+"""director-guard: `python3 -I -` / `python3 -I -c` is free only when pysafe proves it safe."""
 
 import os
 import sys
@@ -15,7 +15,7 @@ MEM = os.path.join(dg.CLAUDE, "projects", "p", "memory", "MEMORY.md")
 
 
 def heredoc(code):
-    return "python3 - <<'EOF'\n%s\nEOF" % code
+    return "python3 -I - <<'EOF'\n%s\nEOF" % code
 
 
 def kind(cmd, cwd="/repo"):
@@ -47,8 +47,8 @@ class FreePython(unittest.TestCase):
         self.free(heredoc("from pathlib import Path\nPath('~/.claude/inbox/x.md').expanduser().write_text('x')"))
 
     def test_dash_c(self):
-        self.free("python3 -c \"print(open('%s').read())\"" % INBOX)
-        self.free("python -c 'import json; print(json.dumps({}))'")
+        self.free("python3 -I -c \"print(open('%s').read())\"" % INBOX)
+        self.free("python -I -c 'import json; print(json.dumps({}))'")
 
     def test_json_datetime(self):
         self.free(heredoc(
@@ -83,7 +83,7 @@ class FreePython(unittest.TestCase):
 
     def test_argv_and_unresolvable(self):
         self.own(heredoc("import sys\nopen(sys.argv[1]).read()"))
-        self.own("python3 -c \"import sys; open(sys.argv[1])\" %s" % INBOX)
+        self.own("python3 -I -c \"import sys; open(sys.argv[1])\" %s" % INBOX)
         self.own(heredoc("open('x.md').read()"))                       # relative
         self.own(heredoc("import os\nopen(os.environ['P']).read()"))
         self.own(heredoc("p = input()\nopen(p).read()"))
@@ -107,20 +107,20 @@ class FreePython(unittest.TestCase):
     def test_other_invocations_stay_own(self):
         self.own("python3 script.py")
         self.own("python3 -m json.tool %s" % INBOX)
-        self.own("python3 - %s <<'EOF'\nprint(1)\nEOF" % INBOX)
-        self.own("python3 -c 'print(1)' arg")
-        self.own("echo 'print(1)' | python3 -")
-        self.own("env python3 -c 'print(1)'")
-        self.own("/tmp/x/python3 -c 'print(1)'")
-        self.own("python3 -")                                         # no script
+        self.own("python3 -I - %s <<'EOF'\nprint(1)\nEOF" % INBOX)
+        self.own("python3 -I -c 'print(1)' arg")
+        self.own("echo 'print(1)' | python3 -I -")
+        self.own("env python3 -I -c 'print(1)'")
+        self.own("/tmp/x/python3 -I -c 'print(1)'")
+        self.own("python3 -I -")                                         # no script
 
     def test_shell_expansion_stays_own(self):
-        self.own("python3 - <<EOF\nopen('%s/$X').read()\nEOF" % os.path.dirname(INBOX))
-        self.own("python3 - <<EOF\nprint('`id`')\nEOF")
-        self.own("python3 -c \"print('$(id)')\"")
+        self.own("python3 -I - <<EOF\nopen('%s/$X').read()\nEOF" % os.path.dirname(INBOX))
+        self.own("python3 -I - <<EOF\nprint('`id`')\nEOF")
+        self.own("python3 -I -c \"print('$(id)')\"")
 
     def test_redirects_and_chains_still_checked(self):
-        self.own(heredoc("print(1)") .replace("python3 -", "python3 - > /repo/out.txt"))
+        self.own(heredoc("print(1)") .replace("python3 -I -", "python3 -I - > /repo/out.txt"))
         self.own(heredoc("print(1)") + "\nkubectl get pods")
         self.free(heredoc("print(1)") + "\nls")
 
@@ -157,7 +157,9 @@ class FreePython(unittest.TestCase):
         self.free("cd /repo && python3 -I -c 'import json'")
         self.free("python3 -I -c 'import json'")
         self.free("python3 -I - <<'EOF'\nimport json\nEOF")
-        self.free("python3 -c 'import json'")
+        self.own("python3 -c 'import json'")
+        self.own("python3 - <<'EOF'\nimport json\nEOF")
+        self.own("python3 -c 'print(1)'")  # no -I: the cwd may be a carried one with a planted json.py
 
     def test_deny_message_points_to_edit_write(self):
         self.assertIn("Edit/Write", dg.DENY_MSG)

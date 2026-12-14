@@ -587,18 +587,21 @@ READ_ONLY_OPEN = re.compile(
 MODE_LIT = re.compile(r"^[rwxa][+bt]*$")
 
 
-def code_touches_guard(code, cwd, python=False):
+def code_touches_guard(code, cwd, python=False, plain_python=False):
     """True when program text names a guard path in a string literal, anywhere
     except a read consumed on the spot: a whole path (`'~/.claude/settings.json'`),
     `.claude` plus a guard file name as separate parts (`join(home, '.claude',
     'settings.json')`), or, when the code writes at all, a bare name that lands
     in a guard cwd (`open('settings.json', 'w')` from ~/.claude). For python, a
-    script that pysafe.read_only() proves writes nothing is allowed to name them."""
+    script that pysafe.read_only() proves writes nothing is allowed to name them,
+    but only under `python3 -I` (`python=True`); a plain python interpreter
+    (`plain_python=True`) gets neither that proof nor the on-the-spot read exemption."""
     if python and _pysafe is not None and _pysafe.read_only(code):
         return False  # a script that cannot write at all cannot write a guard file
     code = re.sub(r"'''.*?'''|\"\"\".*?\"\"\"", "", code, flags=re.S)  # text blocks, not paths
     writes = bool(WRITE_CODE.search(code))
-    code = READ_ONLY_OPEN.sub("", code)
+    if not plain_python:  # without -I a planted stdlib module runs first: no on-the-spot read exemption
+        code = READ_ONLY_OPEN.sub("", code)
     lits = [a or b for a, b in re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", code)]
     lits = [x for x in lits if x and not re.search(r"\s", x)]
     for x in lits:
@@ -608,6 +611,29 @@ def code_touches_guard(code, cwd, python=False):
                 shellparse.resolve(x, cwd)):
             return True
     return any(x.strip("/").lower() == ".claude" for x in lits) and any(GUARD_PARTS.match(x) for x in lits)
+
+
+def isolated_python(name, args):
+    """True when a python interpreter call carries `-I` among the flags before
+    the program (`-I -c CODE`, `-I -`, `-I script`, `-Ic CODE`). Only then does
+    `read_only()` prove the whole run: without `-I` the cwd is on sys.path and a
+    planted `json.py` runs unproven. `-W`/`-X`/`-c`/`-m` end the cluster (the
+    rest is their value)."""
+    if not os.path.basename(name).startswith("python"):
+        return False
+    for a in args:
+        if a == "-" or not a.startswith("-"):
+            return False
+        if a.startswith("--"):
+            continue
+        for ch in a[1:]:
+            if ch == "I":
+                return True
+            if ch in "cmWX":
+                break
+        if any(ch in "cm" for ch in a[1:]):
+            return False  # the program starts here and no -I came first
+    return False
 
 
 def interp_path_args(name, args, code, cwd, vflags=None):
@@ -820,7 +846,9 @@ def self_reason(c, cwd, mention):
         return None
     if name in shellparse.INTERPRETERS or name in ("awk", "gawk"):
         code = code_of(c) or ""
-        if code and code_touches_guard(code, cwd, python=os.path.basename(name).startswith("python")):
+        if code and code_touches_guard(code, cwd, python=isolated_python(name, args),
+                                                   plain_python=os.path.basename(name).startswith("python")
+                                                   and not isolated_python(name, args)):
             return name + " code writing a guard file"
         script_args = interp_path_args(name, args, code, cwd)
         if any(relates(p) for p in script_args):
@@ -933,7 +961,10 @@ def project_settings_bash(c, cwd, raw, upstream=()):
         targets += [shellparse.resolve(a[3:], cwd) for a in args if a.startswith("of=")]
     if c.name in shellparse.INTERPRETERS:
         code = code_of(c) or ""
-        if WRITE_CODE.search(code):
+        writes = (not _pysafe.read_only(code)) if (
+            _pysafe is not None and os.path.basename(c.name).startswith("python")) \
+            else bool(WRITE_CODE.search(code))
+        if writes:
             targets += interp_path_args(c.name, args, code, cwd)
             for lit in re.findall(r"['\"]([^'\"\s]*\.claude/settings[^'\"/\s]*\.json)['\"]", code):
                 targets.append(shellparse.resolve(lit, cwd))

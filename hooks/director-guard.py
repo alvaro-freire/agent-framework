@@ -29,10 +29,10 @@ Every tool call in a director session is one of three kinds:
               except preview/device; ToolSearch, Skill, TodoWrite,
               AskUserQuestion, waits. Every tool with a `command` (Bash,
               Monitor, PowerShell) is classified like Bash; ~/.claude/bin
-              scripts are not free, except ~/.claude/bin/slack-wait.sh. `python3 -` / `python3 -c`
+              scripts are not free, except ~/.claude/bin/slack-wait.sh. `python3 -I -` / `python3 -I -c`
               is free only when lib/pysafe.py proves the script safe (stdlib allowlist, no exec/eval/
               subprocess/os.system/removal, every open()/Path() path a literal that is a free path;
-              sys.argv and relative paths are unresolvable, so own; `python3 -I` is the safe form: plain python3 is own after a cd or an env assignment). A Bash line is free only when every
+              sys.argv and relative paths are unresolvable, so own; `-I` is required: plain `python3 -c`/`-` puts the cwd on sys.path, so it is own work). A Bash line is free only when every
               command in it is: the cwd never makes a command free, and a pipe
               filter must be on an allowlist (never awk with system/|/getline,
               sed with e/w, or xargs).
@@ -404,20 +404,18 @@ def file_args(c):
 LOOP_CONTROL = {":", "break", "continue"}
 
 
-def python_source(c, moved=False):
-    """The script of `python3 - <<EOF` or `python3 -c CODE`, or None for any
-    other way to run python (a file, a module, extra args, a pipe, an env
-    assignment). Plain `python3 -`/`-c` put the cwd first on sys.path (a planted
-    json.py would run), so they are free only when no cd/pushd/popd or
-    assignment came before; `python3 -I` ignores cwd and PYTHON* and is the
-    safe form."""
+def python_source(c):
+    """The script of `python3 -I - <<EOF` or `python3 -I -c CODE`, or None for
+    any other way to run python (a file, a module, extra args, a pipe, an env
+    assignment, or no -I). Plain `python3 -c`/`-` put the cwd first on sys.path
+    (a planted json.py would run, and the cwd may be carried over from an earlier
+    Bash call), so `-I`, which ignores cwd and PYTHON*, is the only free form."""
     if c.via or c.piped_in or c.assigns:
         return None
     argv = c.argv[1:]
-    if argv[:1] == ["-I"]:
-        argv = argv[1:]
-    elif moved:
+    if argv[:1] != ["-I"]:
         return None
+    argv = argv[1:]
     if argv == ["-"]:
         body = c.heredoc()
         return body if isinstance(body, str) else None
@@ -426,19 +424,19 @@ def python_source(c, moved=False):
     return None
 
 
-def free_python(c, moved=False):
+def free_python(c):
     """An interpreter is free only when pysafe proves the script touches free
     files alone. `$` or a backtick anywhere could be shell expansion (the
     heredoc may be unquoted), so those stay own work."""
     if pysafe is None:
         return False
-    src = python_source(c, moved)
+    src = python_source(c)
     if src is None or "$" in src or "`" in src:
         return False
     return pysafe.safe(src, free_path)
 
 
-def free_command(c, cwd, moved=False):
+def free_command(c, cwd):
     """True when one simple command is bookkeeping."""
     for op, _fd, t in c.redirects:
         if op in ("<<", "<<-", "<<<"):
@@ -457,7 +455,7 @@ def free_command(c, cwd, moved=False):
     if c.name in LOOP_CONTROL and len(c.argv) <= 2:
         return True  # `while :; do ...; break; done`: control flow, runs nothing
     if c.name in ("python", "python3") and c.argv[0] == c.name:
-        return free_python(c, moved)
+        return free_python(c)
     if c.name not in FREE_FILE_CMDS:
         return False
     program, files = file_args(c)
@@ -482,15 +480,11 @@ def free_bash(command, cwd=None):
         cmds = shellparse.all_commands(command)
     except ValueError:
         return False
-    moved = False  # a cd or an assignment earlier in the line
     for c in cmds:
         if c.argv and c.name == "cd":
             cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
-            moved = True
             continue
-        if c.assigns or (c.argv and c.name in ("pushd", "popd")):
-            moved = True
-        if not free_command(c, cwd, moved):
+        if not free_command(c, cwd):
             return False
     return True
 

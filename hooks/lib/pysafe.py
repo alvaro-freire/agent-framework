@@ -399,7 +399,10 @@ RO_BANNED_NAMES = {
     "locals", "vars", "__dict__", "__builtins__", "__class__", "__getattribute__", "modules",
     "breakpoint", "input", "memoryview", "type", "super", "object", "classmethod",
     "staticmethod", "property",
+    # site builtins: help('os') pulls in pydoc/pager, exit/quit raise or close stdin
+    "help", "copyright", "credits", "license", "exit", "quit",
 }
+RO_VALUE_BUILTINS = {"True", "False", "None", "Ellipsis", "NotImplemented"}
 RO_BUILTIN_CALLS = {
     "print", "len", "sorted", "list", "dict", "set", "tuple", "str", "int", "float", "bool",
     "min", "max", "sum", "any", "all", "enumerate", "zip", "range", "isinstance", "repr",
@@ -477,7 +480,21 @@ class _ReadOnly:
 
     def run(self):
         reserved = set(dir(_builtins))
+        # imports only in the leading run of the module body (a docstring may come
+        # first): an import after another statement, or nested in if/for/try/with,
+        # runs after the interpreter state could have been changed
+        leading = set()
+        body = list(self.tree.body)
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                and isinstance(body[0].value.value, str):
+            body = body[1:]
+        for st in body:
+            if not isinstance(st, (ast.Import, ast.ImportFrom)):
+                break
+            leading.add(st)
         for n in ast.walk(self.tree):
+            if isinstance(n, (ast.Import, ast.ImportFrom)) and n not in leading:
+                _no("import not in the leading run")
             if isinstance(n, RO_BLOCKED_NODES):
                 _no("construct %s" % type(n).__name__)
             if isinstance(n, ast.Import):
@@ -541,12 +558,30 @@ class _ReadOnly:
         if isinstance(n.ctx, ast.Load):
             if i in self.mods and not (isinstance(par, ast.Attribute) and par.value is n):
                 _no("module as a value")
-            if i in ("open",) and not (isinstance(par, ast.Call) and par.func is n):
-                _no("open as a value")
+            callee = isinstance(par, ast.Call) and par.func is n
+            if i == "open":
+                if not callee:
+                    _no("open as a value")
+            elif i in self.mods or i in self.names or i == "Path":
+                pass
+            elif i in dir(_builtins):
+                # a builtin (never locally rebound: rebinding is rejected) is a callee
+                # in RO_BUILTIN_CALLS, or a plain value from the value allowlist
+                # (`defaultdict(list)`, `key=len`, `except ValueError`); `help`,
+                # `exit`... as a value would be called by a library (`re.sub('a', help, 'a')`)
+                if not ((callee and i in RO_BUILTIN_CALLS) or self.builtin_value_ok(i)):
+                    _no("builtin %s" % i)
             if i == "Path" and "Path" in self.names and not (
                     (isinstance(par, ast.Call) and par.func is n)
                     or (isinstance(par, ast.Attribute) and par.value is n and par.attr == "home")):
                 _no("Path as a value")
+
+    @staticmethod
+    def builtin_value_ok(i):
+        if i in RO_VALUE_BUILTINS or (i in RO_BUILTIN_CALLS and i not in ("map", "filter")):
+            return True
+        v = getattr(_builtins, i, None)
+        return isinstance(v, type) and issubclass(v, BaseException)
 
     def check_attr(self, n):
         a = n.attr
@@ -558,10 +593,12 @@ class _ReadOnly:
             return  # check_call classifies it
         q, root = self.chain(n)
         if q is not None and root in self.mods:
-            if q in RO_MODULE_DATA or q in RO_MODULE_PREFIX or q == "sys.stdin":
+            if q in RO_MODULE_DATA or q == "sys.stdin":
                 return
             if isinstance(par, ast.Attribute) and par.value is n:
                 return  # prefix of a longer chain, checked there
+            if q in RO_MODULE_PREFIX:
+                _no("module chain %s used as a value" % q)  # `pp = os.path; pp.sys...`
             _no("module attribute %s" % q)
         if isinstance(par, ast.Attribute) and par.value is n:
             return  # an intermediate attribute: `a.b.c`, the outermost one decides
@@ -630,14 +667,10 @@ class _ReadOnly:
             _no("method %s" % f.attr)
 
     def check_open(self, c):
-        par = self.parent.get(c)
-        if not isinstance(par, (ast.withitem, ast.Attribute, ast.Call, ast.For, ast.comprehension, ast.Expr)):
-            _no("open handle stored in a variable")  # consumed on the spot only (a #19/#20 test)
-        par = self.parent.get(c)
-        if isinstance(par, ast.withitem) and c.args and isinstance(c.args[0], ast.Name):
-            # `with open(p) as f` on a variable path stays denied (a #19/#20 test):
-            # the handle's `.name` is then easy to feed onward in a review
-            _no("with open(variable)")
+        # A handle stored in a variable or bound by `with` adds no write path once
+        # the whole script is proven read-only: the mode below must be a read mode
+        # and no handle method that writes (write, truncate, fileno...) is in
+        # RO_METHODS, nor is any call that could act on `h.name`.
         if not c.args or any(isinstance(a, ast.Starred) for a in c.args) or len(c.args) > 2:
             _no("open arguments")
         if len(c.args) == 2:
