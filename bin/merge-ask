@@ -40,8 +40,8 @@ def main(argv=None):
     if not w.PR_URL.match(a.pr):
         sys.exit("merge-ask: pr must be a full URL like https://github.com/<owner>/<repo>/pull/<n>")
     for name, v in (("thread", a.thread), ("fallback", a.fallback)):
-        if v is not None and (not v or re.search(r"\s|\"", v)):
-            sys.exit("merge-ask: --%s must be one token without spaces or quotes" % name)
+        if v is not None and (not v or v.startswith("-") or re.search(r"\s|\"", v)):
+            sys.exit("merge-ask: --%s must be one token without spaces or quotes, not starting with '-'" % name)
     after = " ".join(a.after.split())
     if not after:
         sys.exit("merge-ask: --after must say what to do after the merge")

@@ -84,7 +84,14 @@ if $launchd; then
     echo "would: render $tpl -> $plist"
   else
     mkdir -p "$agents"
-    sed -e "s|__HOME__|$HOME|g" -e "s|__LABEL__|$label|g" "$tpl" > "$plist"
+    envline=""
+    if [ "$claude" != "$HOME/.claude" ]; then
+      envline="    <key>CLAUDE_HOME</key>
+    <string>$claude</string>
+"
+    fi
+    ENVLINE="$envline" awk '{ if ($0 == "__CLAUDE_HOME_ENV__") printf "%s", ENVIRON["ENVLINE"]; else print }' "$tpl" \
+      | sed -e "s|__CLAUDE__|$claude|g" -e "s|__HOME__|$HOME|g" -e "s|__LABEL__|$label|g" > "$plist"
     echo "wrote  $plist"
   fi
   cmd="launchctl bootstrap gui/$(id -u) $plist"

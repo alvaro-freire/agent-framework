@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Runs bin/merge-watch every 2 minutes. ./install.sh --launchd renders this file into
-     ~/Library/LaunchAgents/ (the HOME and LABEL placeholders are filled in) and prints the launchctl
-     command; it loads nothing unless you add --load. -->
+<!-- Runs bin/merge-watch every 2 minutes. ./install.sh with the launchd option renders this file into
+     ~/Library/LaunchAgents/ (the HOME, CLAUDE (CLAUDE_HOME), LABEL and CLAUDE_HOME_ENV placeholders are filled in;
+     CLAUDE_HOME_ENV is empty unless CLAUDE_HOME differs from $HOME/.claude) and prints the launchctl
+     command; it loads nothing unless you also pass the load option. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -12,7 +13,7 @@
     <string>/usr/bin/env</string>
     <string>python3</string>
     <string>-I</string>
-    <string>__HOME__/.claude/bin/merge-watch</string>
+    <string>__CLAUDE__/bin/merge-watch</string>
   </array>
   <key>StartInterval</key>
   <integer>120</integer>
@@ -22,10 +23,11 @@
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:__HOME__/.t3/bin</string>
+__CLAUDE_HOME_ENV__
   </dict>
   <key>StandardOutPath</key>
-  <string>__HOME__/.claude/merge-watch.launchd.log</string>
+  <string>__CLAUDE__/merge-watch.launchd.log</string>
   <key>StandardErrorPath</key>
-  <string>__HOME__/.claude/merge-watch.launchd.log</string>
+  <string>__CLAUDE__/merge-watch.launchd.log</string>
 </dict>
 </plist>

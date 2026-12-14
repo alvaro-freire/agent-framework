@@ -409,11 +409,12 @@ def tick(cfg=None, today=None):
         if d.get("woke") != "pending" or d.get("state") not in ("merged", "closed"):
             continue
         t3 = t3 or t3_cmd(cfg)
-        wake(e, d, st, cfg, t3)
+        wake(e, d, st, cfg, t3, sp)
     save_state(sp, st)
 
 
-def wake(e, d, st, cfg, t3):
+def wake(e, d, st, cfg, t3, sp=None):
+    sp = sp or state_path()
     key = d["pr"] + "|" + d.get("thread", "none")
     kind = d["state"]
     info = {"at": d.get("at", ""), "by": d.get("by", "unknown"), "sha": d.get("sha", "unknown")}
@@ -441,6 +442,7 @@ def wake(e, d, st, cfg, t3):
         break
     if woke:
         st["sent"][key] = woke
+        save_state(sp, st)  # persist before the line rewrite: a crash must not re-send
         if rewrite(e, **_keep(d, woke=woke)):
             st["sent"].pop(key, None)
             st["attempts"].pop(key, None)
@@ -448,6 +450,7 @@ def wake(e, d, st, cfg, t3):
     if errored:
         n = st["attempts"].get(key, 0) + 1
         st["attempts"][key] = n
+        save_state(sp, st)
         if n < cfg["max_wake_attempts"]:
             log("wake %s failed (attempt %d/%d), will retry" % (d["pr"], n, cfg["max_wake_attempts"]))
             return

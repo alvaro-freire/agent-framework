@@ -67,6 +67,11 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
   may still strike an ask through in prose. Install: `./install.sh --launchd` (prints the
   `launchctl bootstrap` command; `--load` runs it). Config: `merge_watch` in
   `agent-framework.local.json`; log: `~/.claude/merge-watch.log`.
+  The plist is rendered from `$CLAUDE_HOME` (and passes `CLAUDE_HOME` to the job when it is not
+  `~/.claude`). `gh` under launchd was probed on 2026-12-14: it authenticates from the login keychain (no token needed); if the job logs `gh`
+  auth failures, set `merge_watch.gh_token_cmd` (a command that prints a token, for example
+  `security find-generic-password -s <service> -w`; empty by default). The token is passed to
+  `gh` as `GH_TOKEN` for that run only and is never logged.
 
 ## Waiting
 

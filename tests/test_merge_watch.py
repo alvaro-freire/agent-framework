@@ -181,6 +181,49 @@ class MergeWatchTests(Base):
         self.assertIn('Next step you recorded: "verify Argo, then stage 2"', msg)
         self.assertEqual(len(self.calls("gh.calls")), 1)  # second run: nothing open, no gh call
 
+    def test_d2_preseeded_sent_record_prevents_resend(self):
+        """A crash after the send but before the line rewrite leaves state.json with the sent key;
+        the next tick must only mark the line, never send again."""
+        self.set_pr(PR)
+        line = ask_line(state="merged") + " sha=%s by=alvaro-freire at=2026-12-14T09:12Z woke=pending" % SHA
+        self.write_inbox(PROSE % line)
+        os.makedirs(os.path.join(self.home, "merge-watch"))
+        with open(os.path.join(self.home, "merge-watch", "state.json"), "w") as f:
+            json.dump({"sent": {PR + "|" + THREAD: "sent"}, "attempts": {}}, f)
+        self.run_watch()
+        self.assertEqual(self.calls("sent.log"), [])
+        self.assertIn("woke=sent", self.read_inbox())
+        self.assertNotIn("woke=pending", self.read_inbox())
+
+    def test_d3_sent_record_is_persisted_before_the_line_rewrite(self):
+        """If marking the line fails after a successful send, state.json already holds the record."""
+        self.set_pr(PR)
+        self.write_inbox(PROSE % ask_line())
+        spec = importlib.util.spec_from_loader("mw", importlib.machinery.SourceFileLoader("mw", WATCH))
+        mw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mw)
+        os.environ["CLAUDE_HOME"] = self.home
+        self.addCleanup(os.environ.pop, "CLAUDE_HOME", None)
+        os.environ["MERGE_WATCH_GH"] = os.path.join(self.stub, "gh")
+        os.environ["MERGE_WATCH_T3"] = os.path.join(self.stub, "t3")
+        self.addCleanup(os.environ.pop, "MERGE_WATCH_GH", None)
+        self.addCleanup(os.environ.pop, "MERGE_WATCH_T3", None)
+        os.environ["STUB"] = self.stub
+        self.addCleanup(os.environ.pop, "STUB", None)
+        real = mw.rewrite
+        def flaky(entry, **new):
+            if new.get("woke") == "sent":
+                raise RuntimeError("crash before the line is marked")
+            return real(entry, **new)
+        mw.rewrite = flaky
+        with self.assertRaises(RuntimeError):
+            mw.tick(self.cfg)
+        with open(os.path.join(self.home, "merge-watch", "state.json")) as f:
+            self.assertEqual(json.load(f)["sent"], {PR + "|" + THREAD: "sent"})
+        mw.rewrite = real
+        self.run_watch()
+        self.assertEqual(len(self.calls("sent.log")), 1)
+
     def test_e_dead_thread_uses_fallback(self):
         self.set_pr(PR)
         self.mark("dead", THREAD)

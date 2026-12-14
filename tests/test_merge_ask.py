@@ -55,6 +55,14 @@ class MergeAskTests(Base):
         self.assertIn("state=merged", out)
         self.assertEqual(len(self.calls("sent.log")), 1)
 
+    def test_ids_starting_with_dash_are_rejected(self):
+        for flag in ("--thread", "--fallback"):
+            r = self.ask(PR, "--after", "x", flag + "=-bad")
+            self.assertNotEqual(r.returncode, 0, flag)
+            self.assertIn("not starting with", r.stderr)
+        self.assertNotEqual(self.ask(PR, "--after", "x", thread_env="-evil").returncode, 0)
+        self.assertEqual(self.read_inbox() if os.path.exists(self.inbox_file()) else "", "")
+
 
 if __name__ == "__main__":
     unittest.main()
