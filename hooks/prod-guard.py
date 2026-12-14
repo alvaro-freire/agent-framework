@@ -725,10 +725,14 @@ def _expand_env(v, skip=()):
     return re.sub(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", one, v)
 
 
-def _points_away(v, skip=(), expand=True):
+def _points_away(v, skip=(), expand=True, cwd=None):
     v = _expand_env(v, skip) if v and expand else v
-    if not v or "$" in v or "`" in v or re.fullmatch(r"~(/.*)?", v) or not os.path.isabs(v):
-        return False  # a relative path means another place after a cd
+    if not v or "$" in v or "`" in v or re.fullmatch(r"~(/.*)?", v):
+        return False
+    if not os.path.isabs(v):
+        if not cwd or cwd == "/":
+            return False  # a relative path with no known cwd: fail closed
+        v = shellparse.resolve(v, cwd)  # relative to the tracked cwd (after a cd too)
     try:
         r = fold(os.path.realpath(os.path.expanduser(v)))
     except (OSError, ValueError):
@@ -744,10 +748,10 @@ def fake_home(c, shell_vars=None):
     CLAUDE_HOME, wherever it is set (the call, the line, or this environment)."""
     env = dict(shell_vars or {}, **c.assigns)
     expand = not getattr(c, "after_cd", False)  # after cd/pushd a relative value means another place
-    if not _points_away(env.get("HOME"), env, expand):
+    if not _points_away(env.get("HOME"), env, expand, _EVAL_CWD):
         return False
     ch = env.get("CLAUDE_HOME", os.environ.get("CLAUDE_HOME"))
-    return ch is None or _points_away(ch, env, expand)
+    return ch is None or _points_away(ch, env, expand, _EVAL_CWD)
 
 
 def install_from_worktree(c):
