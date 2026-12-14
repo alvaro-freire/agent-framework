@@ -11,7 +11,8 @@ When waiting for a Slack reply, run
 background (read-only token; checks every 10 s; exits on a message from anyone
 but you). Stay silent until it exits; relaunch on `timeout`. Never use cron,
 `/loop` or watcher agents for this. For PRs, use a background `gh` loop that
-exits on a change.
+exits on a change. A merge that needs a person gets one such loop per PR; never ask
+them to tell you "merged".
 
 ## Repo hygiene
 

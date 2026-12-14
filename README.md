@@ -41,6 +41,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
 | `hooks/limits.py` | tells a session past its context limit (150k directors, 200k others) to refresh its handoff and keep working, and after a compaction to re-read it; marks live Claude runs; writes usage-limit deaths to the inbox under "Limits hit". Never blocks |
 | `hooks/effort-guard.py` | PreToolUse on `Agent` and `delegate_task`: denies the top effort level or `high`/`xhigh`/`max` effort (also the keyword in a brief, and an unset effort on a Claude `delegate_task`) without an `Effort: high because <reason>` line in the brief; logs every grant. Observe-only until its date |
+| `hooks/ask-guard.py` | Stop: flags a final message that asks yes/no permission for Do / Do and log work (merge in an internal repo, launch an agent, push, publish a draft, "¿sigo?") or says "tell me when it's merged"; observe first, then block or write to the inbox |
 | `agents/` | pinned subagent definitions: `reviewer` (top, read-only), `implementer` (normal), `scout` (small, read-only) |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread (`SLACK_WAIT_FROM`, `SLACK_WAIT_MATCH` narrow it) |
 | `bin/claude-inflight` | counts live Claude runs against the cap; exits 1 when full |
@@ -329,6 +330,29 @@ Check a hook by feeding it the JSON Claude Code would send:
 ```bash
 echo '{"tool_name":"Bash","tool_input":{"command":"git add -A"},"cwd":"'"$PWD"'"}' \
   | python3 hooks/guard-git.py
+```
+
+`ask-guard.py` is one more Stop entry (next to `cleanup.py`). It reads the last assistant turn and flags
+a message that ENDS with a yes/no permission question about work the autonomy policy allows ("¿La
+mergeo?", "Should I merge it?", "OK to deploy to dev?", "Want me to re-run CI?", "¿Sigo?"), or that asks
+to be told when a PR is merged. Merge questions count only for repos in `internal_repos` (named in the
+message, else the cwd's git remote). Ask-tier or Never-tier context (client-facing repo, prod,
+customers, pay, spend, admin bypass, force-push, secrets), design questions with options, questions
+mid-report, statements of intent and quotes or code blocks are never flagged. Until
+`guards.ask_guard.enforce_from` (default 2026-12-21) it only logs `ask-would-block` (fields `tier`,
+`verb`, `snippet`) to `~/.claude/hook-observe.jsonl`; other events: `ask-tier`, `ask-block`, `ask-inbox`,
+`skip`, `config-warning`. After the date `on_flag: "block"` (default) blocks with a reason (a director
+is told to delegate), at most `max_blocks` (2) times per session and never when `stop_hook_active`;
+`on_flag: "inbox"` appends to `## Asked instead of acted` in `~/.claude/inbox/<date>.md` instead.
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/ask-guard.py\"", "timeout": 10 }] }
+    ]
+  }
+}
 ```
 
 Run the hook tests with `python3 -m unittest discover -s tests -v`.
