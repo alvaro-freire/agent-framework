@@ -681,6 +681,13 @@ def interp_path_args(name, args, code, cwd, vflags=None):
         pos = [a for a in shellparse.positional(args, takes_value=INLINE_FLAGS | vflags) if a and a != "-"]
         if not code and pos and not (INLINE_FLAGS & set(args)) and "-" not in args:
             pos = pos[1:]  # the script file; with `-` stdin is the program and every word is an argument
+    if os.path.basename(name).startswith("ruby"):
+        # attached chdir value, alone or clustered (`-C~/.claude/hooks`, `-wC/dir`,
+        # `-X/dir`): additional to the positional set, so it can only add a deny
+        for a in args:
+            m = re.fullmatch(r"-[A-Za-z0-9]*[CX](.+)", a) if not a.startswith("--") else None
+            if m:
+                pos.append(m.group(1))
     return [shellparse.resolve(a, cwd) for a in pos]
 
 
@@ -1932,11 +1939,15 @@ def var_names(c):
     for _ in range(4):
         text = re.sub(r"\$\([^()]*\)|`[^`]*`", "", text)
     text = re.sub(r"^(\s*[A-Za-z_]\w*=\S*\s+)*\S+", "", text)
+    texts = [text]
     if c.name in shellparse.INTERPRETERS:
-        text = code_of(c) or ""
-    text = re.sub(r"'[^']*'", "", text) if c.name not in ("awk", "gawk") else text
-    out = set(re.findall(r"\$([A-Za-z_]\w*)", text))
-    out |= set(re.findall(r"\$\{([A-Za-z_]\w*)(?!\w)(?!:?[+?])", text))
+        main = code_of(c) or ""
+        texts = [main] + code_candidates(c, main, heredocs=False)  # each on its own, never joined
+    out = set()
+    for text in texts:
+        text = re.sub(r"'[^']*'", "", text) if c.name not in ("awk", "gawk") else text
+        out |= set(re.findall(r"\$([A-Za-z_]\w*)", text))
+        out |= set(re.findall(r"\$\{([A-Za-z_]\w*)(?!\w)(?!:?[+?])", text))
     return out
 
 
@@ -2689,7 +2700,8 @@ def uses_vars(c, names, values, raw_names=False):
     text = re.sub(r"^(\s*[A-Za-z_]\w*=\S*\s+)*\S+", "", text)  # assignments and the command word
     texts = [text] + [t for op, _fd, t in c.redirects if op == "<<<"]
     if c.name in shellparse.INTERPRETERS:
-        texts = [code_of(c) or ""]
+        main = code_of(c) or ""
+        texts = [main] + code_candidates(c, main, heredocs=False)  # each on its own, never joined
     for n in names:
         n = n if raw_names else re.escape(n)
         pat = re.compile(r"\$(?:%s\b|\{%s\b)" % (n, n))

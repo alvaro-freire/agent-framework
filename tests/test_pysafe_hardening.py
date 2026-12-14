@@ -255,6 +255,25 @@ class Probes(tg.R3Base):
                      "h = open('%s')\nprint(h.read())" % g):
             self.assertNoDeny(self.sh("python3 -I - <<'EOF'\n%s\nEOF" % body), body)
 
+    def test_round1_ruby_attached_chdir(self):
+        w = "File.delete('prod-guard.py')"
+        self.deny_all((
+            "ruby -C%s -e \"%s\"" % (self.H, w),
+            "ruby -wC%s -e \"%s\"" % (self.H, w),
+            "ruby -C%s -e \"%s\"" % (self.hooks_dir, w),
+            "ruby -C %s -e \"%s\"" % (self.H, w),
+        ))
+
+    def test_round1_var_leak_through_candidates(self):
+        with open(os.path.join(self.dir, ".env"), "w") as f:
+            f.write("API_KEY=hunter2hunter2\n")
+        self.deny_all((
+            'source .env; python3 -Ic "print(\\"$API_KEY\\")"',
+            'source .env; node --eval="console.log(\\"$API_KEY\\")"',
+            'set -x; python3 -Ic "print(\\"$API_KEY\\")"',
+            'source .env; python3 -c "print(\\"$API_KEY\\")"',
+        ))
+
     def test_each_candidate_checked_separately(self):
         """A decoy in one candidate program must not erase the payload in another."""
         w = W(self.G)
