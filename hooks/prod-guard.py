@@ -727,10 +727,10 @@ def _expand_env(v, skip=()):
 
 def _points_away(v, skip=(), expand=True, cwd=None):
     v = _expand_env(v, skip) if v and expand else v
-    if not v or "$" in v or "`" in v or re.fullmatch(r"~(/.*)?", v):
+    if not v or "$" in v or "`" in v or v.startswith("~"):  # `~`, `~/x`, `~user`: not a scratch home
         return False
     if not os.path.isabs(v):
-        if not cwd or cwd == "/":
+        if not cwd or cwd == "/" or "$" in cwd or "`" in cwd:
             return False  # a relative path with no known cwd: fail closed
         v = shellparse.resolve(v, cwd)  # relative to the tracked cwd (after a cd too)
     try:
@@ -748,10 +748,11 @@ def fake_home(c, shell_vars=None):
     CLAUDE_HOME, wherever it is set (the call, the line, or this environment)."""
     env = dict(shell_vars or {}, **c.assigns)
     expand = not getattr(c, "after_cd", False)  # after cd/pushd a relative value means another place
-    if not _points_away(env.get("HOME"), env, expand, _EVAL_CWD):
+    cwd = _EVAL_CWD if _EVAL_CWD_KNOWN else None  # None after a cd to a run-time target
+    if not _points_away(env.get("HOME"), env, expand, cwd):
         return False
     ch = env.get("CLAUDE_HOME", os.environ.get("CLAUDE_HOME"))
-    return ch is None or _points_away(ch, env, expand, _EVAL_CWD)
+    return ch is None or _points_away(ch, env, expand, cwd)
 
 
 def install_from_worktree(c):
@@ -1079,6 +1080,7 @@ DOTENV = re.compile(
     r"\.env(\.(?!(?:pem|key|crt|cer|cert|der|p12|pfx|json|jks|p8|asc|gpg)(?:\.|$))[a-z]+(\.local)?)?|[^/]+\.env",
     re.I)
 _EVAL_CWD = "/"
+_EVAL_CWD_KNOWN = True
 
 
 def dotenv_file(f):
@@ -1665,11 +1667,21 @@ def gh_live_names(command):
     """Variables the shell expands in the gh command(s) of `command`, scanning
     only each gh command's own source span. None = unknown: treat every
     `$NAME` as expanded (fail closed)."""
+    # Quoting this scanner does not model: `$'…'`, backticks, a quote inside `$(…)`.
+    if "$'" in command or "`" in command or re.search(r"\$\([^)]*['\"]", command):
+        return None
     try:
         segs = source_segments(command)
+        parsed = sum(1 for x in shellparse.all_commands(command) if x.name == "gh")
     except Exception:
         return None
     if segs is None:
+        return None
+    # every gh the parser sees must be a literal `gh` command word in the text, else
+    # its name is built at run time (`$G`, `"g"h`, `g\h`): fail closed
+    cmd_gh = re.compile(r"(?:^|[;&|({`\n]|\$\(|\b(?:then|do|else|elif|if|while|until|time|exec|command|env|sudo|"
+                        r"nohup|xargs|timeout)\b)\s*(?:[A-Za-z_]\w*=\S*\s+|-\S+\s+|\d+\s+)*(?:\S*/)?gh(?=\s|$)")
+    if sum(len(cmd_gh.findall(x)) for x in segs) != parsed:
         return None
     mine = [x for x in segs if re.search(r"(?<![\w.-])gh(?![\w-])", x)]
     if not mine:
@@ -2880,7 +2892,7 @@ def sets_xtrace(c):
 
 
 def evaluate(command, cfg, cwd=None, tainted_files=None):
-    global _EVAL_CWD
+    global _EVAL_CWD, _EVAL_CWD_KNOWN
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform (logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
@@ -2901,6 +2913,7 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     upstream = {}           # id(command) -> commands piping into it
     secret_flow = set()     # id(command) whose stdin carries a secret
     moved = False           # a cd/pushd came earlier on the line
+    cwd_known = True        # False after a cd/pushd to a run-time target
     # `for KEY in a b`: the loop variable holds the list, not a credential,
     # unless the list comes from a command.
     loop_vars = {m.group(1) for m in re.finditer(r"\bfor\s+([A-Za-z_]\w*)\s+in\b([^;\n]*)", command)
@@ -2918,6 +2931,11 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
         if c.name in ("cd", "pushd"):
             cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
             moved = True
+            targets = [a for a in c.argv[1:] if a == "-" or not a.startswith("-")]
+            if not targets or any(a == "-" or "$" in a or "`" in a for a in targets):
+                cwd_known = False  # `cd`, `cd -`, `cd "$X"`: where we are is not known
+            elif os.path.isabs(targets[-1]) or targets[-1].startswith("~"):
+                cwd_known = True
             continue
         if sets_xtrace(c):
             xtrace = True
@@ -2928,6 +2946,7 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
         c.line_vars = shell_vars
         c.after_cd = moved
         _EVAL_CWD = cwd
+        _EVAL_CWD_KNOWN = cwd_known
         reason = self_reason(c, cwd, mentions_guard(seg_text)) or project_settings_bash(
             c, cwd, command, upstream.get(id(c), []))
         if reason:
