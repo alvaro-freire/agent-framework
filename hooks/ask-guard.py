@@ -170,7 +170,11 @@ ASK_TIER = re.compile(
     r"\bspend|\bgasto|daily cap|\$\s?\d|\d\s?(usd|eur|€)|presupuesto|"
     r"--admin|\badmin bypass|force[- ]push|--force|protected branch|rama protegida|"
     r"secret|secreto|credential|credencial|\btoken\b|irreversib|irrevocab|"
-    r"ruleset|\bterraform apply|\bdrop table|\bdelete from",
+    r"ruleset|\bterraform apply|\bdrop table|\bdelete from|"
+    r"granj|\bfarms?\b|ganader|difundid|broadcast|whatsapp|e-?mail|\bcorreo|\bvets?\b|veterinari|"
+    r"distribu|linkedin|\bpro\b|\bprod|live (db|database)|base de datos (en vivo|real)|migraci[oó]n|migration|"
+    r"push\b[^?]{0,30}\b(main|master|develop)\b|"
+    r"\bdelet\w*[^?]{0,30}\bbranch|\b(borr|elimin)\w*[^?]{0,30}\b(rama|branch)",
     re.I)
 # A genuine design or product question.
 DESIGN = re.compile(
@@ -205,8 +209,8 @@ VERBS = [
     ("launch", re.compile(r"\b(launch|lanzo|lanzar|arranco|arrancar|spin up|start (a |the |an )?"
                           r"(pm|agent|worker|review|reviewer|implementer)|inicio (el|un) (pm|agente|worker|review))", re.I)),
     ("publish", re.compile(r"\b(publish|publico|publicar)\b", re.I)),
-    ("send-reply", re.compile(r"\b(send|env[ií]o|enviar|mando|post|posteo|respondo)\b[^?]{0,30}"
-                              r"\b(repl(y|ies)|response|respuesta|slack|mensaje)\b", re.I)),
+    ("send-reply", re.compile(r"(?=.*\bslack\b)\b(send|env[ií]o|enviar|mando|post|posteo|respondo|reply|"
+                              r"respond|respuesta|response)\b", re.I)),
     ("push", re.compile(r"\bpush\b|\bpusheo\b|\bhago push\b|\bsubo (la|el|mi) (rama|branch|cambio)", re.I)),
     ("open-pr", re.compile(r"\b(open|abro|abrir|create|creo|crear)\b[^?]{0,15}\b(pr|pull request|issue)\b", re.I)),
     ("comment", re.compile(r"\b(comment on|comento|comentar)\b[^?]{0,20}\b(pr|issue|pull request)\b", re.I)),
@@ -262,8 +266,38 @@ def final_unit(text):
     return q, True
 
 
+NOT_REPO = {
+    "the", "this", "that", "my", "your", "our", "a", "an", "it", "its", "one", "each", "every", "all", "any",
+    "el", "la", "lo", "los", "las", "un", "una", "este", "esta", "tu", "mi", "su", "ese", "esa",
+    "verde", "rojo", "green", "red", "main", "master", "develop", "dev", "staging", "ci", "pr", "prs",
+    "when", "once", "cuando", "cuanto", "orden", "order", "case", "caso", "total", "general", "paralelo",
+    "parallel", "seguida", "vez", "serie", "series", "cambio", "fix", "now", "ahora", "hoy", "today",
+    "tests", "test", "checks", "check", "review", "reviewed", "draft", "merge", "mergeo", "next", "last",
+    "same", "mismo", "misma", "other", "otro", "otra", "both", "ambos", "ambas", "full", "short", "long",
+    "and", "or", "y", "o", "if", "si", "with", "con", "sin", "to", "al", "del", "de", "por", "para",
+}
+STOP_BEFORE_PR = {"the", "this", "that", "my", "your", "our", "a", "an", "same", "other", "each", "open",
+                  "draft", "new", "mi", "tu", "el", "la", "un", "una", "este", "esta", "ese", "esa"}
+NAMED_BEFORE = re.compile(r"(?<![\w-])([A-Za-z][\w.-]*)\s+(?:PR|pull request|repo|repository)\b")
+NAMED_AFTER = re.compile(r"\b(?:en|on|in|for|de|of)\s+(?:(?:the|el|la|los|las)\s+)?([A-Za-z][\w.-]*)", re.I)
+
+
+def loose_names(text):
+    """Bare repo-like tokens: "<name> PR", "on/en <name>"."""
+    out = set()
+    for m in NAMED_BEFORE.finditer(text):
+        t = m.group(1).strip(".-").lower()
+        if t and t not in STOP_BEFORE_PR and t not in NOT_REPO:
+            out.add(t)
+    for m in NAMED_AFTER.finditer(text):
+        t = m.group(1).strip(".-").lower()
+        if t and t not in NOT_REPO:
+            out.add(t)
+    return out
+
+
 def repos_in(text, internal):
-    names = set()
+    names = loose_names(text)
     for m in SLUG.finditer(text):
         names.add((m.group(1) or m.group(2)).lower())
     for m in PATH_SLUG.finditer(text):
@@ -326,7 +360,7 @@ def classify(text, cfg_all, cwd=None):
     if verb == "merge":
         internal = {str(r).lower().split("/")[-1] for r in (cfg_all.get("internal_repos") or [])}
         named = repos_in(text[-2000:], internal)
-        if not named:
+        if not named:  # the cwd is only a fallback when the message names no repo-like token
             r = cwd_repo(cwd)
             named = {r} if r else set()
         if not named or not named <= internal:

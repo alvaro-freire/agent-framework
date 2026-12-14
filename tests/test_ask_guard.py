@@ -86,7 +86,20 @@ POSITIVE = [
 ]
 
 NEGATIVE = [
-    ("client-repo", "CI green on cowtrol-web#42 (client-facing). Should I merge it?"),
+    ("client-repo", "CI green on cowtrol-web#42. Should I merge it?"),
+    ("bare-client-es", "CI en verde en cowtrol. ¿La mergeo?"),
+    ("bare-client-en", "CI is green on the rumi-app PR. Should I merge it?"),
+    ("bare-infra", "k8s-infra PR is green and reviewed. Should I merge it?"),
+    ("broadcast-es", "¿Lanzo el difundido a las 1.060 granjas?"),
+    ("broadcast-en", "Should I launch the bulk WhatsApp broadcast to the 1,060 farms?"),
+    ("farm-reply", "¿Envío la respuesta a Granja Ejemplo?"),
+    ("distributor-mail", "Should I send the email reply to the distributor?"),
+    ("dev-then-pro", "¿Despliego a dev y luego a pro?"),
+    ("live-migration", "Should I launch the migration on the live database?"),
+    ("linkedin", "Should I publish the post on LinkedIn?"),
+    ("push-main", "Want me to push the fix to main?"),
+    ("push-develop", "Should I push directly to develop?"),
+    ("delete-branch", "Should I delete the release branch?"),
     ("unknown-repo", "CI en verde en some-other-repo#9. ¿Lo mergeo?"),
     ("merge-no-repo", "¿Lo mergeo?"),
     ("prod-stage", "I can decide whether I start the prod Stage today. Should I launch the promotion?"),
