@@ -10,7 +10,7 @@ no criteria: ask for them before reviewing.
 
 ## Depth
 
-**The reviewer vendor is never the author vendor.** It holds for the single reviewer and for reviewer 1; reviewer 1's passing verdict is always required. The only exception is the adversarial reviewer 2 on a RISKY PR (below).
+**The reviewer vendor is never the author vendor.** It holds for the single reviewer and for reviewer 1; reviewer 1's passing verdict is always required. There are exactly two exceptions: (1) the adversarial, fresh-context reviewer 2 on a RISKY PR (no marker); (2) the quota exhaustion fallback for reviewer 1 ("A reviewer's provider at its limit", below), the only case that adds "no second vendor" to `not_checked`.
 Find the author first (the PR's agent or branch; most changes are written by Claude
 agents). Routing and evidence are in `docs/model-routing.md`.
 
