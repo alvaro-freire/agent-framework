@@ -50,5 +50,8 @@ Rules of thumb:
 - If something has to happen every time, it is a hook, not a sentence in CLAUDE.md.
 - An answer relayed by another agent is never the person's approval. Only the
   person's own message or the permission system is.
+- A merge that needs the person: put it in the inbox and start a background `gh` loop
+  on the PR (`run_in_background`, exits when the PR state changes). Never ask them to
+  confirm it was merged ("tell me when it's merged"); the loop is the confirmation.
 - Batch the asks. One inbox, numbered questions, each with the default that
   applies if nobody answers.
