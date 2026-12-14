@@ -2217,14 +2217,14 @@ CONN_LONG = {"--host", "--port", "--user", "--username", "--dbname", "--database
              "--output", "--file", "--pset", "--set", "--variable", "--server", "--protocol", "--default-character-set"}
 
 
-def parse_db_args(args, name="psql"):
+def parse_db_args(args, name="psql", spec=None):
     """(statement text, script files) of a DB client call. The text has one
     statement per line: values of the statement options (also inside a
     short-flag cluster: `-tAc`, `-Xqc`, `-ve`, `-NBe`) plus every argument that
     is not the value of a connection option, so a form we do not parse fails
     closed. The files are the scripts it runs (`-f m.sql`, `-1f m.sql`,
     `-fm.sql`, `--file=m.sql`, a mongosh `script.js`)."""
-    spec = DB_SHORT.get(name, DB_SHORT_DEFAULT)
+    spec = spec or DB_SHORT.get(name, DB_SHORT_DEFAULT)
     out, files, i = [], [], 0
     while i < len(args):
         a = args[i]
@@ -2263,6 +2263,14 @@ def parse_db_args(args, name="psql"):
                 if ch in spec["val"]:
                     if not rest:
                         i += 1  # the value is the next argument
+                        if name == "sqlcmd" and ch in "Wx" and "W" in spec["val"]:
+                            # `-W`/`-x` stay value letters as on main (the next token is swallowed, so a
+                            # `-v` value is still scanned as a positional); a real `-W`/`-x` takes no
+                            # value, so also scan the rest of the line with them valueless (adds denies only)
+                            vl = dict(spec, val=spec["val"].replace("W", "").replace("x", ""))
+                            so, sf = parse_db_args(args[i - 1:], name, vl)
+                            out.append(so)
+                            files.extend(sf)
                     break
         elif name in ("mongosh", "mongo") and a.endswith(".js"):
             files.append(a)
@@ -2572,17 +2580,40 @@ def graphql_texts(c, cwd):
                 files.append(a.split("=", 1)[1])
             elif "=@" in a:
                 files.append(a.split("=@", 1)[1])
-            if (a.startswith("query=") and dyn(a)) or (a in ("-f", "-F", "--field", "--raw-field")
-                                                      and nxt.startswith("query=") and dyn(nxt)):
+            # `-f query=…`, `-fquery=…`, `-Fquery=…`, `--field=query=…`, `--raw-field=query=…`
+            field = nxt if a in ("-f", "-F", "--field", "--raw-field") else (
+                a.split("=", 1)[1] if re.match(r"--(raw-)?field=", a) else
+                a[2:] if re.match(r"-[fF][^-]", a) else a)
+            if field.startswith("query=") and dyn(field):
                 return None
         else:
-            val = nxt if a in CURL_DATA else (a.split("=", 1)[1] if a.partition("=")[0] in CURL_DATA
-                                              else a[2:] if re.match(r"-d.", a) else None)
+            if a in ("-T", "--upload-file") and nxt:
+                files.append(nxt)
+                continue
+            if a.startswith("--upload-file="):
+                files.append(a.split("=", 1)[1])
+                continue
+            if re.match(r"-T.", a) and not a.startswith("--"):
+                files.append(a[2:])
+                continue
+            long_opt = a.partition("=")[0]
+            val = nxt if a in CURL_DATA or a in ("-F", "--form") else (
+                a.split("=", 1)[1] if long_opt in CURL_DATA or long_opt == "--form"
+                else a[2:] if re.match(r"-[dF].", a) else None)
             if val is None:
                 continue
             if dyn(val):
                 return None
-            if val.startswith("@"):
+            if a in ("-F", "--form") or long_opt == "--form" or a.startswith("-F"):
+                m = re.match(r"[^=]*=[@<](.*)", val, re.S)  # `name=@file`, `name=<file`
+                if m:
+                    files.append(m.group(1).split(";")[0])
+            elif "urlencode" in a:
+                # `@file`, `name@file` (a `name=text@x` value is text)
+                m = re.match(r"(?:[^=@]*)@(.*)", val, re.S)
+                if m:
+                    files.append(m.group(1))
+            elif val.startswith("@"):
                 files.append(val[1:])
     for f in files:
         try:
@@ -2608,6 +2639,21 @@ def graphql_rules_write(c, cwd):
     if hit:
         return c.name + " graphql " + hit.group(0) + " (branch protection and rulesets are repo settings: Ask tier)"
     return None
+
+
+CURL_SHORT_VALUE = "AbcCdDeEFHKmoPQrtTuUwxXyYz"  # curl short options that take a value
+
+
+def curl_short_data(a):
+    """`-Tfile`, `-dX`, `-Fa=b`, `-sT`, `-sd@f`: a short-flag cluster that sends a body."""
+    if not re.match(r"-[A-Za-z]", a):
+        return False
+    for ch in a[1:]:
+        if ch in "dFT":
+            return True
+        if ch in CURL_SHORT_VALUE:
+            return False  # the rest of the cluster is this option's value
+    return False
 
 
 def repo_rules_write(c, cwd=None):
@@ -2639,9 +2685,10 @@ def repo_rules_write(c, cwd=None):
             if hit:
                 return hit
         method = (shellparse.opt(args, "-X", "--request") or "").upper()
-        data = any(re.match(r"-(d|F|T)$|--(data|json|form|upload-file)", a) for a in args)
+        data = any(re.match(r"-(d|F|T)$|--(data|json|form|upload-file)", a) or curl_short_data(a) for a in args)
         method = method or ("POST" if data else "GET")
-        endpoints = [re.sub(r"^https?://api\.github\.com/", "", a) for a in args if "api.github.com/" in a]
+        endpoints = [re.sub(r"^https?://api\.github\.com/", "", a, flags=re.I)  # hosts are case-insensitive
+                     for a in args if "api.github.com/" in a.lower()]
     if method in ("GET", "HEAD"):
         return None
     for e in endpoints:

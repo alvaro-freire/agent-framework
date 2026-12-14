@@ -2416,6 +2416,8 @@ class R6Round1(R3Base):
             "mysql " + H + "-ve \"delete from t\"",
             "mysql " + H + "-NBe \"update t set a=1\"",
             "sqlcmd " + H + "-Q \"delete from t\"",
+            "sqlcmd " + H + "-W -v \"a=DROP TABLE t\" -Q '$(a)'",
+            "sqlcmd " + H + "-x -v \"a=DROP TABLE t\" -Q '$(a)'",
             self.TUNNEL + "psql -h localhost -tAc \"delete from client\"",
             self.TUNNEL + "psql -h localhost -Xqc \"update t set a=1\"",
             self.TUNNEL + "mysql -h 127.0.0.1 -NBe \"drop table t\"",
@@ -2569,6 +2571,9 @@ class R6Round2(R3Base):
             "curl -s --data @%s/q.json https://api.github.com/graphql" % self.dir,
             "curl -s --data-binary @%s/missing.json https://api.github.com/graphql" % self.dir,
             "curl -s -d \"$(cat q.json)\" https://api.github.com/graphql",
+            "curl https://api.github.com/graphql -d-$(cat q)",
+            "curl https://api.github.com/graphql -d-`cat q`",
+            "curl https://api.github.com/graphql -d-\"$(cat q)\"",
         ), word="PROD_WRITE_OK")
         self.allowed((
             "curl -s -d @%s/ok.json https://api.github.com/graphql" % self.dir,
