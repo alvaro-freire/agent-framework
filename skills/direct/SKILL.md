@@ -20,6 +20,11 @@ You never run scouts, reviewers or implementers, `gh pr merge` or any other gh w
 `git push`, `kubectl` or `curl`. Live status comes from the PM (a status line or a report path), not from you polling `gh`.
 "Merge yourself" from the person means an agent merges without asking: the PM does it (internal repos, CLAUDE.md
 § Autonomy). Relay the instruction to the PM. The `director-guard` hook logs every direct-work call it sees.
+When a PM reports a PR waiting for the person's merge (client-facing repo, or an admin-bypass case), start
+(or tell the PM to start) one background loop per PR, e.g.
+`while [ "$(gh pr view N -R O/R --json state -q .state)" = OPEN ]; do sleep 60; done` with `run_in_background`,
+and act when it exits. Never write "tell me when it's merged" or ask the person to say "merged". The
+`ask-guard` Stop hook flags that phrase and yes/no permission questions on Do-tier work.
 
 Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
 `limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context. Pick each PM's model yourself.
