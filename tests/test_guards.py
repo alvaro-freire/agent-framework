@@ -2586,11 +2586,13 @@ class R6Round2(R3Base):
     def test_relative_home_after_cd(self):  # 5
         self.denied((
             "cd ~ && HOME=\".\" ~/wt/install.sh --from-worktree",
-            "cd wt && HOME=fh ./install.sh --from-worktree",
             "HOME=. ./install.sh --from-worktree",
-            "HOME=../x ./install.sh --from-worktree",
+            "cd wt && HOME=.. ./install.sh --from-worktree",
         ), word="Never tier")
-        self.allowed(("cd wt && HOME=/tmp/zz-fh ./install.sh --from-worktree",))
+        # issue #22 e2: a relative HOME is resolved against the tracked cwd
+        self.allowed(("cd wt && HOME=/tmp/zz-fh ./install.sh --from-worktree",
+                      "cd wt && HOME=fh ./install.sh --from-worktree",
+                      "HOME=../x ./install.sh --from-worktree"))
 
 
 class Fix18ProdGuard(R3Base):
