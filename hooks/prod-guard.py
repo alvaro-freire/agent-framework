@@ -2094,7 +2094,7 @@ DB_SHORT = {
     "psql": {"stmt": "c", "file": "f", "val": "hpUdoPFLTv", "attached": ""},
     "mysql": {"stmt": "e", "file": "", "val": "hPuDS", "attached": "p"},
     "mariadb": {"stmt": "e", "file": "", "val": "hPuDS", "attached": "p"},
-    "sqlcmd": {"stmt": "Qq", "file": "i", "val": "SUPdohltvwHKNmay", "attached": ""},
+    "sqlcmd": {"stmt": "Qq", "file": "i", "val": "SUPdohltvwWHKNmaxy", "attached": ""},
     "cqlsh": {"stmt": "e", "file": "f", "val": "upk", "attached": ""},
     "mongosh": {"stmt": "", "file": "", "val": "", "attached": ""},
     "mongo": {"stmt": "", "file": "", "val": "", "attached": ""},
@@ -2105,14 +2105,14 @@ CONN_LONG = {"--host", "--port", "--user", "--username", "--dbname", "--database
              "--output", "--file", "--pset", "--set", "--variable", "--server", "--protocol", "--default-character-set"}
 
 
-def parse_db_args(args, name="psql"):
+def parse_db_args(args, name="psql", spec=None):
     """(statement text, script files) of a DB client call. The text has one
     statement per line: values of the statement options (also inside a
     short-flag cluster: `-tAc`, `-Xqc`, `-ve`, `-NBe`) plus every argument that
     is not the value of a connection option, so a form we do not parse fails
     closed. The files are the scripts it runs (`-f m.sql`, `-1f m.sql`,
     `-fm.sql`, `--file=m.sql`, a mongosh `script.js`)."""
-    spec = DB_SHORT.get(name, DB_SHORT_DEFAULT)
+    spec = spec or DB_SHORT.get(name, DB_SHORT_DEFAULT)
     out, files, i = [], [], 0
     while i < len(args):
         a = args[i]
@@ -2151,6 +2151,14 @@ def parse_db_args(args, name="psql"):
                 if ch in spec["val"]:
                     if not rest:
                         i += 1  # the value is the next argument
+                        if name == "sqlcmd" and ch in "Wx" and "W" in spec["val"]:
+                            # `-W`/`-x` stay value letters as on main (the next token is swallowed, so a
+                            # `-v` value is still scanned as a positional); a real `-W`/`-x` takes no
+                            # value, so also scan the rest of the line with them valueless (adds denies only)
+                            vl = dict(spec, val=spec["val"].replace("W", "").replace("x", ""))
+                            so, sf = parse_db_args(args[i - 1:], name, vl)
+                            out.append(so)
+                            files.extend(sf)
                     break
         elif name in ("mongosh", "mongo") and a.endswith(".js"):
             files.append(a)
@@ -2479,7 +2487,7 @@ def graphql_texts(c, cwd):
             long_opt = a.partition("=")[0]
             val = nxt if a in CURL_DATA or a in ("-F", "--form") else (
                 a.split("=", 1)[1] if long_opt in CURL_DATA or long_opt == "--form"
-                else a[2:] if re.match(r"-[dF][^-]", a) else None)
+                else a[2:] if re.match(r"-[dF].", a) else None)
             if val is None:
                 continue
             if dyn(val):
