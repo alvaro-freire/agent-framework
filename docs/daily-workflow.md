@@ -81,7 +81,8 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 - Workers: one `t3_background_wait` on all in-flight ids, or report files. A
   notification that changes nothing gets no reply.
 - PRs waiting on a person's merge: a `MERGE-ASK` line (see Escalation); `merge-watch` wakes
-  you. Checks and reviews: T3 `watch_pull_request`, or a background `gh` loop.
+  you. Checks and reviews: T3 `watch_pull_request` in a top-level thread; elsewhere a
+  background `gh` loop that exits on a change.
 
 ## Handoff rules
 
