@@ -2529,17 +2529,40 @@ def graphql_texts(c, cwd):
                 files.append(a.split("=", 1)[1])
             elif "=@" in a:
                 files.append(a.split("=@", 1)[1])
-            if (a.startswith("query=") and dyn(a)) or (a in ("-f", "-F", "--field", "--raw-field")
-                                                      and nxt.startswith("query=") and dyn(nxt)):
+            # `-f query=…`, `-fquery=…`, `-Fquery=…`, `--field=query=…`, `--raw-field=query=…`
+            field = nxt if a in ("-f", "-F", "--field", "--raw-field") else (
+                a.split("=", 1)[1] if re.match(r"--(raw-)?field=", a) else
+                a[2:] if re.match(r"-[fF][^-]", a) else a)
+            if field.startswith("query=") and dyn(field):
                 return None
         else:
-            val = nxt if a in CURL_DATA else (a.split("=", 1)[1] if a.partition("=")[0] in CURL_DATA
-                                              else a[2:] if re.match(r"-d.", a) else None)
+            if a in ("-T", "--upload-file") and nxt:
+                files.append(nxt)
+                continue
+            if a.startswith("--upload-file="):
+                files.append(a.split("=", 1)[1])
+                continue
+            if re.match(r"-T.", a) and not a.startswith("--"):
+                files.append(a[2:])
+                continue
+            long_opt = a.partition("=")[0]
+            val = nxt if a in CURL_DATA or a in ("-F", "--form") else (
+                a.split("=", 1)[1] if long_opt in CURL_DATA or long_opt == "--form"
+                else a[2:] if re.match(r"-[dF][^-]", a) else None)
             if val is None:
                 continue
             if dyn(val):
                 return None
-            if val.startswith("@"):
+            if a in ("-F", "--form") or long_opt == "--form" or a.startswith("-F"):
+                m = re.match(r"[^=]*=[@<](.*)", val, re.S)  # `name=@file`, `name=<file`
+                if m:
+                    files.append(m.group(1).split(";")[0])
+            elif "urlencode" in a:
+                # `@file`, `name@file` (a `name=text@x` value is text)
+                m = re.match(r"(?:[^=@]*)@(.*)", val, re.S)
+                if m:
+                    files.append(m.group(1))
+            elif val.startswith("@"):
                 files.append(val[1:])
     for f in files:
         try:
@@ -2552,7 +2575,7 @@ def graphql_texts(c, cwd):
 
 def is_graphql_call(c):
     args = c.argv[1:]
-    return any(a.strip("/") == "graphql" or a.split("?")[0].rstrip("/").endswith("api.github.com/graphql")
+    return any(a.strip("/") == "graphql" or a.lower().split("?")[0].rstrip("/").endswith("api.github.com/graphql")
                for a in args)
 
 
@@ -2598,7 +2621,8 @@ def repo_rules_write(c, cwd=None):
         method = (shellparse.opt(args, "-X", "--request") or "").upper()
         data = any(re.match(r"-(d|F|T)$|--(data|json|form|upload-file)", a) for a in args)
         method = method or ("POST" if data else "GET")
-        endpoints = [re.sub(r"^https?://api\.github\.com/", "", a) for a in args if "api.github.com/" in a]
+        endpoints = [re.sub(r"^https?://api\.github\.com/", "", a, flags=re.I)  # hosts are case-insensitive
+                     for a in args if "api.github.com/" in a.lower()]
     if method in ("GET", "HEAD"):
         return None
     for e in endpoints:
