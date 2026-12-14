@@ -1612,12 +1612,81 @@ GH_POST_OPTS = ("--body", "-b", "--title", "-t", "--message", "-m", "--notes", "
                 "--field", "-F", "--raw-field", "-f")
 
 
+def source_segments(command):
+    """The simple-command spans of `command` as typed: heredoc bodies and `#`
+    comments dropped, split at unquoted `;` `&` `|` and newlines (not inside
+    quotes or parentheses). None when it cannot be split safely (an unclosed
+    quote or parenthesis): the caller then fails closed."""
+    text, _bodies = shellparse.cut_heredocs(command)
+    segs, cur, i, n = [], [], 0, len(text)
+    sq = dq = False
+    depth = 0
+    while i < n:
+        ch = text[i]
+        if sq:
+            sq = ch != "'"
+            cur.append(ch)
+        elif ch == "\\" and i + 1 < n:
+            cur.append(text[i:i + 2])
+            i += 1
+        elif dq:
+            if ch == '"':
+                dq = False
+            cur.append(ch)
+        elif ch == "'":
+            sq = True
+            cur.append(ch)
+        elif ch == '"':
+            dq = True
+            cur.append(ch)
+        elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch in ";&|\n" and depth == 0:
+            segs.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if sq or dq or depth:
+        return None
+    segs.append("".join(cur))
+    return [x for x in segs if x.strip()]
+
+
+def gh_live_names(command):
+    """Variables the shell expands in the gh command(s) of `command`, scanning
+    only each gh command's own source span. None = unknown: treat every
+    `$NAME` as expanded (fail closed)."""
+    try:
+        segs = source_segments(command)
+    except Exception:
+        return None
+    if segs is None:
+        return None
+    mine = [x for x in segs if re.search(r"(?<![\w.-])gh(?![\w-])", x)]
+    if not mine:
+        return None
+    live = set()
+    for x in mine:
+        live |= expanded_names(x)
+    return live
+
+
 def gh_posted_secret_var(c, tainted, loop_vars=(), values=(), command=None):
     """`gh pr comment --body "$T"`, `gh api … -f body="token: $GH_TOKEN"`: a
     secret variable (named like one, or holding a secret earlier) in a text
     gh publishes. Returns its name or None."""
     args, texts = c.argv[1:], []
-    live = expanded_names(command if command is not None else c.text)  # the line as typed: quotes still there
+    # the gh command's own source text, quotes still there (c.text has them removed)
+    live = gh_live_names(command) if command is not None else expanded_names(c.text)
     for i, a in enumerate(args):
         if a in GH_POST_OPTS and i + 1 < len(args):
             texts.append(args[i + 1])
@@ -1629,11 +1698,11 @@ def gh_posted_secret_var(c, tainted, loop_vars=(), values=(), command=None):
                 texts.append(a[2:])
     for t in texts:
         for k, v in zip(tainted, values):
-            if v and v in t:  # the line's own `T=$(…)` is already expanded in argv
+            if v and v in t and (live is None or k in live):  # `T=$(…)` is already expanded in argv
                 return k
         for x, y in re.findall(r"\$([A-Za-z_]\w*)|\$\{([A-Za-z_]\w*)(?!\w)(?!:?[+?])", t):
             n = x or y
-            if (SECRET_VAR.search(n) or n in tainted) and n not in loop_vars and n in live:
+            if (SECRET_VAR.search(n) or n in tainted) and n not in loop_vars and (live is None or n in live):
                 return n
     return None
 
