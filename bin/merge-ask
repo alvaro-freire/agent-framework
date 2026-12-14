@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Write the MERGE-ASK line for a PR that waits on a person's merge.
+
+    merge-ask <pr-url> --after "<what to do once it is merged>" [--thread <id>] [--fallback <id>]
+              [--inbox-heading "<heading>"]
+
+--thread defaults to $T3CODE_THREAD_ID (the thread that waits; `none` when unset).
+The line is appended under `## <heading>` (default "Merge asks") in today's inbox
+(~/.claude/inbox/<date>.md) with the same O_APPEND + flock as the hooks, and printed.
+bin/merge-watch marks it and wakes the thread when the PR is merged. After writing it,
+finish your turn; do not poll and never ask the person to say "merged".
+"""
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+
+def load_watch():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "merge-watch")
+    loader = importlib.machinery.SourceFileLoader("merge_watch", path)
+    spec = importlib.util.spec_from_loader("merge_watch", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="merge-ask", description=__doc__.split("\n")[0])
+    ap.add_argument("pr")
+    ap.add_argument("--after", required=True)
+    ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "none")
+    ap.add_argument("--fallback")
+    ap.add_argument("--inbox-heading", default="Merge asks")
+    a = ap.parse_args(argv)
+    w = load_watch()
+    if not w.PR_URL.match(a.pr):
+        sys.exit("merge-ask: pr must be a full URL like https://github.com/<owner>/<repo>/pull/<n>")
+    for name, v in (("thread", a.thread), ("fallback", a.fallback)):
+        if v is not None and (not v or v.startswith("-") or re.search(r"\s|\"", v)):
+            sys.exit("merge-ask: --%s must be one token without spaces or quotes, not starting with '-'" % name)
+    after = " ".join(a.after.split())
+    if not after:
+        sys.exit("merge-ask: --after must say what to do after the merge")
+    pairs = [("pr", a.pr), ("thread", a.thread)]
+    if a.fallback:
+        pairs.append(("fallback", a.fallback))
+    pairs += [("state", "open"), ("after", after),
+              ("asked", w.iso_min(datetime.datetime.now(datetime.timezone.utc)))]
+    line = w.fmt("   ", pairs)
+    w.inbox_append(a.inbox_heading, [line])
+    print(line)
+
+
+if __name__ == "__main__":
+    main()
