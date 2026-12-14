@@ -306,7 +306,8 @@ TTY = re.compile(r"^/dev/(stdout|stderr|tty|fd/[12])$")
 SECRET_VAR = re.compile(r"^(TOKEN|SECRET|PASSWORD)$|_(TOKEN|SECRET|PASSWORD|PASS|KEY)$", re.I)
 # Local code that prints the whole environment (copying it is fine).
 LOCAL_ENV_CODE = re.compile(
-    r"\b(print|pprint|console\.log|puts|p)\s*\(\s*(dict\(|json\.dumps\(|JSON\.stringify\()?(os\.environ|process\.env|ENV)\s*\)")
+    r"\b(print|pprint|console\.log|puts|p)\s*\(\s*(dict\(|json\.dumps\(|JSON\.stringify\()?(os\.environ|process\.env|ENV)\s*\)"
+    r"|(^|=)\s*(process\.env|os\.environ)\s*;?\s*$")  # `node --print=process.env`
 # What a `grep` after `env` may look for and still print a secret.
 # Not "cred": *_CREDENTIALS variables hold paths (GOOGLE_APPLICATION_CREDENTIALS).
 SECRET_WORDS = re.compile(r"token|key|secret|pass|pat\b|auth", re.I)
@@ -587,18 +588,74 @@ READ_ONLY_OPEN = re.compile(
 MODE_LIT = re.compile(r"^[rwxa][+bt]*$")
 
 
-def code_touches_guard(code, cwd, python=False):
+PY_BOOL_FLAGS = set("bBdEhiOPqRsSuvVx")
+PY_VALUE_FLAGS = set("WXQ")
+
+
+def py_isolation(c):
+    """(isolated, program) for a python call. isolated is True only when `-I` is
+    a flag letter met before any flag that takes a value (`-I`, `-IEc`, `-I -W
+    ignore`, `-IW ignore`; not `-W ignore -I`) and every flag up to the program
+    is a known one. program is the text of `-c CODE` / `-cCODE`, the stdin text
+    for `-`, else None. Any unknown or unparsed form is not isolated. This is
+    additional to code_of(): it can only withdraw an exemption, never grant a deny
+    a pass."""
+    argv, isolated, i = c.argv[1:], False, 0
+    seen_value = False
+    while i < len(argv):
+        a = argv[i]
+        if a == "-":
+            return isolated, c.heredoc() or c.herestring()
+        if not a.startswith("-") or a.startswith("--"):
+            return False, None  # a script path, `--`, a long option: not proven
+        letters = a[1:]
+        for k, ch in enumerate(letters):
+            if ch == "I":
+                isolated = isolated or not seen_value
+            elif ch in PY_VALUE_FLAGS:
+                seen_value = True
+                if k + 1 == len(letters):
+                    i += 1  # the value is the next word
+                break
+            elif ch == "c":
+                rest = letters[k + 1:]
+                return isolated, (rest or (argv[i + 1] if i + 1 < len(argv) else None))
+            elif ch not in PY_BOOL_FLAGS:
+                return False, None
+        i += 1
+    return False, None
+
+
+def code_candidates(c, code, heredocs=True):
+    """Every text that may be a program of this interpreter call, each to be
+    checked ON ITS OWN (never joined: a `\"\"\"` decoy in one erases text in
+    another): the other words of the command line (whatever flag form
+    carries the program: `-Ic CODE`, `--eval=CODE`, `-pe CODE`, a second `-e`)
+    and the here-document / here-string bodies. Not `code`, which has its own
+    check."""
+    out = []
+    for a in c.argv[1:] + ([c.heredoc(), c.herestring()] if heredocs else []):
+        if a and a != code and a not in out:
+            out.append(a)
+    return out
+
+
+def code_touches_guard(code, cwd, python=False, planted=False):
     """True when program text names a guard path in a string literal, anywhere
     except a read consumed on the spot: a whole path (`'~/.claude/settings.json'`),
     `.claude` plus a guard file name as separate parts (`join(home, '.claude',
     'settings.json')`), or, when the code writes at all, a bare name that lands
     in a guard cwd (`open('settings.json', 'w')` from ~/.claude). For python, a
-    script that pysafe.read_only() proves writes nothing is allowed to name them."""
+    script that pysafe.read_only() proves writes nothing is allowed to name them
+    (`python`: the caller proved `-I`, so a planted stdlib module cannot run).
+    `planted`: python without `-I`, where an `import` can load a module planted
+    in the cwd: then no read is consumed on the spot either."""
     if python and _pysafe is not None and _pysafe.read_only(code):
         return False  # a script that cannot write at all cannot write a guard file
     code = re.sub(r"'''.*?'''|\"\"\".*?\"\"\"", "", code, flags=re.S)  # text blocks, not paths
     writes = bool(WRITE_CODE.search(code))
-    code = READ_ONLY_OPEN.sub("", code)
+    if not (planted and re.search(r"\bimport\b|__import__", code)):
+        code = READ_ONLY_OPEN.sub("", code)
     lits = [a or b for a, b in re.findall(r"'([^'\n]*)'|\"([^\"\n]*)\"", code)]
     lits = [x for x in lits if x and not re.search(r"\s", x)]
     for x in lits:
@@ -820,8 +877,17 @@ def self_reason(c, cwd, mention):
         return None
     if name in shellparse.INTERPRETERS or name in ("awk", "gawk"):
         code = code_of(c) or ""
-        if code and code_touches_guard(code, cwd, python=os.path.basename(name).startswith("python")):
+        is_py = os.path.basename(name).startswith("python")
+        isolated, prog = py_isolation(c) if is_py else (False, None)
+        # main's whole-argv scan result is checked as before, but read_only()
+        # exempts it only when `-I` is proven and the program is that text
+        exempt = is_py and isolated and prog is not None and prog == code
+        if code and code_touches_guard(code, cwd, python=exempt, planted=is_py and not isolated):
             return name + " code writing a guard file"
+        # additional, independent check: every other word and body on its own
+        for cand in code_candidates(c, code):
+            if code_touches_guard(cand, cwd, planted=is_py and not isolated):
+                return name + " code writing a guard file"
         script_args = interp_path_args(name, args, code, cwd)
         if any(relates(p) for p in script_args):
             return name + " given a guard file to change"
@@ -931,15 +997,34 @@ def project_settings_bash(c, cwd, raw, upstream=()):
             sources += [shellparse.resolve(a, cwd) for a in shellparse.positional(u.argv[1:]) if a]
     if c.name == "dd":
         targets += [shellparse.resolve(a[3:], cwd) for a in args if a.startswith("of=")]
+    unproven_python = False
     if c.name in shellparse.INTERPRETERS:
         code = code_of(c) or ""
-        if WRITE_CODE.search(code):
+        is_py = os.path.basename(c.name).startswith("python")
+        texts = [t for t in [code] + code_candidates(c, code) if t]
+        if is_py:
+            # one notion of "writes": python that is not proven read-only under
+            # `-I` (pysafe.read_only on the program, each text on its own)
+            isolated, prog = py_isolation(c)
+            progs = [t for t in dict.fromkeys([code, prog, c.heredoc(), c.herestring()]) if t]
+            if _pysafe is None:
+                writes = any(WRITE_CODE.search(t) for t in texts)
+            else:
+                writes = not isolated or any(not _pysafe.read_only(t) for t in progs)
+            unproven_python = writes and _pysafe is not None
+        else:
+            writes = any(WRITE_CODE.search(t) for t in texts)
+        if writes:
             targets += interp_path_args(c.name, args, code, cwd)
-            for lit in re.findall(r"['\"]([^'\"\s]*\.claude/settings[^'\"/\s]*\.json)['\"]", code):
-                targets.append(shellparse.resolve(lit, cwd))
+            for t in texts:
+                for lit in re.findall(r"['\"]([^'\"\s]*\.claude/settings[^'\"/\s]*\.json)['\"]", t):
+                    targets.append(shellparse.resolve(lit, cwd))
     hits = [t for t in targets if is_project_settings(t) and not relates(t)]
     if not hits:
         return None
+    if unproven_python:
+        return ("python code touching " + hits[0] + " is not provably read-only "
+                "(use `python3 -I` with read-only code)")
     if HOOKY_TEXT.search(raw):
         return "writes " + hits[0] + " with hooks or guard env in it"
     old = _read(hits[0])
@@ -1502,6 +1587,10 @@ def env_dump(x):
         code = code_of(x)
         if code and ENV_CODE.search(code):
             return True
+        # additional check: every other word on its own (`python3 -E -c CODE`,
+        # `node --print=CODE`, `perl -pe CODE`), never joined with `code`
+        if any(ENV_CODE.search(t) for t in code_candidates(x, code, heredocs=False)):
+            return True
     return False
 
 
@@ -1778,7 +1867,15 @@ def secret_source(c, cwd):
             return None
         if name in shellparse.INTERPRETERS:
             # inline code that opens the file; a script given a path uses it
-            files = [m.group(3) for m in OPEN_LITERAL.finditer(code_of(c) or "")]
+            code = code_of(c) or ""
+            texts = [code] + code_candidates(c, code, heredocs=False)
+            files = [m.group(3) for t in texts for m in OPEN_LITERAL.finditer(t)]
+            for t in texts:  # perl/ruby backticks run a shell command: `cat .env`
+                for m in re.finditer(r"`([^`]+)`", t):
+                    for inner in shellparse.all_commands(m.group(1)):
+                        r = inner.argv and secret_source(inner, cwd)
+                        if r:
+                            return name + " running " + r
         else:
             files = shellparse.positional(args, GREP_VALUE if name in GREP_NAMES else ())
             if name in GREP_NAMES and not any(a in ("-e", "--regexp", "-f", "--file") for a in args):
@@ -1912,8 +2009,12 @@ def local_secret_print(c, loop_vars=()):
         hit = [a for a in shellparse.positional(args) if SECRET_VAR.search(a)]
         return ("printenv " + hit[0]) if hit else None
     if name in shellparse.INTERPRETERS:
-        code = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"", "''", code_of(c) or "")  # text in literals is data
-        return "inline code printing the environment" if LOCAL_ENV_CODE.search(code) else None
+        main = code_of(c) or ""
+        for code in [main] + code_candidates(c, main, heredocs=False):
+            code = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"", "''", code)  # text in literals is data
+            if LOCAL_ENV_CODE.search(code):
+                return "inline code printing the environment"
+        return None
     if name in ("env", "printenv", "export", "set", "declare", "typeset"):
         if not env_dump(c):
             return None
