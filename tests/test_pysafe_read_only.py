@@ -194,6 +194,33 @@ class ClusteredAndMisplacedFlags(tg.R3Base):
         ):
             self.assertDeny(self.sh(cmd, cwd=self.dir), cmd)
 
+    # Fix round 3: letters that take a value, and the union with main's whole-argv scan.
+    def test_value_letters_do_not_hide_the_program(self):
+        g = self.config
+        rb_w, rb_s = "File.write('%s','x')" % g, "puts File.read('.env')"
+        nd_w, nd_s = "require('fs').unlinkSync('%s')" % g, "console.log(process.env)"
+        pl_w, pl_s = "unlink('%s')" % g, "print `cat .env`"
+        forms = [
+            ("ruby -C /tmp -e", rb_w, rb_s), ("ruby --encoding UTF-8 -e", rb_w, rb_s),
+            ("ruby -EUTF-8 -e", rb_w, rb_s), ("node -C dev -e", nd_w, nd_s),
+            ("node --conditions dev -e", nd_w, nd_s), ("node --input-type module -e", nd_w, nd_s),
+            ("node --title x -e", nd_w, nd_s), ("node -pe", nd_w, nd_s),
+            ("perl -mData::Dumper -e", pl_w, pl_s),
+        ]
+        for prefix, write, secret in forms:
+            for kind, code in (("guard write", write), ("secret print", secret)):
+                cmd = '%s "%s"' % (prefix, code)
+                self.assertDeny(self.sh(cmd, cwd=self.dir), kind + ": " + cmd)
+
+    def test_every_case_main_denies_is_still_denied(self):
+        """tests/main_deny_cases.json: every command origin/main's tests saw denied
+        through the Bash hook (default cwd and hook), validated against main."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "main_deny_cases.json")) as f:
+            cases = json.load(f)
+        self.assertGreater(len(cases), 300)
+        for cmd in cases:
+            self.assertDeny(self.sh(cmd), cmd)
+
     def test_value_letter_words_still_read_the_program(self):
         for cmd in (
             'python3 -Wignore -c "import os; print(os.environ)"',

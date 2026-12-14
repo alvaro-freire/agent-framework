@@ -539,28 +539,32 @@ INTERP_VALUE_FLAGS = {
     "python": {"-W", "-X", "-Q", "--check-hash-based-pycs"},
     "python3": {"-W", "-X", "-Q", "--check-hash-based-pycs"},
     "python2": {"-W", "-X", "-Q", "--check-hash-based-pycs"},
-    "node": {"-r", "--require", "--import", "--loader", "--experimental-loader"},
-    "nodejs": {"-r", "--require", "--import", "--loader", "--experimental-loader"},
+    "node": {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+             "--input-type", "--title"},
+    "nodejs": {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+               "--input-type", "--title"},
     "perl": {"-I", "-M"},
-    "ruby": {"-I", "-r"},
+    "ruby": {"-I", "-r", "-C", "-E", "--encoding", "--external-encoding", "--internal-encoding"},
     "php": {"-d", "-c"},
 }
 
 
 # Short-flag letters per interpreter, walked one by one the way getopt does.
 #   program: the letter that takes the inline program (the rest of the word, or
-#            the next word). python `-E` is NOT one; perl/ruby `-e`/`-E`; node `-e`/`-p`.
+#            the next word). python `-E`, ruby `-E` and node `-p` are NOT one (`-pe` is
+#            print + eval); perl `-e`/`-E`; ruby/node `-e`.
 #   value:   the letter takes a value (the rest of the word, or the next word); the
 #            word then carries no program flag (`-Wignore`, `-rtime`, `-IW ignore`).
+#            ruby `-C dir`/`-E enc`, node `-C cond` and perl `-mMod` are values too.
 #   attached: the value can only be the rest of the word (perl/ruby `-i.bak`).
 INTERP_SHORT = {
     "python": ("c", "WXQm", ""),
     "python2": ("c", "WXQm", ""),
     "python3": ("c", "WXQm", ""),
-    "perl": ("eE", "IM", "i"),
-    "ruby": ("eE", "Ir", "i"),
-    "node": ("ep", "r", ""),
-    "nodejs": ("ep", "r", ""),
+    "perl": ("eE", "IMm", "i"),
+    "ruby": ("e", "IrCE", "i"),
+    "node": ("e", "rC", ""),
+    "nodejs": ("e", "rC", ""),
     "php": ("", "dc", ""),
 }
 INTERP_SHORT_DEFAULT = ("ceEp", "", "")
@@ -636,17 +640,48 @@ def scan_interp(name, argv):
     return r
 
 
+def _legacy_code_of(c):
+    """main's whole-argv scan: the word after any exact -c/-e/-E/--eval/-p."""
+    vflags = INTERP_VALUE_FLAGS.get(os.path.basename(c.name), set())
+    skip = False
+    for i, a in enumerate(c.argv[1:], 1):
+        if skip:
+            skip = False
+        elif a in vflags:
+            skip = True  # `python3 -W ignore -c CODE`: the value is not the program
+        elif a in ("-c", "-e", "-E", "--eval", "-p") and i + 1 < len(c.argv):
+            return c.argv[i + 1]
+    skip = False
+    for a in c.argv[1:]:
+        if skip:
+            skip = False
+        elif a in vflags:
+            skip = True
+        elif a == "-":
+            return c.heredoc() or c.herestring()  # `python3 - arg ...`: stdin is the program
+        elif not a.startswith("-"):
+            return None  # `python3 run.py <<EOF`: the heredoc is the script's input
+    return c.heredoc() or c.herestring()
+
+
 def code_of(c):
-    """Inline program text of an interpreter call, else None."""
+    """Inline program text of an interpreter call, else None. The union, fail
+    closed, of main's whole-argv scan and the per-letter scan_interp(): when they
+    disagree both texts are returned, so a check denies if it denies either."""
     if c.name in ("awk", "gawk"):
         pos = [a for a in c.argv[1:] if not a.startswith("-")]
         return pos[0] if pos else None
+    legacy = _legacy_code_of(c)
     r = scan_interp(c.name, c.argv[1:])
     if r.program is not None:
-        return r.program
-    if r.script is not None or r.module:
-        return None  # `python3 run.py <<EOF`: the heredoc is the script's input
-    return c.heredoc() or c.herestring()  # `python3 - arg ...`: stdin is the program
+        new = r.program
+    elif r.script is not None or r.module:
+        new = None  # `python3 run.py <<EOF`: the heredoc is the script's input
+    else:
+        new = c.heredoc() or c.herestring()  # `python3 - arg ...`: stdin is the program
+    if legacy and new and legacy != new:
+        return legacy + "\n" + new
+    return new or legacy
 
 
 GUARD_PARTS = re.compile(r"^(settings[^/]*\.json|hooks|bin|director|agent-framework\.local\.json)$", re.I)
