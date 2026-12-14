@@ -1612,10 +1612,6 @@ def expanded_names(text):
     return out
 
 
-GH_POST_OPTS = ("--body", "-b", "--title", "-t", "--message", "-m", "--notes", "-n", "--description", "-d",
-                "--field", "-F", "--raw-field", "-f")
-
-
 def source_segments(command):
     """The simple-command spans of `command` as typed: heredoc bodies and `#`
     comments dropped, split at unquoted `;` `&` `|` and newlines (not inside
@@ -1682,6 +1678,10 @@ def gh_live_names(command):
     for x in mine:
         live |= expanded_names(x)
     return live
+
+
+GH_POST_OPTS = ("--body", "-b", "--title", "-t", "--message", "-m", "--notes", "-n", "--description", "-d",
+                "--field", "-F", "--raw-field", "-f")
 
 
 def gh_posted_secret_var(c, tainted, loop_vars=(), values=(), command=None):
