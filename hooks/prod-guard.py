@@ -1559,7 +1559,8 @@ EXEC_KUBE_VALUE = {"-n", "--namespace", "-c", "--container", "--context", "--req
                    "--pod-running-timeout"}
 EXEC_PLAIN = re.compile(r"^[\w.:/@-]+$")
 EXEC_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?:#[\w./-]*)?\})$")   # $P, ${P#pod/}
-CONN_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?::-[\w.-]*)?\})$")   # $U, ${U:-app}
+_CONN_NAME = r"(?:POSTGRES|PG|MYSQL|MARIADB|DB)_?(?:USER|DB|DATABASE|HOST|NAME)"
+CONN_VAR = re.compile(r"^\$(?:%s|\{%s(?::-[\w.-]*)?\})$" % (_CONN_NAME, _CONN_NAME))   # $PGUSER, ${POSTGRES_DB:-app}
 CONN_PLAIN = re.compile(r"^[\w.:-]+$")
 INPUT_REDIRECTS = {"<", "<<", "<<-", "<<<", "<&", "<>"}
 POD_BIN = re.compile(r"^/(?:usr/)?(?:local/)?s?bin/([\w.-]+)$")
@@ -1610,6 +1611,11 @@ def opt_parse(args, noval="", val="", nolong=(), vallong=(), digits=False):
     return opts, pos
 
 
+EXEC_SPECIAL_VARS = {"_", "PWD", "OLDPWD", "REPLY", "IFS", "PIPESTATUS", "RANDOM", "LINENO", "SECONDS"}
+EXEC_BINDERS = re.compile(
+    r"\b(?:mapfile|readarray|source|eval|declare|typeset|let|getopts|read)\b|printf\s+-v|(?:^|[\s;&|(])\.\s")
+
+
 def exec_value_ok(v, c, shell_vars):
     """A kubectl option or target value: plain text, or a lone variable that
     nothing in the line can have made multi-word (`for`/`read` loops, a
@@ -1619,10 +1625,14 @@ def exec_value_ok(v, c, shell_vars):
     if not EXEC_VAR.match(v):
         return False
     name = re.match(r"\$\{?(\w+)", v).group(1)
+    if name in EXEC_SPECIAL_VARS or name.startswith("BASH"):
+        return False
     if name in shell_vars or name in c.assigns:
         return False  # shellparse expands what it can resolve; what is left is unresolved
-    return not re.search(r"\bfor\s+%s\b|\bread\b[^;\n|&]*\b%s\b|\bselect\s+%s\b" % ((re.escape(name),) * 3),
-                         _EVAL_COMMAND)
+    # A variable nobody in the line binds comes from the caller's environment. Any
+    # builtin that can bind or split one (read, mapfile, printf -v, source, …) fails.
+    return not (EXEC_BINDERS.search(_EVAL_COMMAND) or re.search(
+        r"\bfor\s+%s\b|\bselect\s+%s\b" % ((re.escape(name),) * 2), _EVAL_COMMAND))
 
 
 def exec_kube_shape(c, shell_vars):
@@ -1680,7 +1690,9 @@ RO_SQL_EXTRAS = re.compile(
     r"|pg_advisory\w*|pg_backup\w*|pg_start_backup|pg_stop_backup|pg_wal_replay\w*|pg_import_\w+"
     r"|pg_logical_\w+|txid_\w+|pg_file_\w+|brin_\w*summarize\w*|gin_clean_pending_list"
     r"|pg_stat_statements_reset|pg_try_advisory\w*|pg_(?:clear|restore|set)_\w*stats"
-    r"|pg_authid|pg_shadow|pg_user_mappings?|authentication_string)\b|\bmysql\.user\b"
+    r"|pg_authid|pg_shadow|pg_user_mappings?|authentication_string|global_priv|slave_master_info"
+    r"|(?:master|replica|slave)_\w*info|pg_subscription|subconninfo|user_mapping_options|srvoptions)\b"
+    r"|\bmysql\b\s*`?\s*\."
     r"|\bset\s+(?:session\s+|local\s+)?(?:characteristics\s+as\s+)?transaction\s+read\s+write",
     re.I)
 DB_RO = {
@@ -1696,6 +1708,40 @@ DB_RO = {
 DB_RO["mariadb"] = DB_RO["mysql"]
 
 
+SQL_STRING = re.compile(r"'(?:[^']|'')*'")
+SQL_CALL = re.compile(r'(\.\s*)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z_0-9]*)\s*\(')
+SQL_PAREN_WORDS = {  # keywords that may sit in front of `(`
+    "in", "from", "and", "or", "not", "where", "select", "as", "on", "using", "exists", "any", "all", "some",
+    "over", "by", "values", "union", "intersect", "except", "join", "when", "then", "else", "case", "having",
+    "limit", "offset", "between", "like", "ilike", "is", "distinct", "filter", "group", "order", "lateral",
+    "array", "cast", "with", "partition",
+}
+SQL_PURE = {
+    "count", "sum", "min", "max", "avg", "coalesce", "nullif", "lower", "upper", "length", "now", "date_trunc",
+    "to_char", "extract", "round", "array_agg", "string_agg", "greatest", "least", "pg_size_pretty",
+    "pg_database_size", "pg_relation_size", "pg_total_relation_size", "version", "current_user", "current_date",
+    "date_part", "abs", "substring", "trim", "concat",
+}
+SQL_JSON_READ = re.compile(r"jsonb?_(?:array_length|array_elements|array_elements_text|each|each_text|"
+                           r"extract_path|extract_path_text|object_keys|typeof|pretty|path_query\w*|path_exists)")
+
+
+def sql_calls_ok(t):
+    """Function calls are an allow-list: every `name(` must be a keyword or a known
+    pure function; qualified (`s.f(`) and quoted (`"f"(`) calls never pass."""
+    if "$" in t or "`" in t or re.search(r"\banaly[sz]e\b|^explain\s*\(", t, re.I):
+        return False
+    body = SQL_STRING.sub("''", t).replace("''", "")
+    if "'" in body:
+        return False  # an unbalanced quote
+    for m in SQL_CALL.finditer(body):
+        dot, ident = m.groups()
+        n = ident.lower()
+        if dot or ident.startswith('"') or not (n in SQL_PAREN_WORDS or n in SQL_PURE or SQL_JSON_READ.fullmatch(n)):
+            return False
+    return True
+
+
 def read_only_sql(s):
     """True for exactly one plain read statement (a query, or a psql \\d / \\l)."""
     t = s.strip()
@@ -1707,7 +1753,7 @@ def read_only_sql(s):
         return bool(PSQL_META_RO.match(t))
     if "\\" in t or not RO_SQL_START.match(t):
         return False
-    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t))
+    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t)) and sql_calls_ok(t)
 
 
 def judge_db(name, words, allow_vars):
@@ -1731,6 +1777,9 @@ def judge_db(name, words, allow_vars):
         return None
     if any(not re.fullmatch(r"[\w.-]+", p) for p in pos):
         return None
+    dbs = [v for o, v in opts if o in ("-D", "-d", "--database", "--dbname")] + pos
+    if any(d.lower() == "mysql" for d in dbs):
+        return None  # the `mysql` schema holds the credential tables
     probe = shellparse.Simple()
     probe.argv = [name] + args
     if db_write(probe, "/"):
