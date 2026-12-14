@@ -10,33 +10,55 @@ no criteria: ask for them before reviewing.
 
 ## Depth
 
-- **One reviewer** (top tier), all lenses in one pass: the default. It catches as
-  much as a three-lens panel for about half the tokens and half the triage.
-- **Panel**, started in parallel in one message, when the diff touches a risky path:
-  the `DEFAULT_RISKY_PATHS` globs in
-  [Innogando/github-workflows `code-review/review.py`](https://github.com/Innogando/github-workflows/blob/main/code-review/review.py)
-  (infra/deploy, CI secrets and workflows, auth, migrations, money/billing). As of
-  14/12 the constant is not on `main` yet — use the [Risky detection section in
-  github-workflows#183](https://github.com/Innogando/github-workflows/pull/183)
-  until that PR merges, then switch the link to the file above (one source of truth;
-  do not copy the globs here).
-  - `spec` — may be Claude (`Agent`, `subagent_type: reviewer`): every acceptance
-    criterion implemented, with evidence? Anything built that the spec doesn't ask for?
-  - `correctness` — **non-Anthropic**, via `delegate_task` (first choice and
-    alternatives from `docs/model-routing.md`: Gemini through Cursor, Gemini through
-    Antigravity, Codex/OpenAI). Brief: inputs or states that give wrong output,
+**The reviewer vendor is never the author vendor.** It holds for every reviewer.
+Find the author first (the PR's agent or branch; most changes are written by Claude
+agents). Routing and evidence are in `docs/model-routing.md`.
+
+Classify the PR first and record it in one line (for example `RISKY: (b) hooks/`).
+
+- **SMALL**: one reviewer, all lenses in one pass, the non-author vendor.
+  - Claude author: Astra (Codex provider, `reasoningEffort` medium).
+  - Codex author: Claude Opus (`Agent`, `subagent_type: reviewer`).
+  - Other author (Cursor, Grok, ...): Astra, or Claude if the author is Astra's vendor.
+- **RISKY**: two reviewers in parallel, in one message. Reviewer 1 is the non-author
+  vendor, as above. Reviewer 2 is a fresh-context adversarial reviewer ("find what
+  the first review missed"), of a different vendor where possible.
+  - Claude author: Astra + a fresh adversarial Claude (`Agent`, `subagent_type: reviewer`).
+  - Codex author: Claude Opus + a fresh adversarial Astra if available, else a second fresh adversarial Claude.
+  - Other author: Astra + a fresh adversarial Claude.
+  - Reviewer 1 uses the `correctness` brief: inputs or states that give wrong output,
     crash, lose data or leak secrets; the rollback path; run the touched tests; and
     the two questions verbatim:
     - "Which test or check would fail if this change were wrong? If none would, that is a finding."
     - "What else should this change have touched (callers, sibling workflows or steps, other environments)?"
-    It is slower (about 10 min). Most of our code is written by Claude agents, and
-    models find fewer bugs in their own vendor's code ([model
-    inversion](https://www.greptile.com/blog/model-inversion)); the D4 metric in
-    [github-workflows#183](https://github.com/Innogando/github-workflows/pull/183)
-    may revise this.
+  - Reviewer 2 also checks the `spec`: every acceptance criterion implemented, with
+    evidence? Anything built that the spec doesn't ask for?
+  - Slower than one pass (about 10 min). Models find fewer bugs in their own
+    vendor's code ([model inversion](https://www.greptile.com/blog/model-inversion)).
+
+**A PR is RISKY if ANY of these hold:**
+
+a. It touches a `DEFAULT_RISKY_PATHS` glob in
+   [github-workflows `code-review/review.py`](https://github.com/Innogando/github-workflows/blob/feat/183-review-roles/code-review/review.py)
+   (branch `feat/183-review-roles`, PR #184, open; or `main` once #184 merges).
+   Link it, do not copy the globs. Its default globs skip `.md` files.
+b. Paths or areas, including categories those globs lack:
+   - hooks or guards that fail closed: `hooks/`, `*guard*`, `.claude/settings*.json`, `policies/*.schema.json`;
+   - CI/CD: `.github/workflows/`, deploy, Kargo/Argo, Helm, terraform, k8s manifests;
+   - auth, permissions, tokens, secrets;
+   - migrations or data writes: `migrations/`, `alembic/`, SQL DDL, backfill scripts;
+   - money, billing, payments, invoices, Holded;
+   - public API contracts: OpenAPI, route signatures, MCP tool schemas, webhook payloads.
+c. The diff is over 400 changed lines or over 15 files, excluding lockfiles, generated files and snapshots.
+d. The change deletes or weakens a test or check.
+
+SMALL = none of the above: docs, copy, config tweaks with no behaviour change on a
+risky surface, tests-only, small refactors.
+
+- When in doubt, or when the PM/director judges a SMALL PR risky, use two. Never
+  downgrade a mechanical RISKY to one.
 - No separate tests, conventions or validator reviewers: they add triage and caught
   nothing extra. Written rules belong in lint and hooks.
-- Docs-only, lockfile and config-value diffs get one reviewer at most.
 
 Every brief asks for **places the change should also have touched** (sibling
 steps, callers, other environments), not only the changed lines. The correctness
@@ -46,27 +68,25 @@ One PR per reviewer, never several. Reviewers are fresh subagents with read-only
 tools; they see the diff and the spec, never the author's conversation. End each
 brief with "skip style; skip nits".
 
-The single pass and `spec` on a risky PR start with `Agent` and
-`subagent_type: reviewer`: it is pinned to the top tier and can't edit. Don't
-pass `model`; it overrides the pin (and an unpinned subagent falls back to the
-session's default subagent model, which may be a lower tier). `correctness` on a
-risky PR always starts with `delegate_task` (no subagent type): open its brief
-with "Act as the `reviewer` agent in `~/.claude/agents/reviewer.md`: read-only,
-return only the JSON verdict", and pick a top-tier non-Anthropic model in its
-target per `docs/model-routing.md`.
+Claude reviewers start with `Agent` and `subagent_type: reviewer`: it is pinned to
+the top tier and can't edit. Don't pass `model`; it overrides the pin (and an
+unpinned subagent falls back to the session's default subagent model, which may be a
+lower tier). Non-Claude reviewers always start with `delegate_task` (no subagent
+type): open the brief with "Act as the `reviewer` agent in
+`~/.claude/agents/reviewer.md`: read-only, return only the JSON verdict", and set
+the target per `docs/model-routing.md`:
+- Astra: Codex provider; pick Astra in `orchestrator_capabilities`, `reasoningEffort: medium`.
 
 Effort: reviewers run at medium. Ask for high only on a hard security or design review, with a line
 `Effort: high because <reason>` in the brief (the `effort-guard` hook denies high without it). Through `delegate_task` set `effort: medium` in
 `target.options`, and never write the keyword that maximises reasoning in a brief.
 
-A reviewer's provider at its limit (Codex, Cursor, Gemini or Claude): never wait for a reset. When the
-**correctness** provider is at its limit, move at once to the next **non-Anthropic** alternative in
-`model-routing.md`; the correctness vendor must always differ from the spec vendor. If no
-non-Anthropic provider is left, run correctness on Claude with the adversarial prompt ("find what the
-first review missed") and add "no second vendor" (and "correctness on Anthropic") to the verdict's
-`not_checked`, plus the "Limits hit" inbox line. If the **spec** provider (Claude) is at its limit, spec
-may move to another vendor as long as it is not the correctness vendor. Never wait more than 10 minutes
-on a quota.
+A reviewer's provider at its limit (Codex or Claude): never wait for a reset.
+Move at once to the next reviewer that is not the author's vendor, per
+`docs/model-routing.md`. If only the author's vendor is left, run a fresh adversarial
+reviewer of that vendor ("find what the first review missed") and add "no second
+vendor" to the verdict's `not_checked`. Every switch gets a "Limits hit" inbox line.
+Never wait more than 10 minutes on a quota.
 
 ## Output contract
 
@@ -80,10 +100,19 @@ with `evidence` and `proof_level`, and `not_checked`.
 
 - A `met`/`unmet` without evidence is not a verdict: respawn that reviewer once,
   then report it as a gap.
+- A finding that already reproduces on the base branch is demoted: it does not
+  block. File it as a follow-up issue and add one line to the merged list per
+  demotion, with the base-branch evidence (file:line or command + output there).
+  Check this for every `block`/`fix` finding, most of all Astra's (it over-rates
+  severity). Nits are demoted too. Exception: a finding that is what the PR's issue
+  asks to fix stays an unmet criterion.
 - You are the lead: merge duplicates (findings two reviewers raised independently go
   first), drop nits, and bucket the rest as act on / consider / noted / dismissed,
   one-line reason each.
-- A new commit voids every verdict. Re-run only the reviewers whose area the fix touched.
+- A new commit voids every verdict. Re-run only the reviewer(s) whose findings were
+  fixed. On RISKY PRs add one final full pass (both reviewers) on the final head
+  before merge. The merging head always needs a passing verdict from the non-author
+  vendor (or "no second vendor" in `not_checked` when none is available).
 - At most two fix rounds. What is left after that goes to the inbox (blockers) or
   a follow-up issue (the rest). Never a third loop.
 - This skill never applies fixes, posts comments or merges; it returns the list.
