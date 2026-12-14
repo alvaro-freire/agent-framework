@@ -601,7 +601,12 @@ class _ReadOnly:
                 _no("module chain %s used as a value" % q)  # `pp = os.path; pp.sys...`
             _no("module attribute %s" % q)
         if isinstance(par, ast.Attribute) and par.value is n:
-            return  # an intermediate attribute: `a.b.c`, the outermost one decides
+            # an intermediate attribute on a non-module root (`a.b.c`): only plain
+            # data fields may be walked through, never `p.parser.sys.path...`,
+            # `p._flavour.sys` or `q.parser.os`, which reach a module
+            if a in RO_DATA_ATTRS:
+                return
+            _no("intermediate attribute %s" % a)
         if a in RO_DATA_ATTRS:
             return
         # a bound method (or unknown attribute) as a value

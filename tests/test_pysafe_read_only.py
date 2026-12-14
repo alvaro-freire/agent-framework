@@ -77,6 +77,14 @@ class ReadOnlyHardening(unittest.TestCase):
             "print(list(map(str, [1])), isinstance(1, (str, int)))",
         )
 
+    def test_item4_module_reached_through_a_non_module_root(self):
+        self.no(
+            "from pathlib import Path\nPath('.').parser.sys.path.insert(0, '/tmp/x')",
+            "from pathlib import Path\nPath('.')._flavour.sys.path.insert(0, '/tmp/x')",
+            "from pathlib import Path\np = Path('.')\nq = p.parent\nq.parser.sys.path.append('/tmp/x')",
+        )
+        self.yes("from pathlib import Path\nprint(Path('.').parent.parent.name, Path('.').stat().st_size)")
+
     def test_e_handle_in_a_variable_and_with_variable(self):
         self.yes(
             "p='%s'\nwith open(p) as f:\n  print(f.read())" % G,
@@ -128,12 +136,61 @@ class ProdGuardIsolated(tg.R3Base):
         code = "import json; print(open('%s').read())" % self.config
         plain = self.sh('python3 -c "%s"' % code, cwd=self.scratch)
         self.assertDeny(plain, "plain")
+        self.assertIn("python3 without -I naming a guard file", plain["permissionDecisionReason"])
+        self.assertIn("python3 -I", plain["permissionDecisionReason"])
+        self.assertNotIn("Ask in the inbox", plain["permissionDecisionReason"])
         for form in ('python3 -I -c "%s"', 'python3 -Ic "%s"'):
             self.assertNoDeny(self.sh(form % code, cwd=self.scratch), form)
         heredoc = "python3 - <<'EOF'\n%s\nEOF" % code
         self.assertDeny(self.sh(heredoc, cwd=self.scratch), heredoc)
         heredoc = "python3 -I - <<'EOF'\n%s\nEOF" % code
         self.assertNoDeny(self.sh(heredoc, cwd=self.scratch), heredoc)
+
+
+class ClusteredAndMisplacedFlags(tg.R3Base):
+    """Fix round 1: `-Ic` clusters are parsed; `-W -I` / `-X -I` are not isolated."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.dir, "repo")
+        os.makedirs(os.path.join(self.repo, ".claude"))
+        with open(os.path.join(self.repo, ".claude", "settings.json"), "w") as f:
+            json.dump({"hooks": {"Stop": []}}, f)
+
+    def test_clustered_c_guard_write_denied(self):
+        w = "open('%s','w').write('x')" % self.config
+        for cmd in ('python3 -Ic "%s"' % w, 'python3 -IEc "%s"' % w, 'python3 -I -c "%s"' % w,
+                    "python3 -Ic <<'EOF'\n%s\nEOF" % w, "python3 -IEc <<'EOF'\n%s\nEOF" % w,
+                    "python3 -I - <<'EOF'\n%s\nEOF" % w):
+            self.assertDeny(self.sh(cmd, cwd=self.dir), cmd)
+
+    def test_clustered_c_settings_write_denied(self):
+        w = "open('.claude/settings.json','w').write('{\\\"hooks\\\": {}}')"
+        for cmd in ('python3 -Ic "%s"' % w, 'python3 -IEc "%s"' % w):
+            self.assertDeny(self.sh(cmd, cwd=self.repo), cmd)
+        cmd = "python3 -Ic 'import sys;open(sys.argv[1],\"w\").write(\"hooks\")' .claude/settings.json"
+        self.assertDeny(self.sh(cmd, cwd=self.repo), cmd)
+
+    def test_value_flag_before_I_is_not_isolated(self):
+        code = "import json; print(open('%s').read())" % self.config
+        for cmd in ('python3 -W ignore -I -c "%s"' % code, 'python3 -X dev -I -c "%s"' % code,
+                    'python3 -W -I -c "%s"' % code, 'python3 -X -I -c "%s"' % code):
+            self.assertDeny(self.sh(cmd, cwd=self.dir), cmd)
+        self.assertNoDeny(self.sh('python3 -I -c "%s"' % code, cwd=self.dir), "-I")
+
+    def test_settings_unproven_python_gets_a_hint(self):
+        for cmd in (
+            """python3 -c "import json; print(json.load(open('.claude/settings.json'))['hooks'])\"""",
+            """python3 -W -I -c "print(open('.claude/settings.json').read())\"""",
+            """python3 -I -c "import pprint; pprint.pprint(open('.claude/settings.json').read(), width=9) # hooks\"""",
+        ):
+            out = self.sh(cmd, cwd=self.repo)
+            self.assertDeny(out, cmd)
+            msg = out["permissionDecisionReason"]
+            self.assertIn("not provably read-only", msg, cmd)
+            self.assertIn("to read it use the Read tool, jq, or `python3 -I` with plain json/print".lower(),
+                          msg.lower(), cmd)
+            self.assertNotIn("with hooks or guard env", msg, cmd)
 
 
 class ProjectSettingsWrites(tg.R3Base):

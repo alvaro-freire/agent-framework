@@ -2833,6 +2833,17 @@ class Fix18ProdGuard(R3Base):
             self.assertDeny(self.sh("python3 -I -c \"%s\"" % code.replace('"', "'")), code)
 
 
+    def test_row4_handle_shapes_denied(self):
+        g = self.config
+        for code in (
+            "h=open('%s')\nopen(h.name,'w')" % g,
+            "h=open('%s')\nimport os\nos.remove(h.name)" % g,
+            "h=open('%s')\nh.write('x')" % g,
+            "h=open('%s')\nh.truncate()" % g,
+            "h=open('%s')\nprint(h.fileno())" % g,
+        ):
+            self.assertDeny(self.py(code), code)
+
     def py(self, code):
         return self.sh("python3 -I - <<'EOF'\n%s\nEOF" % code)
 
@@ -2850,6 +2861,7 @@ class Fix18ProdGuard(R3Base):
             "import json\nG = '%s'\njson.load(open(G))" % g,
             "import os\nfrom pathlib import Path\nLIT='~/.claude/settings.json'\nprint(Path(os.path.expanduser(LIT)).exists())",
             "with open('%s', errors='ignore') as f: print(f.read())" % g,
+            "with_ = open('%s')" % g,
             "p = '%s'\nwith open(p) as f:\n  print(f.read())" % g,
             "h = open('%s')\nprint(h.read())" % g,
             "import os\nfor e in os.scandir('%s/.claude/hooks'): print(e.name, e.is_file())" % home,

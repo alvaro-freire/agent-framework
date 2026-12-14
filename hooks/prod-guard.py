@@ -349,6 +349,11 @@ EXEC_HINT = (
     "Read-only prod queries go through the read-only wrapper (prod-ro.sh); other "
     "execs need an approved inbox item: `PROD_WRITE_OK=inbox/<date>.md#<id> kubectl exec …`."
 )
+PLAIN_PY_MARK = "without -I naming a guard file"
+PLAIN_PY_HINT = ("prod-guard: python3 without -I naming a guard file: without -I the cwd is on sys.path and a "
+                 "planted module runs unproven. For a read use `python3 -I` or the Read tool.")
+UNPROVEN_MARK = "naming a project settings file that is not provably read-only"
+UNPROVEN_HINT = ("To read it use the Read tool, jq, or `python3 -I` with plain json/print.")
 SELF_HINT = (
     "Never tier: the guards' own state, config, hooks and settings are not "
     "agent-writable (disabling a guard). Ask in the inbox; the person edits them."
@@ -542,6 +547,12 @@ INTERP_VALUE_FLAGS = {
 }
 
 
+def inline_cluster(a):
+    """`-Ic`, `-IEc`, `-pe`: a cluster of letters whose last one takes the program."""
+    return a.startswith("-") and not a.startswith("--") and len(a) > 2 and a[1:].isalpha() \
+        and a[-1] in "ceE"
+
+
 def code_of(c):
     """Inline program text of an interpreter call, else None."""
     if c.name in ("awk", "gawk"):
@@ -552,15 +563,17 @@ def code_of(c):
     for i, a in enumerate(c.argv[1:], 1):
         if skip:
             skip = False
-        elif a in vflags:
+        elif a in vflags or (len(a) > 2 and a[:1] == "-" and a[1:2] != "-" and a[1:].isalpha()
+                             and "-" + a[-1] in vflags):
             skip = True  # `python3 -W ignore -c CODE`: the value is not the program
-        elif a in ("-c", "-e", "-E", "--eval", "-p") and i + 1 < len(c.argv):
+        elif (a in ("-c", "-e", "-E", "--eval", "-p") or inline_cluster(a)) and i + 1 < len(c.argv):
             return c.argv[i + 1]
     skip = False
     for a in c.argv[1:]:
         if skip:
             skip = False
-        elif a in vflags:
+        elif a in vflags or (len(a) > 2 and a[:1] == "-" and a[1:2] != "-" and a[1:].isalpha()
+                             and "-" + a[-1] in vflags):
             skip = True
         elif a == "-":
             return c.heredoc() or c.herestring()  # `python3 - arg ...`: stdin is the program
@@ -614,26 +627,15 @@ def code_touches_guard(code, cwd, python=False, plain_python=False):
 
 
 def isolated_python(name, args):
-    """True when a python interpreter call carries `-I` among the flags before
-    the program (`-I -c CODE`, `-I -`, `-I script`, `-Ic CODE`). Only then does
-    `read_only()` prove the whole run: without `-I` the cwd is on sys.path and a
-    planted `json.py` runs unproven. `-W`/`-X`/`-c`/`-m` end the cluster (the
-    rest is their value)."""
-    if not os.path.basename(name).startswith("python"):
+    """True when a python interpreter call starts with `-I` (`-I -c CODE`, `-I -`,
+    `-I script`) or a cluster that starts with `-I` and ends in `c` (`-Ic`,
+    `-IEc`), as director-guard requires. Only then does `read_only()` prove the
+    whole run: without `-I` the cwd is on sys.path and a planted `json.py` runs
+    unproven. `-W -I` / `-X -I` do not count (`-I` is then a flag's value)."""
+    if not os.path.basename(name).startswith("python") or not args:
         return False
-    for a in args:
-        if a == "-" or not a.startswith("-"):
-            return False
-        if a.startswith("--"):
-            continue
-        for ch in a[1:]:
-            if ch == "I":
-                return True
-            if ch in "cmWX":
-                break
-        if any(ch in "cm" for ch in a[1:]):
-            return False  # the program starts here and no -I came first
-    return False
+    a = args[0]
+    return a == "-I" or (a.startswith("-I") and inline_cluster(a) and a[-1] == "c")
 
 
 def interp_path_args(name, args, code, cwd, vflags=None):
@@ -647,8 +649,10 @@ def interp_path_args(name, args, code, cwd, vflags=None):
             pos = pos[1:]
     else:
         vflags = INTERP_VALUE_FLAGS.get(name, set())
-        pos = [a for a in shellparse.positional(args, takes_value=INLINE_FLAGS | vflags) if a and a != "-"]
-        if not code and pos and not (INLINE_FLAGS & set(args)) and "-" not in args:
+        clusters = {a for a in args if inline_cluster(a)}
+        pos = [a for a in shellparse.positional(args, takes_value=INLINE_FLAGS | vflags | clusters)
+               if a and a != "-"]
+        if not code and pos and not (INLINE_FLAGS & set(args)) and not clusters and "-" not in args:
             pos = pos[1:]  # the script file; with `-` stdin is the program and every word is an argument
     return [shellparse.resolve(a, cwd) for a in pos]
 
@@ -846,9 +850,11 @@ def self_reason(c, cwd, mention):
         return None
     if name in shellparse.INTERPRETERS or name in ("awk", "gawk"):
         code = code_of(c) or ""
-        if code and code_touches_guard(code, cwd, python=isolated_python(name, args),
-                                                   plain_python=os.path.basename(name).startswith("python")
-                                                   and not isolated_python(name, args)):
+        iso = isolated_python(name, args)
+        plain = os.path.basename(name).startswith("python") and not iso
+        if code and code_touches_guard(code, cwd, python=iso, plain_python=plain):
+            if plain and _pysafe is not None and _pysafe.read_only(code):
+                return name + " " + PLAIN_PY_MARK
             return name + " code writing a guard file"
         script_args = interp_path_args(name, args, code, cwd)
         if any(relates(p) for p in script_args):
@@ -959,11 +965,15 @@ def project_settings_bash(c, cwd, raw, upstream=()):
             sources += [shellparse.resolve(a, cwd) for a in shellparse.positional(u.argv[1:]) if a]
     if c.name == "dd":
         targets += [shellparse.resolve(a[3:], cwd) for a in args if a.startswith("of=")]
+    unproven = False
+    iso = False
     if c.name in shellparse.INTERPRETERS:
         code = code_of(c) or ""
-        writes = (not _pysafe.read_only(code)) if (
-            _pysafe is not None and os.path.basename(c.name).startswith("python")) \
-            else bool(WRITE_CODE.search(code))
+        writes = bool(WRITE_CODE.search(code))
+        if not writes and os.path.basename(c.name).startswith("python"):
+            iso = isolated_python(c.name, args)
+            unproven = _pysafe is None or not (iso and _pysafe.read_only(code))
+            writes = unproven
         if writes:
             targets += interp_path_args(c.name, args, code, cwd)
             for lit in re.findall(r"['\"]([^'\"\s]*\.claude/settings[^'\"/\s]*\.json)['\"]", code):
@@ -971,6 +981,8 @@ def project_settings_bash(c, cwd, raw, upstream=()):
     hits = [t for t in targets if is_project_settings(t) and not relates(t)]
     if not hits:
         return None
+    if unproven and not WRITE_CODE.search(code) and (not iso or HOOKY_TEXT.search(raw)):
+        return "python " + UNPROVEN_MARK + " (" + hits[0] + ")"
     if HOOKY_TEXT.search(raw):
         return "writes " + hits[0] + " with hooks or guard env in it"
     old = _read(hits[0])
@@ -3113,7 +3125,12 @@ def decide(data, cfg, findings):
         return None
     kinds = {k for k, _ in enforced}
     reason = "; ".join(r for _, r in enforced)
-    if "self" in kinds:
+    self_reasons = [r for k, r in enforced if k == "self"]
+    if self_reasons and all(PLAIN_PY_MARK in r for r in self_reasons):
+        return PLAIN_PY_HINT + " (" + reason + ")"
+    if self_reasons and all(UNPROVEN_MARK in r for r in self_reasons):
+        hint = UNPROVEN_HINT
+    elif "self" in kinds:
         hint = SELF_HINT
     elif "secret" in kinds:
         hint = "Never tier: this prints a secret. " + SECRET_HINT
