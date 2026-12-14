@@ -220,7 +220,9 @@ class ModeTests(Base):
 
     def test_tell_me_when_merged_reason(self):
         out = self.run_hook("Tell me when it's merged.")
-        self.assertIn("background gh loop", out["reason"])
+        self.assertIn("MERGE-ASK", out["reason"])
+        self.assertIn("merge-ask", out["reason"])
+        self.assertNotIn("gh loop", out["reason"])
 
     def test_inbox_mode(self):
         self.config(PAST, on_flag="inbox")

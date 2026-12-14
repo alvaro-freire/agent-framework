@@ -12,7 +12,7 @@ background (read-only token; checks every 10 s; exits on a message from anyone
 but you). Stay silent until it exits; relaunch on `timeout`. Never use cron,
 `/loop` or watcher agents for this. For PRs waiting on a person's merge, write a
 MERGE-ASK line (`bin/merge-ask <pr-url> --after "<next step>"`); the watcher wakes you.
-Checks and reviews: `watch_pull_request`. Never ask them to tell you "merged".
+Checks and reviews: T3 `watch_pull_request` in a top-level thread; elsewhere a background `gh` loop that exits on a change. Never ask them to tell you "merged".
 
 ## Repo hygiene
 

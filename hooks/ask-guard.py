@@ -23,7 +23,7 @@ Never flagged (false negatives are fine, false positives are not):
     that does not end with the question.
 
 Also flagged (verb "tell-me-when-merged"): "tell me when it's merged", "avísame cuando lo
-mergees", "dime cuando esté mergeado". The fix is a background `gh` loop on the PR, so
+mergees", "dime cuando esté mergeado". The fix is a MERGE-ASK line (`merge-ask`) and finishing the turn, so
 this one is flagged for any repo and tier.
 
 Rollout: until `guards.ask_guard.enforce_from` (a date in ~/.claude/agent-framework.local.json,
@@ -440,10 +440,10 @@ def inbox_append(session_id, question, verb):
 
 def reason_for(verb, director):
     if verb == "tell-me-when-merged":
-        base = ("Start a background gh loop on the PR instead of asking the person to tell you "
-                "it was merged: `while [ \"$(gh pr view N -R OWNER/REPO --json state -q .state)\" = OPEN ]; "
-                "do sleep 60; done` with run_in_background, and act when it exits.")
-        return base + (" You are a director: have the PM start it." if director else "")
+        base = ("Do not ask the person to tell you it was merged. Write a MERGE-ASK line with "
+                "`~/.claude/bin/merge-ask <pr-url> --after \"<next step>\"` and finish; "
+                "merge-watch wakes you when it merges.")
+        return base + (" You are a director: have the PM write it." if director else "")
     base = ("Your last message asks the person for permission to do work the autonomy policy "
             "already allows (Do / Do and log). ")
     if director:

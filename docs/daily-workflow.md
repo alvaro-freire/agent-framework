@@ -59,7 +59,7 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
   `SLACK_WAIT_MATCH` when set. No cron, no `/loop`, no watcher agents.
 - Workers: one `t3_background_wait` on all in-flight ids, or report files. A
   notification that changes nothing gets no reply.
-- PRs: a background `gh` loop that exits when checks or reviews change.
+- PRs: T3 `watch_pull_request` in a top-level thread; elsewhere a background `gh` loop that exits on a change. A merge that needs a person: MERGE-ASK line.
 
 ## Handoff rules
 
