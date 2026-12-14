@@ -24,9 +24,11 @@ read only the block or blocks with the newest date.
 - Every pending item in a handoff is an old claim. Ask the PM for its live
   status (a status line or report path) before you report it, and say "not
   checked" when it hasn't. Don't poll `gh` yourself.
-- A pending merge that needs the person gets a background `gh` loop on the PR
-  (`run_in_background`, exits when the state changes), started through the PM. The report says "I am
-  watching it". Never ask the person to tell you it was merged.
+- First step: read `## Merged, nobody waiting` in the recent inboxes and any `MERGE-ASK ... state=merged`
+  line whose `woke` is not `sent`, and act on their `after`.
+- A pending merge that needs the person carries a MERGE-ASK line in the inbox; `merge-watch` marks it
+  (`state=merged sha=...`) and wakes the waiting thread. Do not start `gh` loops for these. Never ask the
+  person to tell you it was merged.
 - Report in four lines: what changed since the handoff, what needs the person
   (link or exact command), what you are doing, and who you are waiting on.
 - Start one PM per workstream with `delegate_task`; never start workers (no
@@ -39,8 +41,7 @@ read only the block or blocks with the newest date.
   in the background, once per thread. In a busy channel or DM, set
   `SLACK_WAIT_FROM=<user_id>` and/or `SLACK_WAIT_MATCH=<regex>` so only the reply
   you need wakes you. Never use `/loop`, cron or watcher agents; they go idle. PR waits belong to the PM.
-- Every inbox item that waits on the person's merge goes to the PM, which runs the
-  background `gh` loop that exits when the PR leaves OPEN and reports when it fires.
+- Every inbox item that waits on the person's merge gets a MERGE-ASK line (`bin/merge-ask`, through the PM).
 - Message the person only through the inbox: numbered questions, each with a
   default. Write it as soon as an item would block work.
 

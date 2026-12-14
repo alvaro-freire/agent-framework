@@ -44,11 +44,35 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `hooks/effort-guard.py` | PreToolUse on `Agent` and `delegate_task`: denies the top effort level or `high`/`xhigh`/`max` effort (also the keyword in a brief, and an unset effort on a Claude `delegate_task`) without an `Effort: high because <reason>` line in the brief; logs every grant. Observe-only until its date |
 | `hooks/ask-guard.py` | Stop: flags a final message that asks yes/no permission for Do / Do and log work (merge in an internal repo, launch an agent, push, publish a draft, "¿sigo?") or says "tell me when it's merged"; observe first, then block or write to the inbox |
 | `agents/` | pinned subagent definitions: `reviewer` (top, read-only), `implementer` (normal), `scout` (small, read-only) |
+| `bin/merge-ask` | writes the `MERGE-ASK` line for a PR that waits on a person's merge (`merge-ask <pr-url> --after "<next step>"`; thread defaults to `$T3CODE_THREAD_ID`) |
+| `bin/merge-watch` | launchd job: marks `MERGE-ASK` lines when their PR is merged or closed and wakes the waiting thread |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread (`SLACK_WAIT_FROM`, `SLACK_WAIT_MATCH` narrow it) |
 | `bin/claude-inflight` | counts live Claude runs against the cap; exits 1 when full |
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
 | `policies/review-verdict.schema.json` | the reviewer output contract |
 | `templates/` | examples of the private `*.local.*` files and a `CLAUDE.md` snippet |
+
+## Merge watcher
+
+A merge that needs a person gets a machine-readable line in the day's inbox, written with
+`bin/merge-ask <pr-url> --after "<next step>" [--fallback <thread>]`; then the agent finishes its turn
+(no polling, never "tell me when it's merged"):
+
+```
+MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] state=open after="<next step>" asked=<UTC ISO minutes>
+```
+
+`bin/merge-watch` (a launchd job, every 2 minutes) rewrites that line in place when the PR is merged or
+closed: `state=merged sha=<merge commit> by=<login> at=<UTC> woke=sent` (`state` is
+`open|merged|closed|expired`, `woke` is `pending|sent|fallback|dead|none|failed`) and wakes the thread with a
+`[merge-watch]` message. If nobody is reachable it writes a line under `## Merged, nobody waiting`; a
+resumed director reads that first. Parse lines with `key=("[^"]*"|\S+)`.
+
+- Config: `merge_watch` in `agent-framework.local.json` (`lookback_days`, `max_wake_attempts`, `t3_cli`,
+  `gh_token_cmd` as a fallback when `gh` cannot find its token under launchd).
+- Install: `./install.sh --launchd` renders the plist and prints the `launchctl bootstrap` command;
+  `--load` runs it.
+- Log: `~/.claude/merge-watch.log`. State: `~/.claude/merge-watch/state.json`.
 
 ## Install
 
