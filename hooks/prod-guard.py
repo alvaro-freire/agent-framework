@@ -2514,7 +2514,7 @@ def graphql_texts(c, cwd):
 
 def is_graphql_call(c):
     args = c.argv[1:]
-    return any(a.strip("/") == "graphql" or a.lower().split("?")[0].rstrip("/").endswith("api.github.com/graphql")
+    return any(a.strip("/") == "graphql" or a.split("?")[0].rstrip("/").endswith("api.github.com/graphql")
                for a in args)
 
 

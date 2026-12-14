@@ -42,10 +42,18 @@ class R7Leftovers(R3Base):
         self.allowed((self.GQL + "-fquery='query{viewer{login}}'",))
 
     def test_c_curl_host_case(self):
-        self.denied(("curl https://API.GITHUB.COM/graphql -d '%s'" % self.MUT,), word="PROD_WRITE_OK")
         self.denied(("curl -X DELETE https://API.GITHUB.COM/repos/o/r/branches/main/protection",),
                     word="PROD_WRITE_OK")
         self.allowed(("curl https://API.GITHUB.COM/user",))
+
+    def test_c_gh_api_graphql_text_case_denied(self):
+        """is_graphql_call stays case-sensitive as on main: the gh early return would skip the REST check."""
+        self.denied((
+            "gh api -X DELETE repos/o/r/branches/main/protection -H 'X: API.GITHUB.COM/GRAPHQL'",
+            "gh api -X DELETE repos/o/r/branches/main/protection -H 'X: https://API.github.com/graphql'",
+            "gh api -X DELETE repos/o/r/branches/main/protection --jq 'X API.GITHUB.COM/GRAPHQL'",
+            "gh api -X PATCH repos/o/r/rulesets/1 -f n=Api.Github.Com/graphql",
+        ), word="PROD_WRITE_OK")
 
     def test_c_curl_file_sources(self):
         with open(os.path.join(self.dir, "mut.json"), "w") as f:
