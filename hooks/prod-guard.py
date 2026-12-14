@@ -1663,6 +1663,29 @@ def source_segments(command):
     return [x for x in segs if x.strip()]
 
 
+def blank_quoted(text):
+    """`text` with the contents of quoted strings replaced by spaces (the quote
+    characters stay), so a pattern cannot match inside a quoted string."""
+    out, i, q = [], 0, None
+    while i < len(text):
+        ch = text[i]
+        if q == "'":
+            out.append(" " if ch != "'" else ch)
+            q = None if ch == "'" else q
+        elif ch == "\\" and i + 1 < len(text):
+            out.append("  " if q else text[i:i + 2])
+            i += 1
+        elif q == '"':
+            out.append(" " if ch != '"' else ch)
+            q = None if ch == '"' else q
+        else:
+            out.append(ch)
+            if ch in "'\"":
+                q = ch
+        i += 1
+    return "".join(out)
+
+
 def gh_live_names(command):
     """Variables the shell expands in the gh command(s) of `command`, scanning
     only each gh command's own source span. None = unknown: treat every
@@ -1677,19 +1700,31 @@ def gh_live_names(command):
         return None
     if segs is None:
         return None
-    # every gh the parser sees must be a literal `gh` command word in the text, else
-    # its name is built at run time (`$G`, `"g"h`, `g\h`): fail closed
+    # every gh the parser sees must be a literal `gh` command word in the text (quoted
+    # contents blanked, so a quoted decoy `"; gh "` counts for nothing), else its name
+    # is built at run time (`$G`, `"g"h`, `g\h`): fail closed
     cmd_gh = re.compile(r"(?:^|[;&|({`\n]|\$\(|\b(?:then|do|else|elif|if|while|until|time|exec|command|env|sudo|"
                         r"nohup|xargs|timeout)\b)\s*(?:[A-Za-z_]\w*=\S*\s+|-\S+\s+|\d+\s+)*(?:\S*/)?gh(?=\s|$)")
-    if sum(len(cmd_gh.findall(x)) for x in segs) != parsed:
+    blanked = [blank_quoted(x) for x in segs]
+    if sum(len(cmd_gh.findall(x)) for x in blanked) != parsed:
         return None
-    mine = [x for x in segs if re.search(r"(?<![\w.-])gh(?![\w-])", x)]
-    if not mine:
+    mine = [x for x, b in zip(segs, blanked) if cmd_gh.search(b)]
+    if not mine or len(mine) > parsed:
         return None
     live = set()
     for x in mine:
         live |= expanded_names(x)
-    return live
+    # a name copied through another variable (`U=$T`, `X="$GH_TOKEN"`) is expanded too
+    # once the copy is: follow the assignments to a fixpoint
+    while True:
+        more = set()
+        for x in segs:
+            for n in live:
+                for m in re.finditer(r"(?<![\w$])" + re.escape(n) + r"\+?=(.*)", x, re.S):
+                    more |= expanded_names(m.group(1))
+        if more <= live:
+            return live
+        live |= more
 
 
 GH_POST_OPTS = ("--body", "-b", "--title", "-t", "--message", "-m", "--notes", "-n", "--description", "-d",
@@ -2606,6 +2641,21 @@ def graphql_rules_write(c, cwd):
     return None
 
 
+CURL_SHORT_VALUE = "AbcCdDeEFHKmoPQrtTuUwxXyYz"  # curl short options that take a value
+
+
+def curl_short_data(a):
+    """`-Tfile`, `-dX`, `-Fa=b`, `-sT`, `-sd@f`: a short-flag cluster that sends a body."""
+    if not re.match(r"-[A-Za-z]", a):
+        return False
+    for ch in a[1:]:
+        if ch in "dFT":
+            return True
+        if ch in CURL_SHORT_VALUE:
+            return False  # the rest of the cluster is this option's value
+    return False
+
+
 def repo_rules_write(c, cwd=None):
     """`gh api -X DELETE repos/o/r/branches/main/protection`, PATCH/DELETE on
     rulesets, the same through curl to api.github.com, or a GraphQL mutation
@@ -2635,7 +2685,7 @@ def repo_rules_write(c, cwd=None):
             if hit:
                 return hit
         method = (shellparse.opt(args, "-X", "--request") or "").upper()
-        data = any(re.match(r"-(d|F|T)$|--(data|json|form|upload-file)", a) for a in args)
+        data = any(re.match(r"-(d|F|T)$|--(data|json|form|upload-file)", a) or curl_short_data(a) for a in args)
         method = method or ("POST" if data else "GET")
         endpoints = [re.sub(r"^https?://api\.github\.com/", "", a, flags=re.I)  # hosts are case-insensitive
                      for a in args if "api.github.com/" in a.lower()]
@@ -2928,13 +2978,18 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
                 if relates(shellparse.resolve(t, cwd)):
                     found.append(("self", "writes " + t))
             continue
-        if c.name in ("cd", "pushd"):
-            cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
+        if c.name in ("cd", "pushd", "popd"):
             moved = True
-            targets = [a for a in c.argv[1:] if a == "-" or not a.startswith("-")]
-            if not targets or any(a == "-" or "$" in a or "`" in a for a in targets):
-                cwd_known = False  # `cd`, `cd -`, `cd "$X"`: where we are is not known
-            elif os.path.isabs(targets[-1]) or targets[-1].startswith("~"):
+            if c.name == "popd":
+                cwd_known = False  # back to a directory the stack holds, not tracked here
+                continue
+            cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
+            targets = [a for a in c.argv[1:] if a == "-" or not a.startswith("-") or re.fullmatch(r"-\d+", a)]
+            if not targets or any(re.fullmatch(r"[+-]\d*", a) or "$" in a or "`" in a
+                                  or re.match(r"~(?!/|$)", a) for a in targets):
+                # `cd`, `cd -`, `pushd +1`, `cd ~-`, `cd ~user`, `cd "$X"`: where we are is not known
+                cwd_known = False
+            elif os.path.isabs(targets[-1]) or targets[-1] == "~" or targets[-1].startswith("~/"):
                 cwd_known = True
             continue
         if sets_xtrace(c):
