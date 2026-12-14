@@ -1084,6 +1084,7 @@ DOTENV = re.compile(
     r"\.env(\.(?!(?:pem|key|crt|cer|cert|der|p12|pfx|json|jks|p8|asc|gpg)(?:\.|$))[a-z]+(\.local)?)?|[^/]+\.env",
     re.I)
 _EVAL_CWD = "/"
+_EVAL_COMMAND = ""  # the line being judged (exec_value_ok looks for loops in it)
 
 
 def dotenv_file(f):
@@ -1609,7 +1610,22 @@ def opt_parse(args, noval="", val="", nolong=(), vallong=(), digits=False):
     return opts, pos
 
 
-def exec_kube_shape(c):
+def exec_value_ok(v, c, shell_vars):
+    """A kubectl option or target value: plain text, or a lone variable that
+    nothing in the line can have made multi-word (`for`/`read` loops, a
+    variable still holding `$(…)`, an assignment in front of this command)."""
+    if EXEC_PLAIN.match(v):
+        return True
+    if not EXEC_VAR.match(v):
+        return False
+    name = re.match(r"\$\{?(\w+)", v).group(1)
+    if name in shell_vars or name in c.assigns:
+        return False  # shellparse expands what it can resolve; what is left is unresolved
+    return not re.search(r"\bfor\s+%s\b|\bread\b[^;\n|&]*\b%s\b|\bselect\s+%s\b" % ((re.escape(name),) * 3),
+                         _EVAL_COMMAND)
+
+
+def exec_kube_shape(c, shell_vars):
     """The in-pod argv when `c` is `kubectl [opts] exec [opts] <target> -- <remote…>`
     with only the allowed options, nothing piped or redirected into it, else None."""
     if c.name != "kubectl" or c.piped_in or "xargs" in c.via:
@@ -1644,9 +1660,9 @@ def exec_kube_shape(c):
                 return None
             v = head[i]
             i += 1
-        if not (EXEC_PLAIN.match(v) or EXEC_VAR.match(v)):
+        if not exec_value_ok(v, c, shell_vars):
             return None
-    if len(pos) != 2 or pos[0] != "exec" or not (EXEC_PLAIN.match(pos[1]) or EXEC_VAR.match(pos[1])):
+    if len(pos) != 2 or pos[0] != "exec" or not exec_value_ok(pos[1], c, shell_vars):
         return None
     return remote or None
 
@@ -1662,7 +1678,9 @@ RO_SQL_EXTRAS = re.compile(
     r"|dblink\w*|lo_\w+|copy|do|call|execute|lock|listen|notify|load_file|sleep|benchmark|get_lock"
     r"|pg_stat_reset\w*|pg_switch_wal|pg_create_\w+|pg_drop_\w+|pg_promote|pg_replication_\w+"
     r"|pg_advisory\w*|pg_backup\w*|pg_start_backup|pg_stop_backup|pg_wal_replay\w*|pg_import_\w+"
-    r"|pg_logical_\w+|txid_\w+)\b"
+    r"|pg_logical_\w+|txid_\w+|pg_file_\w+|brin_\w*summarize\w*|gin_clean_pending_list"
+    r"|pg_stat_statements_reset|pg_try_advisory\w*|pg_(?:clear|restore|set)_\w*stats"
+    r"|pg_authid|pg_shadow|pg_user_mappings?|authentication_string)\b|\bmysql\.user\b"
     r"|\bset\s+(?:session\s+|local\s+)?(?:characteristics\s+as\s+)?transaction\s+read\s+write",
     re.I)
 DB_RO = {
@@ -1752,7 +1770,7 @@ def judge_amtool(args):
 HTTP_URL = re.compile(
     r"^https?://(?:localhost|127\.0\.0\.1|\[::1\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.svc(?:\.cluster\.local)?)"
     r"(?::\d{1,5})?(?P<rest>[/?#].*)?$", re.I)
-HTTP_DENY_PATH = re.compile(r"/admin|/-/(?:reload|quit)|/shutdown|/delete", re.I)
+HTTP_DENY_PATH = re.compile(r"/admin|/-/(?:reload|quit)|/shutdown|/_shutdown|/delete|/webhook|/actuator|/debug", re.I)
 
 
 def http_url_ok(u):
@@ -1798,6 +1816,26 @@ FIXED_TOOLS = {"ls", "df", "du", "ps", "date", "hostname", "uname", "id", "whoam
 FIXED_ARG = re.compile(r"^[\w./:=+@%,*?~-]+$")
 
 
+def ps_safe(args):
+    """`ps` with a fixed argument shape. A BSD word with `e` (`ps e`, `ps ax e`,
+    `ps -A e`) prints every process's environment, so a word without a dash may not
+    hold e/E unless it is the value of -o/-p; dash words are plain clusters."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a in ("-o", "-p"):
+            if i >= len(args) or not re.fullmatch(r"[\w,=%]+", args[i]) or "environ" in args[i]:
+                return False
+            i += 1
+        elif a.startswith("-"):
+            if not re.fullmatch(r"-[A-Za-z]+", a):
+                return False
+        elif not re.fullmatch(r"[A-Za-df-z]+", a):
+            return False
+    return True
+
+
 def judge_fixed(name, args):
     for a in args:
         if name == "date" and a.startswith("+") and re.fullmatch(r"\+[\w%:/ .-]*", a):
@@ -1810,8 +1848,8 @@ def judge_fixed(name, args):
             return None  # `date -s` / `date MMDDhhmm` set the clock
         if name == "hostname" and not re.fullmatch(r"-[fisdaAI]+", a):
             return None  # a bare argument renames the host
-        if name == "ps" and re.fullmatch(r"[A-Za-z]*[eE][A-Za-z]*", a) and args[0] == a:
-            return None  # BSD `ps e` prints each process's environment
+    if name == "ps" and not ps_safe(args):
+        return None
     return name
 
 
@@ -1875,6 +1913,8 @@ def judge_script(script):
     """Labels of every command of an `sh -c` script made only of allowed commands
     joined by | && || ; (or newlines), with no substitution, background, subshell,
     heredoc or redirect other than 2>&1 and >/dev/null; else None."""
+    if "((" in script:
+        return None  # shellparse.lex skips `(( … ))` and `$(( … ))`, whose body can run $(…)
     try:
         toks = shellparse.lex(script)
     except ValueError:
@@ -1922,11 +1962,11 @@ def judge_script(script):
     return "; ".join(labels) or None
 
 
-def exec_read_only(c):
+def exec_read_only(c, shell_vars=None):
     """A label such as "amtool alert query" when this `kubectl exec` provably runs
     only read-only in-pod commands, else None (see Design in issue #23)."""
     try:
-        remote = exec_kube_shape(c)
+        remote = exec_kube_shape(c, shell_vars or {})
         if not remote or exec_leak(remote):
             return None
         while remote and os.path.basename(remote[0]) in MULTICALL:
@@ -2781,7 +2821,7 @@ def prod_reason(c, cfg, cwd, shell_vars, tf, line=None, upstream=()):
             return kind, "kubectl " + verb + " after " + line["tunnel"]
         hit, why = kube_target(c, args, "--context", cfg, shell_vars, line)
         if hit and verb == "exec":
-            ro = exec_read_only(c)
+            ro = exec_read_only(c, shell_vars)
             if ro:  # logged only: the observe log shows what the route lets through
                 return "exec-allowed", "read-only: " + ro
         return (kind, "kubectl " + verb + " in " + why) if hit else None
@@ -3193,9 +3233,10 @@ def sets_xtrace(c):
 
 
 def evaluate(command, cfg, cwd=None, tainted_files=None):
-    global _EVAL_CWD
+    global _EVAL_CWD, _EVAL_COMMAND
+    _EVAL_COMMAND = command
     """[(kind, reason)] for each offending simple command.
-    kind: self | secret | prod | prod-exec | terraform (logged only).
+    kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
     it deletes or overwrites with something else are dropped from it."""
