@@ -43,8 +43,12 @@ A review is only useful if someone can check that the reviewer actually looked.
 - Review depth scales with risk. SMALL PRs get one reviewer. RISKY PRs (hooks and
   guards, CI/CD, auth and secrets, migrations, billing, public API contracts, big
   diffs, weakened tests; see `review-panel` § Depth) get two in parallel: the
-  non-author vendor plus a fresh adversarial reviewer.
-- The reviewer vendor is never the author vendor (Álvaro, 14/12/2026): models find
+  non-author vendor plus a fresh adversarial reviewer. Docs, skill text and schemas
+  with no runtime enforcement are SMALL.
+- The reviewer vendor is never the author vendor (Álvaro, 14/12/2026). This holds for
+  the single reviewer and reviewer 1, whose passing verdict is required; the
+  adversarial reviewer 2 may be the author's vendor when no third vendor is
+  available, with a fresh context. Models find
   fewer bugs in their own vendor's code, and most code here is written by Claude
   agents. On a Claude-authored change reviewer 1 is Astra (Codex), which found 5 of
   12 known blockers in a blind bake-off on 14/12/2026 against 3 for Opus. Routing

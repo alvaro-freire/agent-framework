@@ -10,7 +10,7 @@ no criteria: ask for them before reviewing.
 
 ## Depth
 
-**The reviewer vendor is never the author vendor.** It holds for every reviewer.
+**The reviewer vendor is never the author vendor.** It holds for the single reviewer and for reviewer 1; reviewer 1's passing verdict is always required. There are exactly two exceptions: (1) the adversarial, fresh-context reviewer 2 on a RISKY PR (no marker); (2) the quota exhaustion fallback for reviewer 1 ("A reviewer's provider at its limit", below), the only case that adds "no second vendor" to `not_checked`.
 Find the author first (the PR's agent or branch; most changes are written by Claude
 agents). Routing and evidence are in `docs/model-routing.md`.
 
@@ -22,7 +22,10 @@ Classify the PR first and record it in one line (for example `RISKY: (b) hooks/`
   - Other author (Cursor, Grok, ...): Astra, or Claude if the author is Astra's vendor.
 - **RISKY**: two reviewers in parallel, in one message. Reviewer 1 is the non-author
   vendor, as above. Reviewer 2 is a fresh-context adversarial reviewer ("find what
-  the first review missed"), of a different vendor where possible.
+  the first review missed"), of a different vendor where possible. When no third
+  vendor is available (normal today) it may be the author's vendor, with a fresh
+  context and the adversarial brief. That is a documented exception, not a quota
+  fallback: it adds nothing to `not_checked`.
   - Claude author: Astra + a fresh adversarial Claude (`Agent`, `subagent_type: reviewer`).
   - Codex author: Claude Opus + a fresh adversarial Astra if available, else a second fresh adversarial Claude.
   - Other author: Astra + a fresh adversarial Claude.
@@ -43,7 +46,7 @@ a. It touches a `DEFAULT_RISKY_PATHS` glob in
    (branch `feat/183-review-roles`, PR #184, open; or `main` once #184 merges).
    Link it, do not copy the globs. Its default globs skip `.md` files.
 b. Paths or areas, including categories those globs lack:
-   - hooks or guards that fail closed: `hooks/`, `*guard*`, `.claude/settings*.json`, `policies/*.schema.json`;
+   - hooks or guards that fail closed, executable code only: `hooks/*.py`, guard scripts, CI workflows, and permission or settings files (`.claude/settings*.json`) enforced at runtime, and any JSON schema a hook or CI loads at runtime (none loads `policies/review-verdict.schema.json` today);
    - CI/CD: `.github/workflows/`, deploy, Kargo/Argo, Helm, terraform, k8s manifests;
    - auth, permissions, tokens, secrets;
    - migrations or data writes: `migrations/`, `alembic/`, SQL DDL, backfill scripts;
@@ -53,7 +56,11 @@ c. The diff is over 400 changed lines or over 15 files, excluding lockfiles, gen
 d. The change deletes or weakens a test or check.
 
 SMALL = none of the above: docs, copy, config tweaks with no behaviour change on a
-risky surface, tests-only, small refactors.
+risky surface, tests-only, small refactors. Docs, SKILL.md and agent prompt text,
+READMEs, policy docs, comments, and JSON schemas with no runtime enforcement are
+SMALL (one non-author reviewer), whatever topic they describe (process, review
+routing, guards). Example: a PR that edits only review-routing docs, skill text and a
+verdict schema (like agent-framework#60) is SMALL.
 
 - When in doubt, or when the PM/director judges a SMALL PR risky, use two. Never
   downgrade a mechanical RISKY to one.
@@ -82,10 +89,10 @@ Effort: reviewers run at medium. Ask for high only on a hard security or design 
 `target.options`, and never write the keyword that maximises reasoning in a brief.
 
 A reviewer's provider at its limit (Codex or Claude): never wait for a reset.
-Move at once to the next reviewer that is not the author's vendor, per
-`docs/model-routing.md`. If only the author's vendor is left, run a fresh adversarial
-reviewer of that vendor ("find what the first review missed") and add "no second
-vendor" to the verdict's `not_checked`. Every switch gets a "Limits hit" inbox line.
+First try the next available non-author vendor for reviewer 1, per
+`docs/model-routing.md`. Only when every non-author vendor is exhausted, run a fresh
+adversarial reviewer of the author's vendor ("find what the first review missed") as
+reviewer 1, and only then add "no second vendor" to the verdict's `not_checked`. Every switch gets a "Limits hit" inbox line.
 Never wait more than 10 minutes on a quota.
 
 ## Output contract
@@ -104,15 +111,21 @@ with `evidence` and `proof_level`, and `not_checked`.
   block. File it as a follow-up issue and add one line to the merged list per
   demotion, with the base-branch evidence (file:line or command + output there).
   Check this for every `block`/`fix` finding, most of all Astra's (it over-rates
-  severity). Nits are demoted too. Exception: a finding that is what the PR's issue
-  asks to fix stays an unmet criterion.
+  severity). Nits are dropped and listed as "noted" in the merged list; only
+  pre-existing real defects become follow-up issues. Exception: a finding that is
+  what the PR's issue asks to fix stays an unmet criterion.
 - You are the lead: merge duplicates (findings two reviewers raised independently go
   first), drop nits, and bucket the rest as act on / consider / noted / dismissed,
   one-line reason each.
 - A new commit voids every verdict. Re-run only the reviewer(s) whose findings were
   fixed. On RISKY PRs add one final full pass (both reviewers) on the final head
   before merge. The merging head always needs a passing verdict from the non-author
-  vendor (or "no second vendor" in `not_checked` when none is available).
+  vendor (or "no second vendor" in `not_checked` when every non-author vendor is
+  exhausted).
+- Post-triage pass: when every `block`/`fix` finding was demoted (pre-existing, with
+  base-branch evidence, so a follow-up issue) or dropped as a nit, and no acceptance
+  criterion is unmet, the lead may record a passing post-triage disposition. It
+  counts as the passing verdict on that head; no re-run is needed.
 - At most two fix rounds. What is left after that goes to the inbox (blockers) or
   a follow-up issue (the rest). Never a third loop.
 - This skill never applies fixes, posts comments or merges; it returns the list.

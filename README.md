@@ -11,7 +11,7 @@ keep improving, not a product. Take what is useful.
    trigger, not the workflow.
 2. **The director doesn't do the work.** It gets every session to completion or
    escalates, keeps its context light, and replaces a PM whose context has bloated.
-3. **Reviews are checkable.** The reviewer vendor is never the author vendor; one
+3. **Reviews are checkable.** Reviewer 1 (or the single reviewer) is never the author vendor (the adversarial second reviewer may be, with a fresh context); one
    reviewer on SMALL PRs, two on RISKY ones (see `docs/model-routing.md`); a fixed JSON verdict with evidence
    per acceptance criterion; a new commit voids verdicts; at most two fix rounds.
 4. **Trust by tiers, not approvals.** Never (hook-blocked) / Ask (one batched

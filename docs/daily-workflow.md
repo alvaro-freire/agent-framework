@@ -37,7 +37,7 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 4. **Rolling window** of 3–6 workers, not blocking batches, within the
    `claude-inflight` cap; past it, well-defined work goes to another provider.
 5. **Review** each PR with `review-panel`. Merge when every reviewer passes on the
-   current head, or stop after two fix rounds.
+   current head (or the lead records a passing post-triage disposition: every block/fix finding demoted or a nit, no criterion unmet), or stop after two fix rounds.
 6. **Compound**: any correction made twice becomes a hook, lint, test or skill
    pointer (`harden`), not a memory note.
 
