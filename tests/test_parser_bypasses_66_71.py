@@ -66,6 +66,15 @@ class ParserShapes(unittest.TestCase):
         self.assertEqual(sp.walk('cat ".e\\\nnv"')[0].argv, ["cat", ".env"])
         self.assertEqual(sp.walk("cat '.e\\\nnv'")[0].argv, ["cat", ".e\\\nnv"])  # literal in single quotes
 
+    def test_ansic_quote_does_not_hide_heredoc(self):  # mutation: _in_quotes `$'` hunk
+        cmds = sp.walk("echo $'\\'' ; cat <<EOF\nrm -rf /\nEOF\nls")
+        self.assertEqual([c.name for c in cmds], ["echo", "cat", "ls"])
+
+    def test_brace_quote_cases(self):  # mutation: _match_brace (find("}") instead)
+        self.assertEqual([c.name for c in sp.walk("echo ${x:-'}'} ; cat .env #'")], ["echo", "cat"])
+        self.assertEqual([c.name for c in sp.walk("echo ${x:-${y:-a}} ; cat .env #'")], ["echo", "cat"])
+        self.assertEqual([c.name for c in sp.walk("echo ${x:-\\}} ; cat .env")], ["echo", "cat"])
+
     def test_heredoc_still_cut_when_real(self):
         cmds = sp.walk("cat <<EOF\nrm -rf /\nEOF\nls")
         self.assertEqual([c.name for c in cmds], ["cat", "ls"])
@@ -113,9 +122,10 @@ class NestedEchoSh(unittest.TestCase):
         self.assertIn(["git", "add", "-A"], argvs)
         self.assertIn(["git", "add", "-A"], [c.argv for c in sp.all_commands(self.nest(4))])
 
-    def test_fails_closed_at_depth_limit(self):  # mutation: feed_shell_from_echo depth check
+    def test_fails_closed_at_depth_limit(self):  # mutation: feed_shell_from_echo recursion hunk
         with self.assertRaises(sp.ParseError):
             sp.all_commands(self.nest(sp.MAX_DEPTH + 3))
+        self.assertTrue(sp.all_commands_partial(self.nest(sp.MAX_DEPTH + 3))[1])
 
     def test_bad_nested_text_is_unparsable(self):
         _cmds, bad = sp.all_commands_partial(self.nest(2, inner="echo 'x"))
