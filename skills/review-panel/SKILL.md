@@ -19,7 +19,7 @@ Classify the PR first and record it in one line (for example `RISKY: (b) hooks/`
 - **SMALL**: one reviewer, all lenses in one pass, the non-author vendor.
   - Claude author: Astra (Codex provider, `reasoningEffort` medium).
   - Codex author: Claude Opus (`Agent`, `subagent_type: reviewer`).
-  - Other author (Cursor, Grok, ...): Astra, or Claude if the author is Astra's vendor.
+  - Other author vendor (Cursor, Grok, ...): Astra.
 - **RISKY**: two reviewers in parallel, in one message. Reviewer 1 is the non-author
   vendor, as above. Reviewer 2 is a fresh-context adversarial reviewer ("find what
   the first review missed"), of a different vendor where possible. When no third
@@ -28,7 +28,7 @@ Classify the PR first and record it in one line (for example `RISKY: (b) hooks/`
   fallback: it adds nothing to `not_checked`.
   - Claude author: Astra + a fresh adversarial Claude (`Agent`, `subagent_type: reviewer`).
   - Codex author: Claude Opus + a fresh adversarial Astra if available, else a second fresh adversarial Claude.
-  - Other author: Astra + a fresh adversarial Claude.
+  - Other author vendor: Astra + a fresh adversarial Claude.
   - Reviewer 1 uses the `correctness` brief: inputs or states that give wrong output,
     crash, lose data or leak secrets; the rollback path; run the touched tests; and
     the two questions verbatim:
