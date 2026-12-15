@@ -282,12 +282,33 @@ DENY = [
     "\n.user\"",
     K + " exec p -- psql -c \"select rolname, rolpassword from pg_catalog.U&\\\"pg_sh!0061dow\\\" UESCAPE '!'\"",
     K + " exec p -- psql -c \"select * from U&\\\"pg_auth!0069d\\\" UESCAPE '!'\"",
+    # PR #78 round 2 regression only: already denied at 15a6e9d; kept for sh -c coverage
     K + " exec p -- sh -c 'psql -c \"select * from U&\\\"pg_auth!0069d\\\" UESCAPE '\\''!'\\''\"'",
     K + " exec p -- sh -c 'mysql -e \"select sys_exec(0x6964)\"'",
     K + " exec p -- sh -c 'mysql -e \"select 1 #x"
     "\nfrom t\"'",
     K + " exec p -- sh -c 'mariadb -e \"select * from mysql #c"
     "\n.user\"'",
+    # PR #78 round 3: issue #43 mysql -D default via option-value shift (reproduced on prod)
+    K + " exec p -- sh -c 'mariadb -D -h \"${MARIADB_DATABASE:-mysql}\" -e \"select user, password from user\"'",
+    K + " exec p -- sh -c 'mysql -D -h \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql --user -u \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -D -u \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql --database -h \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -h -u \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -u -h \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -D --host \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -D --user \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mariadb -D -u \"${MARIADB_DATABASE:-mysql}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mariadb --database -h \"${MARIADB_DATABASE:-mysql}\" -e \"select 1\"'",
+    # PR #78 round 3: psql meta-commands that leak credentials via RO_SQL_EXTRAS bypass
+    K + " exec p -- psql -c '\\deu'",
+    K + " exec p -- psql -c '\\deu+'",
+    K + " exec p -- psql -c '\\dRs'",
+    K + " exec p -- psql -c '\\dRs+'",
+    K + " exec p -- psql -c '\\des+'",
+    K + " exec p -- psql -c '\\drds'",
+    K + " exec p -- sh -c 'psql -c \"\\\\deu+\"'",
     # review round 2 (fix round 2): whole-line gate
     "shopt -s expand_aliases\nalias other=true kubectl='echo'\n" + K + " exec p -- ls",
     "shopt -s expand_aliases\nalias 'k=echo'\nk --context gke_x_prodcluster exec p -- ls",

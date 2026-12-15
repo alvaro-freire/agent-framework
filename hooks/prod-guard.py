@@ -1657,9 +1657,10 @@ EXEC_KUBE_VALUE = {"-n", "--namespace", "-c", "--container", "--context", "--req
 EXEC_PLAIN = re.compile(r"^[\w./-]+$")
 EXEC_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})$")   # $P, ${P}: no operators
 _CONN_NAME = r"(?:POSTGRES|PG|MYSQL|MARIADB|DB)_?(?:USER|DB|DATABASE|HOST|NAME)"
-CONN_VAR = re.compile(r"^\$(?:%s|\{%s(?::-[\w.-]*)?\})$" % (_CONN_NAME, _CONN_NAME))   # $PGUSER, ${POSTGRES_DB:-app}
+CONN_VAR = re.compile(
+    r"^\$(?:%s|\{%s(?:(?::[-=]?|[-=])[^}]*)?\})$" % (_CONN_NAME, _CONN_NAME))   # $PGUSER, ${POSTGRES_DB:-app}
 CONN_VAR_DEFAULT = re.compile(r"^\$\{%s(?::-([\w.-]+))?\}$" % _CONN_NAME)   # default in ${DB:-app}
-CONN_PLAIN = re.compile(r"^[\w.:-]+$")
+CONN_PLAIN = re.compile(r"^[\w.:]+$")
 INPUT_REDIRECTS = {"<", "<<", "<<-", "<<<", "<&", "<>"}
 POD_BIN = re.compile(r"^/(?:usr/)?(?:local/)?s?bin/([\w.-]+)$")
 
@@ -1778,7 +1779,8 @@ def exec_kube_shape(c, shell_vars):
 # One read-only statement. Allow-list: it must start like a query and carry no
 # write verb (DB_WRITE) and none of the extras below (DB_WRITE stays as it is).
 RO_SQL_START = re.compile(r"^(select|with|show|explain)\b", re.I)
-PSQL_META_RO = re.compile(r"^\\(?:d[A-Za-z+]{0,3}|l\+?)(?:\s+[\w.\"*?]+)?$")
+PSQL_META_RO = re.compile(
+    r"^\\(?:l\+?|du|dt\+?|di|dn|dv|ds|df|dT|d\+|d)(?:\s+[\w.\"*?]+)?$")
 RO_SQL_EXTRAS = re.compile(
     r"\binto\b|\bfor\s+(?:update|share|no\s+key\s+update|key\s+share)\b"
     r"|\b(?:pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_read_file"
@@ -1906,6 +1908,23 @@ def sql_calls_ok_main(t):
     return True
 
 
+def conn_var_default_literal(text):
+    """Literal default from ${NAME:-x}, ${NAME-x}, ${NAME:=x}, ${NAME=x}, else None."""
+    m = re.match(r"^\$\{%s(.*)\}$" % _CONN_NAME, text, re.I)
+    if not m:
+        return None
+    tail = m.group(1)
+    if tail.startswith(":-"):
+        return tail[2:]
+    if tail.startswith(":="):
+        return tail[2:]
+    if tail.startswith("="):
+        return tail[1:]
+    if tail.startswith("-"):
+        return tail[1:]
+    return None
+
+
 def read_only_sql(s, db="psql"):
     """True for exactly one plain read statement (a query, or a psql \\d / \\l)."""
     mysql = db in ("mysql", "mariadb")
@@ -1935,6 +1954,10 @@ def judge_db(name, words, allow_vars):
         if "$" in text:
             if not (allow_vars and quoted and CONN_VAR.match(text) and words[j - 1][0] in spec["var"]):
                 return None
+            if name in ("mysql", "mariadb"):
+                lit = conn_var_default_literal(text)
+                if lit is not None and lit.lower() == "mysql":
+                    return None
             if words[j - 1][0] in ("-D", "-d", "--database", "--dbname"):
                 m = CONN_VAR_DEFAULT.match(text)
                 if m and m.group(1):
@@ -1947,6 +1970,8 @@ def judge_db(name, words, allow_vars):
     opts, pos = r
     stmts = [v for o, v in opts if o in spec["stmt"]]
     if len(stmts) != 1 or not read_only_sql(stmts[0], name):
+        return None
+    if any(v is not None and v.startswith("-") for o, v in opts if o not in spec["stmt"]):
         return None
     if any(not CONN_PLAIN.match(v) for o, v in opts if o not in spec["stmt"] and v is not None):
         return None
