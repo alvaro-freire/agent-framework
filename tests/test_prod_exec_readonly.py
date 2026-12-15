@@ -8,6 +8,7 @@ import importlib.util
 import os
 import time
 import unittest
+from unittest import mock
 
 from test_guards import HOOKS, PAST, TODAY, HookCase
 
@@ -43,6 +44,8 @@ ALLOW = [
     # wrappers around kubectl
     "export PATH=/opt/bin:$PATH; " + K + " -n a exec p -- uptime",
     "timeout 20 " + K + " -n a exec p -- uptime",
+    "timeout 20 " + K + " exec p -- curl http://localhost/a?b",
+    K + " exec p -- busybox wget -qO- http://localhost/a?b",
     "k --context gke_x_prodcluster -n a exec p -- uptime",
     # fix round 2: still allowed
     K + " exec p -- busybox ls",
@@ -455,14 +458,39 @@ class ProdExecReadOnly(HookCase):
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("cannot parse", out.get("permissionDecisionReason", str(out)))
 
-    def test_many_readonly_execs_plus_delete_finishes_under_two_seconds(self):
-        cmd = "; ".join([K + " exec p -- ls"] * 100) + "; " + K + " exec p -- amtool silence add x"
-        t0 = time.time()
+    def test_assign_deny_path_safe_value_blocks_exec_route(self):
+        cmd = "PATH=/tmp; " + K + " exec p -- ls"
         out = self.bash(cmd)
-        elapsed = time.time() - t0
-        self.assertLess(elapsed, 2.0, "elapsed %.3fs" % elapsed)
-        self.assertIsNotNone(out)
-        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIsNotNone(out, cmd)
+        self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_assign_deny_globignore_safe_value_blocks_exec_route(self):
+        cmd = "GLOBIGNORE=x; " + K + " exec p -- ls"
+        out = self.bash(cmd)
+        self.assertIsNotNone(out, cmd)
+        self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_assign_deny_prompt_command_safe_value_blocks_exec_route(self):
+        cmd = "PROMPT_COMMAND=x; " + K + " exec p -- ls"
+        out = self.bash(cmd)
+        self.assertIsNotNone(out, cmd)
+        self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_outer_line_ok_called_once_with_many_execs_and_prod_delete(self):
+        spec = importlib.util.spec_from_file_location("prodguard_memo", os.path.join(HOOKS, "prod-guard.py"))
+        pg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pg)
+        calls = []
+        real = pg.outer_line_ok
+
+        def counting(text):
+            calls.append(text)
+            return real(text)
+
+        cmd = "; ".join([K + " exec p -- ls"] * 100) + "; " + K + " delete pod x"
+        with mock.patch.object(pg, "outer_line_ok", side_effect=counting):
+            pg.evaluate(cmd, self.cfg, cwd=self.dir)
+        self.assertEqual(len(calls), 1, "outer_line_ok should run once per line, got %d" % len(calls))
 
     def test_outer_segments_256k_bare_word_finishes_under_one_second(self):
         spec = importlib.util.spec_from_file_location("prodguard72", os.path.join(HOOKS, "prod-guard.py"))

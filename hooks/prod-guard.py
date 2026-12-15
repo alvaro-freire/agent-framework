@@ -2327,9 +2327,14 @@ def _bare_glob(w, url_q_ok=False):
 
 def _url_q_word_indices(words):
     """Word indices whose bare `?` may appear only as curl/wget URL operands after `kubectl exec … --`."""
-    if not OUTER_KUBECTL.fullmatch(words[0][0]):
+    i = 0
+    if i < len(words) and words[i][0] == "timeout":
+        if i + 1 >= len(words) or not OUTER_TIMEOUT_N.fullmatch(words[i + 1][0]):
+            return set()
+        i += 2
+    if i >= len(words) or not OUTER_KUBECTL.fullmatch(words[i][0]):
         return set()
-    args = words[1:]
+    args = words[i + 1:]
     cooked = [_cooked(a) for a in args]
     if "--" not in cooked:
         return set()
@@ -2339,11 +2344,22 @@ def _url_q_word_indices(words):
     first = cooked[dd + 1]
     m = POD_BIN.match(first)
     name = m.group(1) if m else first
-    if name not in ("curl", "wget"):
+    url_arg_start = dd + 2
+    if name in MULTICALL:
+        if dd + 2 >= len(cooked):
+            return set()
+        inner = cooked[dd + 2]
+        m2 = POD_BIN.match(inner)
+        inner_name = m2.group(1) if m2 else inner
+        if inner_name not in ("curl", "wget"):
+            return set()
+        url_arg_start = dd + 3
+    elif name not in ("curl", "wget"):
         return set()
     ok = set()
-    for ai in range(dd + 2, len(args)):
-        wi = 1 + ai
+    base = i + 1
+    for ai in range(url_arg_start, len(args)):
+        wi = base + ai
         if OUTER_URL_ARG.fullmatch(words[wi][0]):
             ok.add(wi)
     return ok
