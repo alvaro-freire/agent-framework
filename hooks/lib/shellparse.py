@@ -646,8 +646,12 @@ class _LineScanner:
             elif c == "$" and nxt == "'":
                 self.ansic = True
                 j += 1
-            elif c == "#" and self.prev in " \t\n;&|(":
-                j = n
+            elif c in "<>" and nxt == "(":  # process substitution: `)` ends a word part
+                stack.append(["cmd", False, 0])
+                j += 1
+                c = nxt
+            elif c == "#" and fr[0] != "brace" and self.prev in " \t\n;&|()<>":
+                j = n  # `#` starting a token, as `lex` reads it; never inside `${…}`
                 break  # a comment: its trailing backslash continues nothing
             elif fr[0] == "cmd" and c == "(":
                 fr[2] += 1
@@ -656,6 +660,7 @@ class _LineScanner:
                     fr[2] -= 1
                 else:
                     stack.pop()
+                    c = "x"  # `$(…)#c`: the `#` is part of the word
             elif fr[0] == "brace" and c == "}":
                 stack.pop()
             self.prev = c
@@ -720,7 +725,7 @@ def cut_heredocs(command):
                     bp.append(lines[i])
                     i += 1
                 ln = "".join(bp)
-                if (ln.lstrip("\t") if dash else ln) == delim:
+                if ln == delim or (dash and ln.lstrip("\t") == delim):  # bash: raw or tab-stripped
                     break
                 body.append(ln)
             bodies[key] = "\n".join(body)

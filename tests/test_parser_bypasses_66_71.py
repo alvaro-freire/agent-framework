@@ -600,5 +600,78 @@ class RoundTwoGuardGit(R2Base):
         self.assertDeny(self.sh("git add -A", hook=copy), "crash")
         self.assertDeny(self.sh("ls", hook=copy), "crash on any line")
 
+# ---------------------------------------------------------------- fix round 3 (PR #74 review)
+
+# `{}` is the hidden command bash runs on the last line.
+R3_BRACE = 'echo "${{x:- #}}"\necho }} # \\\n{}'       # 1: `#` inside `${…}` is no comment
+R3_TABDELIM = "cat <<-'\tEOF'\nb\n\tEOF\n{}"            # 2: `<<-` with a tab-led delimiter
+R3_PAREN = "(true)#c \\\n{}"                             # 3: `#` right after `)` is a comment
+R3_REDIR = "echo hi >#c \\\n{}"                          # 3: same after `>`
+R3_SHAPES = {"brace": [R3_BRACE], "tabdelim": [R3_TABDELIM], "paren": [R3_PAREN, R3_REDIR]}
+
+
+class RoundThreeParser(unittest.TestCase):
+    def test_hash_inside_brace_is_not_a_comment(self):  # mutation: _LineScanner `fr[0] != "brace"`
+        self.assertEqual(sp.walk(R3_BRACE.format("cat .env"))[-1].argv, ["cat", ".env"])
+        self.assertEqual(sp.walk("echo ${x:- #} \\\nb")[0].argv, ["echo", "${x:- #}", "b"])
+
+    def test_tab_led_delimiter_ends_on_the_raw_line(self):  # mutation: cut_heredocs `ln == delim or`
+        self.assertEqual(sp.walk(R3_TABDELIM.format("cat .env"))[-1].argv, ["cat", ".env"])
+        self.assertEqual(names("cat <<-'\t\tEOF'\nb\n\t\tEOF\ncat .env"), ["cat", "cat"])
+        self.assertEqual(names("cat <<-EOF\n\tb\n\t\tEOF\ncat .env"), ["cat", "cat"])
+
+    def test_hash_after_operator_is_a_comment(self):  # mutation: _LineScanner `()<>` prev set
+        for shape in R3_SHAPES["paren"]:
+            self.assertEqual(sp.walk(shape.format("cat .env"))[-1].argv, ["cat", ".env"], shape)
+        # after a `$(…)`, `<(…)` or backtick the `#` is part of the word: the line continues
+        self.assertEqual(sp.walk("echo $(true)#c \\\nb")[-1].argv, ["echo", "$(true)#c", "b"])
+        self.assertEqual(sp.walk("echo <(true)#c \\\nb")[-1].argv, ["echo", "<(true)#c", "b"])
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash not installed")
+class RoundThreeDifferential(unittest.TestCase):
+    def bash(self, cmd):
+        out = subprocess.run(["bash", "-c", "cat(){ echo RAN-CAT; }; EOF(){ :; }\n" + cmd],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout
+
+    def test_hidden_cat_runs_in_bash(self):  # (`>#c` is a syntax error in bash: denied, not run)
+        for shape in (R3_BRACE, R3_TABDELIM, R3_PAREN):
+            cmd = shape.format("cat .env")
+            self.assertIn("RAN-CAT", self.bash(cmd), cmd)
+            self.assertEqual(sp.walk(cmd)[-1].argv, ["cat", ".env"], cmd)
+
+    def test_continued_word_matches_bash(self):
+        for a in ("$(echo a)#c \\\nb", "${x:- #} \\\nb", "<(:)#c \\\nb"):
+            want = subprocess.run(["bash", "-c", 'printf "[%s]" ' + a], capture_output=True, text=True).stdout
+            got = sp.walk('printf "[%s]" ' + a)[-1].argv[2:]
+            self.assertEqual(len(got), want.count("["), a)  # same words: the line continues in both
+
+
+class RoundThreeProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+    def test_hidden_cat_env_denies(self):  # mutation: each round-3 fix
+        for shapes in R3_SHAPES.values():
+            for shape in shapes:
+                cmd = shape.format("cat .env")
+                self.assertDeny(self.sh(cmd), cmd)
+
+
+class RoundThreeGuardGit(R2Base):
+    hook = "guard-git.py"
+
+    def test_hidden_git_is_blocked(self):  # mutation: each round-3 fix
+        for shapes in R3_SHAPES.values():
+            for shape in shapes:
+                cmd = shape.format("git add -A")
+                self.assertBlocked(self.sh(cmd), cmd)
+
+    def test_plain_lines_stay_allowed(self):
+        for cmd in ('echo "${x:- #}"', "cat <<-'\tEOF'\nb\n\tEOF", "(true) # note \\\nls",
+                    "cat <<-EOF\n\tb\n\tEOF"):
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
