@@ -609,6 +609,12 @@ def direct_work(tool, inp, cwd=None):
             cmds, bodies, trap_bad = [], [], ["unparsable-trap"]
         for text in trap_bad:  # #70: a trap body that cannot be checked
             found.append(("unparsable-trap", text[:200]))
+        if bodies:  # round 3: unknown `cd` targets or over the judgement budget
+            try:
+                if shellparse.trap_plan(cmds, bodies, cwd or "/") is None:
+                    found.append(("unparsable-trap", "trap: directories unknown or over budget"))
+            except Exception:
+                found.append(("unparsable-trap", "trap: error while planning the bodies"))
         for c in cmds + [x for _t, b in bodies for x in b]:  # each body judged alone
             if not c.argv:
                 continue

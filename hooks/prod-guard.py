@@ -4039,21 +4039,22 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     the session). Files this command fills with a secret are added to it; files
     it deletes or overwrites with something else are dropped from it.
     #70: each `trap` body is judged as its own line on throwaway state; only
-    its findings are kept. A body that cannot be checked raises ParseError
-    (main() fails closed)."""
+    its findings are kept. Round 3: a body that cannot be checked (or any error
+    in the trap pass) is a `trap` finding, always enforced; the line's own
+    commands are still judged (no slow coarse fallback)."""
     global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
     cmds, piped_bad, bodies, trap_bad = shellparse.all_commands_isolated(command)
     if piped_bad:
         raise shellparse.ParseError("unparsable text piped to a shell")  # fail closed
-    if trap_bad:
-        raise shellparse.ParseError("trap body cannot be checked: " + trap_bad[0][:120])
     if tainted_files is None:
         tainted_files = Taint()
     elif not isinstance(tainted_files, Taint):
         tainted_files = Taint(tainted_files)
     before = list(tainted_files)
     found = evaluate_line(command, cmds, cfg, cwd, tainted_files)
-    if bodies:
+    if trap_bad:
+        found.append(("trap", "trap body cannot be checked: " + trap_bad[0][:120]))
+    elif bodies:
         saved = (_EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK)
         try:
             # From every directory the line may `cd` to, on a read-only snapshot
@@ -4069,8 +4070,8 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
                 snapshot = Taint(before + list(tainted_files))
                 for kind, reason in evaluate_line(text, body, cfg, at, snapshot):
                     found.append((kind, "trap body: " + reason))
-        except Exception as exc:  # any error in the trap pass: fail closed (main denies)
-            raise shellparse.ParseError("trap body cannot be checked: " + repr(exc)[:120])
+        except Exception as exc:  # any error in the trap pass: fail closed, enforced finding
+            found.append(("trap", "trap body cannot be checked: " + repr(exc)[:120]))
         finally:
             _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK = saved
     return found
@@ -4357,8 +4358,8 @@ def decide(data, cfg, findings):
     enforced = []
     gates = {}
     for kind, reason in findings:
-        if kind == "self":
-            on = True
+        if kind in ("self", "trap"):
+            on = True  # a trap body that cannot be checked always denies (#70)
         elif kind in ("secret", "store", "prod"):
             on = gates.setdefault("main", gate(cfg, "enforce_from", DEFAULT_ENFORCE_FROM, data))
         elif kind == "prod-exec":
@@ -4375,6 +4376,8 @@ def decide(data, cfg, findings):
     reason = "; ".join(r for _, r in enforced)
     if "self" in kinds:
         hint = SELF_HINT
+    elif "trap" in kinds:
+        hint = TRAP_HINT
     elif "secret" in kinds:
         hint = "Never tier: this prints a secret. " + SECRET_HINT
     elif "store" in kinds:
@@ -4386,6 +4389,8 @@ def decide(data, cfg, findings):
     return "prod-guard: " + reason + ". " + hint
 
 
+TRAP_HINT = ("Write the trap body out literally in single quotes, short and with plain $NAME "
+             "variables set once before the trap, or run its commands directly.")
 UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
                "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
                "program; put code in a file or a quoted heredoc) and run the pieces separately.")
@@ -4453,8 +4458,8 @@ def main():
     try:
         msg = decide(data, cfg, findings)
     except Exception:
-        msg = "prod-guard: " + "; ".join(r for k, r in findings if k == "self") + ". " + SELF_HINT if any(
-            k == "self" for k, _ in findings) else None
+        msg = "prod-guard: " + "; ".join(r for k, r in findings if k in ("self", "trap")) + ". " + SELF_HINT if any(
+            k in ("self", "trap") for k, _ in findings) else None
     if msg:
         deny(msg)
 

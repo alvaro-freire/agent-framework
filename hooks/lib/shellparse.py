@@ -19,6 +19,7 @@ This is a floor for hooks, not a shell: it never runs anything, and callers
 must treat what it can't follow (an unknown `$VAR`, a script file) as unknown.
 """
 
+import functools
 import os
 import re
 
@@ -62,6 +63,16 @@ TRAP_MAX_BYTES = 64 * 1024
 # and the directories a line can `cd` to. Over either: fail closed.
 TRAP_MAX_JUDGEMENTS = 400
 TRAP_MAX_CWDS = 16
+# Round 3: hard caps checked on the text alone, BEFORE any variable work on a
+# body (finding its names, reads, late writes). Over any cap: fail closed.
+# A real trap body is a cleanup line of tens to a few hundred characters that
+# names a handful of variables (`rc=$?; rm -rf "$tmp" "$log"; kill $pid; exit
+# $rc`: 4). The caps leave ~30x headroom over a long inline cleanup (~1 KB,
+# ~10 names) and keep the worst case of the variable pass a few milliseconds.
+TRAP_MAX_BODY_CHARS = 32 * 1024   # one body, as written or as filled in
+TRAP_MAX_BODY_NAMES = 64          # distinct $names in one body
+TRAP_MAX_LINE_CHARS = 64 * 1024   # all distinct bodies of one line, nested ones included
+TRAP_MAX_LINE_NAMES = 256         # distinct $names summed over those bodies
 # Text outside single quotes that the shell fills in when the trap is set:
 # an unresolved $X, ${…}, $1, $@, $(…) or `…`. The body is then unknown.
 SET_TIME_DYNAMIC = re.compile(r"\$[A-Za-z_{0-9@*(]|`")
@@ -72,7 +83,23 @@ VAR_REF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
 BARE_DYNAMIC = re.compile(r"[$`{}*?\[]")
 # Body parts whose value is not a plain named variable: positional parameters
 # ($1, $@, $*), indirect or length expansion (${!X}, ${#X}).
-BODY_UNKNOWABLE = re.compile(r"\$\{?[1-9@*]|\$\{[!#]")
+# Round 3: also any ${X…} other than plain ${X} (`${X:-…}`, `${X:=…}`,
+# `${X[0]}`, `${X/a/b}`): its value is not the variable's.
+BODY_UNKNOWABLE = re.compile(r"\$\{?[1-9@*]|\$\{[!#]|\$\{[A-Za-z_][A-Za-z0-9_]*[^A-Za-z0-9_}]")
+# Variables the shell itself changes between commands: never knowable from the line.
+IMPLICIT_VARS = {"_", "BASH_REMATCH", "PIPESTATUS", "BASH_COMMAND", "COPROC", "BASH_ARGV", "BASH_ARGC"}
+# Round 3: where the line writes a variable as a name, in one pass over the
+# text (forms the parser does not see: `((F=1))`, `((F++))`, `for F in`,
+# `F[0]=`, `declare -n r=F`, `${F:=…}`). A plain word (`echo tmp`) is not a write.
+# Separate patterns: one alternation is ~4x slower on long lines.
+WRITE_FORMS = tuple(re.compile(p) for p in (
+    r"(?<![\w$\{!#/.\-])([A-Za-z_][A-Za-z0-9_]*)(?=\[|\s*(?:[-+*/%&^|]|<<|>>)?=(?!=)|\s*(?:\+\+|--))",
+    r"(?:\+\+|(?:\(|,)\s*--)\s*([A-Za-z_][A-Za-z0-9_]*)(?![\w])",
+    r"(?<![=!<>])=([A-Za-z_][A-Za-z0-9_]*)(?![\w/.\-])",
+    r"(?:^|(?<=[\s;&|(]))(?:for|select)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*):?="))
+# A name the line makes an array: `A=(…)`, `A+=(…)`, `A[0]=…`.
+ARRAY_FORMS = re.compile(r"(?<![\w$\{!#/.\-])([A-Za-z_][A-Za-z0-9_]*)(?=\[|\+?=\()")
 # Commands that assign the variables their arguments name.
 ASSIGNERS = {"read", "mapfile", "readarray", "getopts", "printf", "declare", "typeset", "local",
              "export", "readonly", "unset", "let", "select", "for", "wait"}
@@ -121,6 +148,7 @@ class Simple:
         self.trap_dynamic = False  # a body that cannot be known before it runs
         self.trap_vars = None      # the variables the body names, when the trap is set
         self.trap_bare_dyn = False  # an operand with unquoted $, `, braces or a glob
+        self.trap_over = None      # round 3: the body is over a hard cap (why)
 
     @property
     def name(self):
@@ -507,6 +535,8 @@ def walk(command, depth=0, vars_=None, bodies=None):
     """All simple commands `command` runs, in execution order (see module doc)."""
     if depth > MAX_DEPTH:
         raise ParseError("nested too deep")
+    if depth == 0:
+        _trap_budget_reset()
     vars_ = {} if vars_ is None else vars_
     text, new_bodies = cut_heredocs(command)
     bodies = dict(bodies or {}, **new_bodies)
@@ -664,22 +694,103 @@ def _unwrap(c, depth, vars_, bodies):
         if name == "trap":
             # #70: record the body only. `trap` stays one ordinary command
             # (its pipe and redirects untouched); see trap_bodies().
-            if c.trap_bare_dyn:
-                # round 2: `trap 'cat .env'${IFS}EXIT`, `trap $X …`: fail closed
-                c.trap_dynamic = True
-                return [c]
-            argv = [a for a in c.argv if a != ""] if c.trap_empty else c.argv
-            action = _trap_action(argv)
-            if action is not None:
-                if action in c.dynamic_args or "$'" in action:
-                    c.trap_dynamic = True
-                else:
-                    c.trap_body = action
-                    c.trap_raw_body = c.trap_raw.get(action, action)
-                    c.trap_vars = _named_vars(c.trap_raw_body + " " + action, vars_)
+            try:
+                _set_trap(c, vars_)
+            except Exception:  # round 3: any error here fails closed in trap_bodies
+                c.trap_dynamic, c.trap_body = True, None
             return [c]
         return [c]
     return [c]
+
+
+def _set_trap(c, vars_):
+    if c.trap_bare_dyn:
+        # round 2: `trap 'cat .env'${IFS}EXIT`, `trap $X …`: fail closed
+        c.trap_dynamic = True
+        return
+    argv = [a for a in c.argv if a != ""] if c.trap_empty else c.argv
+    action = _trap_action(argv)
+    if action is None:
+        return
+    if action in c.dynamic_args or "$'" in action:
+        c.trap_dynamic = True
+        return
+    raw = c.trap_raw.get(action, action)
+    c.trap_over = _trap_cap(raw, action)  # round 3: before any variable work
+    if c.trap_over:
+        return
+    c.trap_body, c.trap_raw_body = action, raw
+    c.trap_vars = _named_vars(raw, vars_) if raw == action else dict(
+        _named_vars(raw, vars_), **_named_vars(action, vars_))
+
+
+_TRAP_BUDGET = {"chars": 0, "names": 0, "seen": set()}
+
+
+def _trap_budget_reset():
+    _TRAP_BUDGET.update(chars=0, names=0, seen=set())
+
+
+def _trap_cap(*texts):
+    """Round 3: why the trap body `texts` (as written, as filled in) is over a
+    hard cap, or None. Checked on lengths first, then on one cached scan of
+    the names; the line's budget counts each distinct body once."""
+    for t in texts:
+        if len(t) > TRAP_MAX_BODY_CHARS:
+            return "body over %d characters" % TRAP_MAX_BODY_CHARS
+    for t in dict.fromkeys(texts):
+        if t in _TRAP_BUDGET["seen"]:
+            continue
+        _TRAP_BUDGET["chars"] += len(t)
+        if _TRAP_BUDGET["chars"] > TRAP_MAX_LINE_CHARS:
+            return "trap bodies of the line over %d characters" % TRAP_MAX_LINE_CHARS
+        _TRAP_BUDGET["seen"].add(t)
+        names = len(_body_scan(t)[0])
+        if names > TRAP_MAX_BODY_NAMES:
+            return "body names over %d variables" % TRAP_MAX_BODY_NAMES
+        _TRAP_BUDGET["names"] += names
+        if _TRAP_BUDGET["names"] > TRAP_MAX_LINE_NAMES:
+            return "trap bodies of the line name over %d variables" % TRAP_MAX_LINE_NAMES
+    return None
+
+
+@functools.lru_cache(maxsize=512)
+def _body_scan(text):
+    """Round 3, one pass per body, cached: (the names it references, the names
+    it reads before assigning them itself). Only a run of plain assignments at
+    the very start of the body (`rc=$?; …`) makes a name the body's own; a
+    literal word (`echo F`), a prefix assignment (`F=x cmd`), a conditional
+    one (`F=x && …`) or `F+=` never does. Callers check the length caps first."""
+    names = frozenset(VAR_REF.findall(text))
+    if len(names) > TRAP_MAX_BODY_NAMES:
+        return names, names
+    try:
+        toks = lex(text)
+    except ParseError:
+        return names, names
+    owned, reads, seg = set(), set(), []
+
+    def commit():
+        for w in seg:  # `A=1 B=$A`: in order, like the shell
+            m = ASSIGN.match(w.value)
+            reads.update(n for n in VAR_REF.findall(w.value) if n not in owned)
+            if m.group(2):  # `F+=x` reads F
+                reads.add(m.group(1))
+            else:
+                owned.add(m.group(1))
+        seg.clear()
+
+    for t in toks:
+        if t[0] == "w" and re.match(r"[A-Za-z_][A-Za-z0-9_]*\+?=", t[1].bare) and ASSIGN.match(t[1].value):
+            seg.append(t[1])
+            continue
+        if t[0] == "nl" or t == ("op", ";"):
+            commit()
+            continue
+        break
+    else:
+        commit()
+    return names, frozenset((names - owned) | reads)
 
 
 def _trap_action(argv):
@@ -702,8 +813,9 @@ def _trap_action(argv):
 def _named_vars(text, vars_):
     """The known variables `text` names, as they are now. Values were expanded
     when assigned, so their own $X are not followed: the cost is the size of
-    the text, never of `vars_` or of a chain of variables (#70 round 2)."""
-    return {name: vars_[name] for name in VAR_REF.findall(text) if name in vars_}
+    the text, never of `vars_` or of a chain of variables (#70 round 2).
+    Round 3: the names come from the cached scan, after the caps."""
+    return {name: vars_[name] for name in _body_scan(text)[0] if name in vars_}
 
 
 def _dash_c(argv):
@@ -754,72 +866,61 @@ def feed_shell_from_echo(cmds, depth=0, unparsable=None):
     return extra
 
 
-def _ident_re(name):
-    """`name` written as a variable name (assigned, read, declared, looped
-    over), not as a `$name` / `${name}` reference or part of a path or flag."""
-    return re.compile(r"(?<![\w$\{!#/.\-])" + re.escape(name) + r"(?![\w/.\-])")
-
-
 class _Late:
     """Which variables may change after a given trap of the line (by its index
     in the line's command list, and by where its body ends in the text). Built
-    in one pass: the cost is linear in the line, whatever the number of traps
-    or of variables (#70 round 2)."""
+    in one pass over the commands and one over the text: the cost is linear in
+    the line, whatever the number of traps or of variables (#70 rounds 2-3)."""
 
     def __init__(self, cmds, command):
-        self.command = command
         self.counts, self.last, self.last_dynamic = {}, {}, -1
         self.moves = False  # a `cd`: PWD, OLDPWD, DIRSTACK change
-        self.pos = {}
+        self.arrays = set(m.group(1) for m in ARRAY_FORMS.finditer(command))
         for k, c in enumerate(cmds):
             names = set(c.assigns)
             for n in c.assigns:
                 self.counts[n] = self.counts.get(n, 0) + 1
             if c.argv:
-                if c.name in ("cd", "pushd", "popd"):
+                name = c.name
+                if name in ("cd", "pushd", "popd"):
                     self.moves = True
-                if re.search(r"[$`]", c.argv[0]) or c.name in ("source", ".", "eval"):
+                if "$" in c.argv[0] or "`" in c.argv[0] or name in ("source", ".", "eval"):
                     self.last_dynamic = k  # may assign any variable
-                elif c.name in ASSIGNERS:
+                elif name in ASSIGNERS:
                     names.update(("REPLY", "MAPFILE", "OPTARG", "OPTIND"))
+                    array = name in ("mapfile", "readarray") or any(
+                        re.fullmatch(r"-[A-Za-z]*[aA][A-Za-z]*", a) for a in c.argv[1:])
                     for a in c.argv[1:]:
                         if re.search(r"[$`]", a):
                             self.last_dynamic = k
                         m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", a)
                         if m:
                             names.add(m.group(0))
+                            if array:
+                                self.arrays.add(m.group(0))
             for n in names:
                 self.last[n] = k
+        # Round 3: where each name is last written in the text, one pass. Only
+        # write forms count (WRITE_FORMS); `echo tmp` does not write tmp.
+        self.pos = {}
+        for form in WRITE_FORMS:
+            for m in form.finditer(command):
+                if m.start() > self.pos.get(m.group(1), -1):
+                    self.pos[m.group(1)] = m.start()
 
     def last_written(self, name):
-        """Where `name` is last written as a name in the text (an assignment,
-        `read name`, `for name in`, `((name=1))`, `declare -n r=name`, …), or -1."""
-        if name not in self.pos:
-            p = -1
-            for m in _ident_re(name).finditer(self.command):
-                p = m.start()
-            self.pos[name] = p
-        return self.pos[name]
+        """Where `name` is last written as a name in the text (`F=`, `F+=`,
+        `((F++))`, `for F in`, `F[0]=`, `declare -n r=F`, `${F:=…}`), or -1."""
+        return self.pos.get(name, -1)
 
     def changes(self, name, k, end):
         """True when `name` may hold another value when the trap at index `k`,
-        whose body ends at `end` in the text, runs."""
+        whose body ends at `end` in the text, runs, or its value is not one
+        string (an array, a variable the shell sets itself)."""
         return (self.counts.get(name, 0) > 1 or self.last.get(name, -1) > k or self.last_dynamic > k
                 or (self.moves and name in ("PWD", "OLDPWD", "DIRSTACK"))
+                or name in IMPLICIT_VARS or name in self.arrays
                 or self.last_written(name) >= end)
-
-
-def _reads(text):
-    """The variables `text` reads before assigning them itself: a variable
-    assigned in the body before its first $X is the body's own (`rc=$?; …;
-    exit $rc`), its value is known from the body."""
-    out = set()
-    for name in set(VAR_REF.findall(text)):
-        ref = re.search(r"\$\{?" + re.escape(name) + r"(?![A-Za-z0-9_])", text)
-        own = _ident_re(name).search(text)
-        if own is None or ref is None or ref.start() < own.start():
-            out.add(name)
-    return out
 
 
 def trap_bodies(cmds, command=""):
@@ -836,10 +937,17 @@ def trap_bodies(cmds, command=""):
     variable assigned (or named by `read`, `for`, `printf -v`, `declare`, …)
     after the trap anywhere on the line, on any path (`||`, after `exit`,
     inside `eval`), or assigned twice, makes the body unknown. So does a body
-    read inside another body, or a positional or indirect expansion."""
+    read inside another body, or a positional or indirect expansion.
+
+    Round 3: a body over a hard cap (TRAP_MAX_BODY_*/TRAP_MAX_LINE_*, checked
+    when the trap is set, before any variable work) fails closed at once, and
+    so does every other trap of the line: nothing more is analysed."""
     bodies, bad = [], []
-    if not any(c.trap_dynamic or c.trap_body is not None for c in cmds):
+    if not any(c.trap_dynamic or c.trap_body is not None or c.trap_over for c in cmds):
         return bodies, bad
+    over = [c.trap_over for c in cmds if c.trap_over]
+    if over:
+        return bodies, ["trap body over the size cap: " + over[0]]
     late = _Late(cmds, command)
     index = {id(c): k for k, c in enumerate(cmds)}
     # Where each top-level body ends in the text: found in order from the end
@@ -848,9 +956,9 @@ def trap_bodies(cmds, command=""):
     ends, cursor, first = {}, 0, max(command.find("trap"), 0)
     for c in cmds:
         if c.trap_raw_body:
-            p = command.find(c.trap_raw_body, cursor)
+            p = command.find(c.trap_raw_body, cursor) if cursor >= 0 else -1
             if p < 0:
-                ends[id(c)] = first
+                ends[id(c)], cursor = first, -1  # round 3: no more searching (linear)
             else:
                 cursor = ends[id(c)] = p + len(c.trap_raw_body)
     queue, seen, size = list(cmds), set(), 0
@@ -858,6 +966,9 @@ def trap_bodies(cmds, command=""):
     while k < len(queue):
         c = queue[k]
         k += 1
+        if c.trap_over:  # a nested body over a cap: stop here
+            bad.append("trap body over the size cap: " + c.trap_over)
+            return bodies, bad
         if c.trap_dynamic:
             bad.append(" ".join(c.argv)[:200])
             continue
@@ -865,7 +976,7 @@ def trap_bodies(cmds, command=""):
             continue
         raw = c.trap_raw_body
         try:
-            reads = _reads(raw) | _reads(c.trap_body)
+            reads = _body_scan(raw)[1] | _body_scan(c.trap_body)[1]
             at = index.get(id(c))
             if BODY_UNKNOWABLE.search(raw) or BODY_UNKNOWABLE.search(c.trap_body) or (reads and (
                     at is None or any(late.changes(n, at, ends.get(id(c), first)) for n in reads))):

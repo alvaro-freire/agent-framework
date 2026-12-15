@@ -274,8 +274,10 @@ UNPARSABLE_PIPED_MSG = (
 
 UNPARSABLE_TRAP_MSG = (
     "guard-git: a `trap` body on this line cannot be checked (it is built when "
-    "the trap is set, does not parse, or nests too deep). Write the trap body "
-    "out literally in single quotes, or run its commands directly."
+    "the trap is set, does not parse, nests too deep, is over the size cap of "
+    "32 KB or 64 variable names, or reads a variable that may change before it "
+    "runs). Write the trap body out literally in single quotes, or run its "
+    "commands directly."
 )
 TRAP_DEADLINE = 2.0  # seconds for all trap bodies of one line; then fail closed
 
