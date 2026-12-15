@@ -269,6 +269,13 @@ PARSE_ERROR_MSG = (
 )
 
 
+DISAGREE_MSG = (
+    "guard-git: scanner/parser disagreement: the line scanner and the parser read a comment, "
+    "quotes or a backslash-newline in this command differently, so a later line could be hidden. "
+    "Remove the `#` comment or the trailing backslash next to it (or put the command on one line) and retry."
+)
+
+
 MISSING_PARSER_MSG = (
     "guard-git: hooks/lib/shellparse.py failed to import, so commands cannot be checked. "
     "Reinstall the hooks (./install.sh) so hooks/lib sits next to this file, then retry."
@@ -285,9 +292,11 @@ def evaluate(command, cwd):
         return "deny", MISSING_PARSER_MSG
     try:
         cmds, unparsable = shellparse.all_commands_partial(command)
-    except Exception:  # ParseError, or any parser crash: fail closed
+    except Exception as exc:  # ParseError, or any parser crash: fail closed
         # Fail closed on any line the parser cannot read, not only those that
         # name git/gh: `"g""it" add -A` or `$x add -A` need no literal `git`.
+        if type(exc).__name__ == "ParseDisagreement":
+            return "deny", DISAGREE_MSG
         return "deny", PARSE_ERROR_MSG
     verdicts = []
     if unparsable:

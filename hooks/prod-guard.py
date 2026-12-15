@@ -4347,6 +4347,10 @@ def decide(data, cfg, findings):
 MISSING_PARSER = ("prod-guard: hooks/lib/shellparse.py failed to import, so commands cannot be checked and "
                   "every shell call is denied. Reinstall the hooks (./install.sh) so hooks/lib sits next to "
                   "this file, then retry.")
+DISAGREE = ("prod-guard: scanner/parser disagreement: the line scanner and the parser read a comment, "
+            "quotes or a backslash-newline in this command differently, so a later line could be hidden. "
+            "Remove the `#` comment or the trailing backslash next to it (or put the command on one line) "
+            "and retry.")
 UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
                "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
                "program; put code in a file or a quoted heredoc) and run the pieces separately.")
@@ -4409,7 +4413,13 @@ def main():
             msg = decide(data, cfg, findings)
         except Exception:
             msg = None
-        deny(msg or (UNPARSEABLE if shellparse is not None else MISSING_PARSER))
+        if shellparse is None:
+            fallback = MISSING_PARSER
+        elif type(exc).__name__ == "ParseDisagreement":
+            fallback = DISAGREE
+        else:
+            fallback = UNPARSEABLE
+        deny(msg or fallback)
         return
     try:
         msg = decide(data, cfg, findings)

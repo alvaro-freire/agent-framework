@@ -623,9 +623,12 @@ class RoundThreeParser(unittest.TestCase):
     def test_hash_after_operator_is_a_comment(self):  # mutation: _LineScanner `()<>` prev set
         for shape in R3_SHAPES["paren"]:
             self.assertEqual(sp.walk(shape.format("cat .env"))[-1].argv, ["cat", ".env"], shape)
-        # after a `$(…)`, `<(…)` or backtick the `#` is part of the word: the line continues
-        self.assertEqual(sp.walk("echo $(true)#c \\\nb")[-1].argv, ["echo", "$(true)#c", "b"])
-        self.assertEqual(sp.walk("echo <(true)#c \\\nb")[-1].argv, ["echo", "<(true)#c", "b"])
+        # after a `$(…)` or `<(…)` the `#` is part of the word for `lex` (and bash), while
+        # the scanner reads a comment: round 5 fails closed on the disagreement
+        for line in ("echo $(true)#c \\\nb", "echo <(true)#c \\\nb"):
+            with self.assertRaises(sp.ParseDisagreement, msg=line):
+                sp.walk(line)
+        self.assertEqual(sp.walk("echo `true`#c \\\nb")[-1].argv, ["echo", "`true`#c", "b"])
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not installed")
@@ -645,7 +648,10 @@ class RoundThreeDifferential(unittest.TestCase):
     def test_continued_word_matches_bash(self):
         for a in ("$(echo a)#c \\\nb", "${x:- #} \\\nb", "<(:)#c \\\nb"):
             want = subprocess.run(["bash", "-c", 'printf "[%s]" ' + a], capture_output=True, text=True).stdout
-            got = sp.walk('printf "[%s]" ' + a)[-1].argv[2:]
+            try:
+                got = sp.walk('printf "[%s]" ' + a)[-1].argv[2:]
+            except sp.ParseDisagreement:
+                continue  # round 5: scanner and lex differ here, so the line fails closed
             self.assertEqual(len(got), want.count("["), a)  # same words: the line continues in both
 
 
@@ -720,8 +726,11 @@ R4_AGREE = [
 
 class RoundFourParser(unittest.TestCase):
     def test_scanner_agrees_with_lex(self):  # mutation: restoring the `>(` frame push in _LineScanner
+        # Round 5: where they differ (`$(…)#c \`, `<(…)#c \`), the cross-check denies the line.
         for line in R4_AGREE:
-            self.assertEqual(sp._LineScanner().feed(line), lex_continues(line), line)
+            if sp._LineScanner().feed(line) != lex_continues(line):
+                with self.assertRaises(sp.ParseDisagreement, msg=line):
+                    sp.walk(line + "\nb" + ")" * line.count("$("))
 
     def test_scanner_never_joins_a_line_lex_ends(self):
         # `a>(…)#c` (mid-word): `lex` continues, the scanner does not; that only
@@ -751,6 +760,124 @@ class RoundFourGuardGit(R2Base):
         for shape in R4_PROCSUB + [s for v in R3_SHAPES.values() for s in v]:
             cmd = shape.format("git add -A")
             self.assertBlocked(self.sh(cmd), cmd)
+
+
+# ---------------------------------------------------------------- fix round 5 (PR #74 review)
+
+# A comment plus a backslash-newline hid the next line: the scanner joined it,
+# `lex` read the joined text as a comment. Main denies these; bash runs `{}`.
+R5_CR = [                                   # `\r` is a blank for `lex`, a word character for bash
+    "echo x\r#c \\\n; {}",
+    "echo x\r#c $(\\\n); {}",
+    "echo x\r#c ${{x:-\\\n}}; {}",
+    "echo x\r#c `\\\n`; {}",
+    'echo x\r#c "\\\n"; {}',
+    "echo $(echo x\r#c \\\n; {})",
+]
+R5_SUBCOMMENT = [                           # `# )` inside `$(`/`<(` spanning two lines
+    "echo $(: # )\n)#c \\\n; {}",
+    "echo <(: # )\n)#c \\\n; {}",
+]
+R5_HEREDOC = "(true)#c <<EOF\n{}\nEOF"     # `<<` the parser reads in a comment (main allows it)
+R5_SHAPES = R5_CR + R5_SUBCOMMENT + [R5_HEREDOC]
+
+
+class RoundFiveParser(unittest.TestCase):
+    def test_disagreement_fails_closed(self):  # mutation: _check_scanner removed
+        for shape in R5_CR + [R5_HEREDOC]:
+            cmd = shape.format("cat .env")
+            with self.assertRaises(sp.ParseDisagreement, msg=repr(cmd)):
+                sp.walk(cmd)
+
+    def test_comment_inside_substitution_hides_nothing(self):  # mutation: `c = "x"` on `)` restored
+        for shape in R5_SUBCOMMENT:
+            cmd = shape.format("cat .env")
+            try:
+                self.assertIn("cat", names(cmd), repr(cmd))
+            except sp.ParseError:
+                pass  # failing closed is fine too
+
+    def test_every_scanner_choice_is_checked(self):
+        # joined into a comment, kept as a comment that lex reads as code, heredoc
+        # cut inside a comment, kept as a comment inside `<(…)` (no frame pushed)
+        bad = ["echo x\r#c \\\nls", "echo $(true)#c \\\nls", "(true)#c <<EOF\nls\nEOF",
+               "echo <(: #b) \\\nls"]
+        for cmd in bad:
+            with self.assertRaises(sp.ParseDisagreement, msg=repr(cmd)):
+                sp.walk(cmd)
+
+    def test_agreeing_lines_still_parse(self):
+        ok = {
+            "git add \\\n a b": [["git", "add", "a", "b"]],
+            "echo 'a\\\nb'": [["echo", "a\\\nb"]],
+            'echo "a\\\nb"': [["echo", "ab"]],
+            "echo a #c \\\nls": [["echo", "a"], ["ls"]],
+            "echo ${x:- #} \\\nb": [["echo", "${x:- #}", "b"]],
+            "diff <(a) <(b) \\\n| cat": [["a"], ["b"], ["diff", "<(a)", "<(b)"], ["cat"]],
+            "x=$(foo \\\n --bar)": [["foo", "--bar"]],
+            "echo `true`#c \\\nb": [["true"], ["echo", "`true`#c", "b"]],
+            "cat <<'EOF'\nhi \\\nEOF\nls": [["cat"], ["ls"]],
+            "git commit -m \"$(cat <<'EOF'\nmsg # it's\nEOF\n)\"": None,
+        }
+        for cmd, want in ok.items():
+            got = [c.argv for c in sp.walk(cmd) if c.argv]
+            if want is not None:
+                self.assertEqual(got, want, repr(cmd))
+
+    def test_check_is_linear(self):
+        import time
+        for cmd in ("echo a \\\n" * 5000 + "b", "echo $(a \\\n" * 300 + ")" * 300,
+                    "echo 'a\\\n" + "b\\\n" * 5000 + "'", "echo a #c \\\n" * 5000 + "b"):
+            t = time.time()
+            try:
+                sp.walk(cmd)
+            except sp.ParseError:
+                pass
+            self.assertLess(time.time() - t, 1.0, cmd[:30])
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash not installed")
+class RoundFiveDifferential(unittest.TestCase):
+    def test_bash_runs_the_hidden_line(self):
+        for shape in R5_CR[:5] + R5_SUBCOMMENT + [R5_HEREDOC]:
+            out = subprocess.run(["bash", "-c", "hid(){ echo RAN-HID; }; EOF(){ :; }\n" + shape.format("hid")],
+                                 capture_output=True, text=True, timeout=10).stdout
+            self.assertIn("RAN-HID", out, repr(shape))
+
+
+class RoundFiveProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+    def test_hidden_cat_env_denies(self):  # mutation: _check_scanner removed
+        for shape in R5_SHAPES:
+            for hidden in ("cat .env", "kubectl get secret db -o yaml"):
+                cmd = shape.format(hidden)
+                self.assertDeny(self.sh(cmd), repr(cmd))
+
+    def test_disagreement_is_named(self):
+        out = self.sh(R5_CR[0].format("cat .env"))
+        self.assertDeny(out, "cr")
+        self.assertIn("disagreement", out["permissionDecisionReason"])
+
+
+class RoundFiveGuardGit(R2Base):
+    hook = "guard-git.py"
+
+    def test_hidden_git_is_blocked(self):  # mutation: _check_scanner removed
+        for shape in R5_SHAPES:
+            for hidden in ("git add -A", "git push --force origin main"):
+                cmd = shape.format(hidden)
+                self.assertBlocked(self.sh(cmd), repr(cmd))
+
+    def test_disagreement_is_named(self):
+        out = self.sh(R5_CR[0].format("git add -A"))
+        self.assertDeny(out, "cr")
+        self.assertIn("disagreement", out["permissionDecisionReason"])
+
+    def test_plain_lines_stay_allowed(self):
+        for cmd in ("git status \\\n  --short", "echo 'a\\\nb'", "echo a #c \\\nls",
+                    "git commit -m \"$(cat <<'EOF'\nfix: x\n\nit's done\nEOF\n)\""):
+            self.assertNoDeny(self.sh(cmd), repr(cmd))
 
 
 if __name__ == "__main__":

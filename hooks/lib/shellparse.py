@@ -19,6 +19,7 @@ This is a floor for hooks, not a shell: it never runs anything, and callers
 must treat what it can't follow (an unknown `$VAR`, a script file) as unknown.
 """
 
+import bisect
 import functools
 import os
 import re
@@ -101,6 +102,32 @@ class _EqWord(str):
     `=`, so `_unwrap` strips the `=` there. Anywhere else it is a plain str."""
 
 
+class _Sub(str):
+    """The text of a `$(…)`, backtick or `<(…)` substitution, with `off`, its
+    start in the text the lexer read. Anywhere else it is a plain str."""
+
+    __slots__ = ("off",)
+
+    def __new__(cls, text, off):
+        obj = str.__new__(cls, text)
+        obj.off = off
+        return obj
+
+
+def _shift(subs, d):
+    return [_Sub(x, getattr(x, "off", 0) + d) for x in subs]
+
+
+# When a list, the lexer records here the comments and single-quoted strings it
+# reads, as (kind, start, end) in the text it was given (`_lex_spans`).
+_TRACE = None
+
+
+def _trace(kind, a, b):
+    if _TRACE is not None:
+        _TRACE.append((kind, a, b))
+
+
 class Simple:
     """One simple command after unwrapping."""
 
@@ -172,11 +199,12 @@ def _ansic(s, i):
     """`$'…'` with s[i] the opening quote. Returns (decoded text, index past the
     closing quote). Backslash escapes are modelled; one the parser cannot
     decode (\\c, \\u, \\U) fails closed."""
-    n, buf, cut = len(s), [], False
+    n, buf, cut, start = len(s), [], False, i
     i += 1
     while i < n:
         c = s[i]
         if c == "'":
+            _trace("'", start, i + 1)
             return "".join(buf), i + 1
         if c != "\\":
             if not cut:
@@ -243,22 +271,23 @@ def _match_brace(s, i, in_dq=False, subs=None):
                 j = s.find("'", i + 1)
                 if j < 0:
                     raise ParseError("unterminated quote")
+                _trace("'", i, j + 1)
                 i = j + 1
             elif c == '"':
                 j = _skip_dquote(s, i + 1)
                 if subs is not None:  # `${x:-"$(cmd)"}`: the substitution runs
-                    subs.extend(_dquote_subs(s[i + 1 : j - 1]))
+                    subs.extend(_shift(_dquote_subs(s[i + 1 : j - 1]), i + 1))
                 i = j
             else:
                 j = _find_backtick(s, i + 1)
                 if subs is not None:
-                    subs.append(s[i + 1 : j])
+                    subs.append(_Sub(s[i + 1 : j], i + 1))
                 i = j + 1
             continue
         if c in "<>" and s[i + 1 : i + 2] == "(" and not in_dq:  # process substitution
             j = _match_paren(s, i + 2)
             if subs is not None:
-                subs.append(s[i + 2 : j - 1])
+                subs.append(_Sub(s[i + 2 : j - 1], i + 2))
             i = j
             continue
         if c == "$":
@@ -269,7 +298,7 @@ def _match_brace(s, i, in_dq=False, subs=None):
             if nxt == "(":
                 j = _match_paren(s, i + 2)
                 if subs is not None and s[i + 2 : i + 3] != "(":
-                    subs.append(s[i + 2 : j - 1])
+                    subs.append(_Sub(s[i + 2 : j - 1], i + 2))
                 i = j
                 continue
             if nxt == "'" and not in_dq:
@@ -343,7 +372,7 @@ def _dquote_subs(inner):
         if c == "$" and inner[i + 1 : i + 2] == "(":
             k = _match_paren(inner, i + 2)
             if inner[i + 2 : i + 3] != "(":  # $(( arithmetic ))
-                subs.append(inner[i + 2 : k - 1])
+                subs.append(_Sub(inner[i + 2 : k - 1], i + 2))
             i = k
             continue
         if c == "`":
@@ -352,7 +381,7 @@ def _dquote_subs(inner):
                 j += 2 if inner[j] == "\\" else 1
             if j >= n:
                 raise ParseError("unterminated backtick")
-            subs.append(inner[i + 1 : j])
+            subs.append(_Sub(inner[i + 1 : j], i + 1))
             i = j + 1
             continue
         i += 1
@@ -377,7 +406,9 @@ def lex(s):
             continue
         if c == "#":
             j = s.find("\n", i)
-            i = n if j < 0 else j
+            j = n if j < 0 else j
+            _trace("#", i, j)
+            i = j
             continue
         if c in "()":
             if c == "(" and s[i + 1 : i + 2] == "(":  # (( arithmetic ))
@@ -423,7 +454,7 @@ def _read_word(s, i):
         if c in "<>":
             if s[i + 1 : i + 2] == "(":  # process substitution <( … )
                 j = _match_paren(s, i + 2)
-                subs.append(s[i + 2 : j - 1])
+                subs.append(_Sub(s[i + 2 : j - 1], i + 2))
                 buf.append(s[i:j])
                 i = j
                 continue
@@ -437,6 +468,7 @@ def _read_word(s, i):
             j = s.find("'", i + 1)
             if j < 0:
                 raise ParseError("unterminated quote")
+            _trace("'", i, j + 1)
             buf.append(s[i + 1 : j])
             quoted = True
             i = j + 1
@@ -453,14 +485,14 @@ def _read_word(s, i):
             quoted = True
             j = _skip_dquote(s, i + 1)
             inner = s[i + 1 : j - 1]
-            subs.extend(_dquote_subs(inner))
+            subs.extend(_shift(_dquote_subs(inner), i + 1))
             buf.append(re.sub(r"\\([\"\\$`\n])", lambda m: "" if m.group(1) == "\n" else m.group(1), inner))
             i = j
             continue
         if c == "$" and s[i + 1 : i + 2] == "(":
             j = _match_paren(s, i + 2)
             if s[i + 2 : i + 3] != "(":
-                subs.append(s[i + 2 : j - 1])
+                subs.append(_Sub(s[i + 2 : j - 1], i + 2))
             buf.append(s[i:j])
             i = j
             continue
@@ -471,7 +503,7 @@ def _read_word(s, i):
             continue
         if c == "`":
             j = _find_backtick(s, i + 1)
-            subs.append(s[i + 1 : j])
+            subs.append(_Sub(s[i + 1 : j], i + 1))
             buf.append(s[i : j + 1])
             i = j + 1
             continue
@@ -602,8 +634,10 @@ class _LineScanner:
         self.prev = "\n"
 
     def feed(self, s):
-        """Scan one physical line. True when it ends in a continuation."""
+        """Scan one physical line. True when it ends in a continuation.
+        `comment` tells whether the line ended in a comment."""
         stack, n, j = self.stack, len(s), 0
+        self.comment = False
         while j < n:
             c = s[j]
             if self.sq:
@@ -646,12 +680,9 @@ class _LineScanner:
             elif c == "$" and nxt == "'":
                 self.ansic = True
                 j += 1
-            elif c == "<" and nxt == "(" and self.prev not in "<>":
-                stack.append(["cmd", False, 0])  # `<(…)` is a word part, as in `lex`; a
-                j += 1  # `>(` (or `<<(`) is a redirect and a `(` there, so `#` after
-                c = nxt  # its `)` starts a comment: both must agree on the continuation
             elif c == "#" and fr[0] != "brace" and self.prev in " \t\n;&|()<>":
-                j = n  # `#` starting a token, as `lex` reads it; never inside `${…}`
+                self.comment = True  # `#` starting a token; never inside `${…}`
+                j = n
                 break  # a comment: its trailing backslash continues nothing
             elif fr[0] == "cmd" and c == "(":
                 fr[2] += 1
@@ -660,7 +691,6 @@ class _LineScanner:
                     fr[2] -= 1
                 else:
                     stack.pop()
-                    c = "x"  # `$(…)#c`, `<(…)#c`: the `#` is part of the word
             elif fr[0] == "brace" and c == "}":
                 stack.pop()
             self.prev = c
@@ -684,19 +714,30 @@ def cut_heredocs(command):
     an unquoted body a backslash-newline joins lines first."""
     lines, out, bodies, i = command.split("\n"), [], {}, 0
     scan = _LineScanner()
+    # What the scanner decided, for `_check_scanner`: positions in the text
+    # returned of each join, of each trailing backslash it left (and why), and
+    # of each heredoc operator it cut.
+    joins, kept, cuts, base = [], [], [], 0
     while i < len(lines):
         parts = [lines[i]]
         i += 1
+        lj, acc = [], 0
         while scan.feed(parts[-1]) and i < len(lines):
             parts[-1] = parts[-1][:-1]
+            acc += len(parts[-1])
+            lj.append(acc)
             parts.append(lines[i])
             i += 1
         line = "".join(parts)
+        lk = None
+        if i < len(lines) and _odd_backslashes(parts[-1]):
+            why = "comment" if scan.comment else "quoted" if (scan.sq or scan.ansic) else "other"
+            lk = (len(line) - 1, why)
         if line.endswith("\\") and i < len(lines) and "<<" in line:
             raise ParseError("backslash-newline next to a heredoc operator")
         pend = []
 
-        res, last, pos, before = [], 0, 0, None
+        res, last, pos, before, reps = [], 0, 0, None, []
         while True:
             m = HEREDOC_OP.search(line, pos)
             if not m:
@@ -712,9 +753,28 @@ def cut_heredocs(command):
             pend.append((key, delim, m.group(1) == "-", quoted))
             res.append(line[last : m.start()])
             res.append("<<" + key)
+            reps.append((m.start(), end, len(key) + 2))
             last = pos = end
         res.append(line[last:])
         out.append("".join(res))
+        shift = 0
+        for a, b, k in reps:
+            cuts.append(base + a + shift)
+            shift += k - (b - a)
+
+        def at(p, reps=reps):  # line position -> position in the text returned
+            d = 0
+            for a, b, k in reps:
+                if p >= b:
+                    d += k - (b - a)
+                elif p > a:
+                    return None  # inside a heredoc delimiter word (`<<E\⏎OF`)
+            return base + p + d
+
+        joins.extend(q for q in map(at, lj) if q is not None)
+        if lk is not None and at(lk[0]) is not None:
+            kept.append((at(lk[0]), lk[1]))
+        base += len(out[-1]) + 1
         for key, delim, dash, quoted in pend:
             body = []
             while i < len(lines):
@@ -729,7 +789,91 @@ def cut_heredocs(command):
                     break
                 body.append(ln)
             bodies[key] = "\n".join(body)
-    return "\n".join(out), bodies
+    text = "\n".join(out)
+    if joins or kept or cuts:
+        _check_scanner(text, joins, kept, cuts)
+    return text, bodies
+
+
+class ParseDisagreement(ParseError):
+    """The line scanner and the lexer read a line differently (one sees a
+    comment, quotes or a continuation where the other does not), so it is not
+    known which reading bash follows. Fail closed."""
+
+
+def _lex_spans(s, base, points, out, depth=0):
+    """Run `lex` on `s` (at `base` in the outer text) and on every substitution
+    in it that holds one of the sorted `points`, as `walk` would, collecting
+    the comments and single-quoted strings it reads into `out`."""
+    global _TRACE
+    if depth > MAX_DEPTH:
+        raise ParseError("nested too deep")
+    saved, _TRACE = _TRACE, []
+    try:
+        toks = lex(s)
+        spans = _TRACE
+    finally:
+        _TRACE = saved
+    out.extend((k, base + a, base + b) for k, a, b in spans)
+    for t in toks:
+        if t[0] != "w":
+            continue
+        for sub in t[1].subs:
+            a = base + getattr(sub, "off", -1)
+            if a < base:
+                raise ParseError("substitution without an offset")
+            k = bisect.bisect_left(points, a)
+            if k < len(points) and points[k] <= a + len(sub):
+                _lex_spans(sub, a, points, out, depth + 1)
+
+
+def _merged(iv):
+    """Sorted, merged half-open intervals: (starts, ends)."""
+    starts, ends = [], []
+    for a, b in sorted(x for x in iv if x[0] < x[1]):
+        if ends and a <= ends[-1]:
+            ends[-1] = max(ends[-1], b)
+        else:
+            starts.append(a)
+            ends.append(b)
+    return starts, ends
+
+
+def _inside(merged, p):
+    starts, ends = merged
+    k = bisect.bisect_right(starts, p) - 1
+    return k >= 0 and p < ends[k]
+
+
+def _check_scanner(text, joins, kept, cuts):
+    """Cross-check the line scanner against `lex` on the text `lex` will read.
+    Fails closed (ParseDisagreement) when
+    - the scanner joined a line at a point `lex` reads inside a comment or a
+      single-quoted string (the next line would vanish into it);
+    - the scanner left a trailing backslash as a comment, but `lex` reads it
+      as code or quotes, or left it as quoted, but `lex` reads otherwise;
+    - a heredoc operator was cut where `lex` reads a comment or quotes."""
+    points = sorted(set(joins) | {p for p, _ in kept} | set(cuts))
+    spans = []
+    _lex_spans(text, 0, points, spans)
+    com = [(a, b) for k, a, b in spans if k == "#"]
+    sq = [(a + 1, b) for k, a, b in spans if k == "'"]
+    in_sq = _merged(sq)
+    in_com = _merged(com)  # [a, b): the `#` through the end of its line
+    in_com_after = _merged([(a + 1, b + 1) for a, b in com])  # (a, b]: a join after the `#`
+    for q in joins:
+        if _inside(in_com_after, q) or _inside(in_sq, q):
+            raise ParseDisagreement("scanner/parser disagreement: a line continuation "
+                                    "joins the next line into what the parser reads as a comment or quotes")
+    for p, why in kept:
+        c, qd = _inside(in_com, p), _inside(in_sq, p)
+        if (why == "comment" and (not c or qd)) or (why == "quoted" and (not qd or c)) or why == "other":
+            raise ParseDisagreement("scanner/parser disagreement on whether a line ending in a "
+                                    "backslash continues (%s for the scanner)" % why)
+    for p in cuts:
+        if _inside(in_com, p) or _inside(in_sq, p):
+            raise ParseDisagreement("scanner/parser disagreement: a heredoc operator the parser "
+                                    "reads inside a comment or quotes")
 
 
 # ---------------------------------------------------------------- segments
