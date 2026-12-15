@@ -4,9 +4,13 @@ An allowed exec is no finding and is logged as `exec-allowed`; everything else
 keeps the `prod-exec` finding (denied once `exec_enforce_from` is past).
 """
 
+import importlib.util
+import os
+import time
 import unittest
+from unittest import mock
 
-from test_guards import PAST, HookCase
+from test_guards import HOOKS, PAST, TODAY, HookCase
 
 K = "kubectl --context gke_x_prodcluster"
 AM = "amtool --alertmanager.url=http://localhost:9093"
@@ -35,10 +39,34 @@ ALLOW = [
     K + " exec pod -- sh -c 'amtool silence query; amtool alert query | head -5'",
     K + " exec -t pod -- ls /tmp",
     K + " exec pod -- curl -sS http://prom.monitoring.svc.cluster.local:9090/-/healthy",
+    K + " exec p -- /usr/bin/curl http://localhost/a?b",
+    K + " exec p -- /bin/wget -qO- http://localhost/a?b",
     # wrappers around kubectl
     "export PATH=/opt/bin:$PATH; " + K + " -n a exec p -- uptime",
     "timeout 20 " + K + " -n a exec p -- uptime",
+    "timeout 20 " + K + " exec p -- curl http://localhost/a?b",
+    K + " exec p -- busybox wget -qO- http://localhost/a?b",
     "k --context gke_x_prodcluster -n a exec p -- uptime",
+    # fix round 2: still allowed
+    K + " exec p -- busybox ls",
+    K + " exec p -- /bin/busybox ls",
+    K + " exec p -- ps aux",
+    K + " exec p -- ps -ef",
+    K + " exec p -- amtool alert query alertname=KubeJobFailed",
+    "P=alertmanager-0; " + K + " exec $P -- ls",
+    # round 1: quoted SQL is data, never scanned by the line gate (false denies on main)
+    K + " exec db-0 -- psql -c \"select now()\"",
+    K + " exec db-0 -- psql -c \"select version()\"",
+    K + " exec db-0 -- psql -c \"select * from t where id=(select max(id) from t)\"",
+    K + " exec db-0 -- psql -c \"select id, hash from blocks\"",
+    K + " exec db-0 -- psql -c \"select tags[1]='x' from t\"",
+    # round 1: literal assignments of the safe charset, plain ${NAME}, quoted single literal
+    "P=pod-0; " + K + " exec ${P} -- ls",
+    "NS=monitoring; P='alertmanager-0'; " + K + " -n $NS exec $P -- ls",
+    "export PATH=$PATH:/opt/bin; " + K + " exec p -- uptime",
+    "echo ---; " + K + " exec p -- uptime; echo ---",
+    K + " exec p -- ls 2>&1 | sort -u | wc -l",
+    K + " exec p -- ls\n" + K + " exec p -- date",
 ]
 
 DENY = [
@@ -232,8 +260,197 @@ DENY = [
     K + " exec p -- ls -Z",
     K + " exec p -- wc --files0-from=f",
     K + " exec p -- df --unknown",
+    # review round 2 (fix round 2): whole-line gate
+    "shopt -s expand_aliases\nalias other=true kubectl='echo'\n" + K + " exec p -- ls",
+    "shopt -s expand_aliases\nalias 'k=echo'\nk --context gke_x_prodcluster exec p -- ls",
+    "shopt -s expand_aliases\nalias -- kubectl='kubectl -i'\n" + K + " exec p -- ls",
+    "shopt -s expand_aliases\nalias -- k='kubectl -i'\nk --context gke_x_prodcluster exec p -- ls",
+    "hash -p /tmp/evil kubectl; " + K + " exec p -- ls",
+    "U='http://localhost:9093/api/v2/silence/abc|-XDELETE'; IFS='|'; " + K
+    + " -n monitoring exec alertmanager-0 -- curl -s $U",
+    "U='http://localhost:9093/api/v2/silences|--post-file=/tmp/s.json'; IFS='|'; " + K
+    + " -n monitoring exec alertmanager-0 -- wget -qO- $U",
+    "Q='select 1%-o/tmp/x'; IFS=%; " + K + " exec db-0 -- psql -c $Q",
+    "P=pod:--:rm:-rf:/data; IFS=:; " + K + " exec $P -- ls",
+    "export IFS=:; " + K + " exec p -- ls",
+    "P[0]='pod -- id'; " + K + " exec $P -- ls",
+    "P[0]='pod -- rm'; " + K + " exec $P -- ls",
+    "P+=' -- rm'; " + K + " exec $P -- ls",
+    "P=(a b); " + K + " exec $P -- ls",
+    "builtin command kubectl --context gke_x_prodcluster exec p -- ls",
+    "command kubectl --context gke_x_prodcluster exec p -- ls",
+    "set -o posix; " + K + " exec p -- ls",
+    "BASH_ENV=/tmp/x " + K + " exec p -- ls",
+    "U='http://localhost:9093/x -XDELETE'; " + K + " exec p -- curl -s $U",
+    "Q='select 1 -o/tmp/x'; " + K + " exec p -- psql -c $Q",
+    "A='alert query'; " + K + " exec p -- amtool $A",
+    "P='pod -- rm'; " + K + " exec $P -- ls",
+    K + " exec p -- bash -c 'ls # \"\nls | grep {pattern,fixture.txt}'",
+    K + " exec p -- sh -c 'ls # comment'",
+    # multicall wrappers
+    K + " exec p -- ./busybox ls",
+    K + " exec p -- /tmp/toybox ls",
+    K + " exec p -- busybox busybox ls",
+    # ps option allow-list
+    K + " exec p -- ps -xyzunknown",
+    K + " exec p -- ps -oenviron",
+    K + " exec p -- ps -eoenviron",
+    # amtool matcher grammar
+    K + " exec p -- amtool alert query arbitrary",
+    K + " exec p -- amtool silence query abc-123",
+    # round 1: allow-list over the parsed outer line. (a) quote-removed spellings
+    "export I\\FS=,; " + K + " exec p -- ls",
+    "printf -v I''FS ,; " + K + " exec p -- ls",
+    "declare I\"\"FS=,; " + K + " exec p -- ls",
+    "read -r I''FS <<< ,; " + K + " exec p -- ls",
+    "eval I''FS=,; " + K + " exec p -- ls",
+    "typeset I''FS=.; " + K + " exec p -- ls",
+    "I''FS=,; " + K + " exec p -- ls",
+    "sh''opt -s expand_aliases\nal''ias kubectl='kubectl -i'\n" + K + " exec p -- ls",
+    ". ./defs.sh; " + K + " exec p -- ls",
+    "source ./defs.sh; " + K + " exec p -- ls",
+    "eval \"$(cat defs.sh)\"; " + K + " exec p -- ls",
+    # (b) splitting and gluing through assignments
+    "Q='select'' 1'; " + K + " exec db-0 -- psql -c $Q",
+    "V='one two'; " + K + " exec pod -- amtool alert query label=$V",
+    "bash -c 'Q=\"select 1\"; " + K + " exec p -- psql -c $Q'",
+    "sh -c 'IFS=,; " + K + " exec p -- ls'",
+    "P=a*; " + K + " exec $P -- ls",
+    "P=$X; " + K + " exec $P -- ls",
+    "P=\"a$X\"; " + K + " exec $P -- ls",
+    "P=a\\ b; " + K + " exec $P -- ls",
+    "P=$(echo a); " + K + " exec $P -- ls",
+    "P=`echo a`; " + K + " exec $P -- ls",
+    "P=$(" + K + " get pods -o name | head -1); " + K + " exec $P -- ls",
+    # (d) one row per gate alternative and allow-list rejection family
+    "enable -n kubectl; " + K + " exec p -- ls",
+    "PROMPT_COMMAND='kubectl() { :; }'; " + K + " exec p -- ls",
+    "ENV=/tmp/x; " + K + " exec p -- ls",
+    "BASH_ENV=/tmp/x; " + K + " exec p -- ls",
+    "unalias kubectl; " + K + " exec p -- ls",
+    "IFS=,; " + K + " exec p -- ls",
+    "PATH=/tmp/evil:$PATH; " + K + " exec p -- ls",
+    "KUBECONFIG=/tmp/evil; " + K + " exec p -- ls",
+    "KUBECTL_EXTERNAL_DIFF=x; " + K + " exec p -- ls",
+    "HOME=/tmp/evil; " + K + " exec p -- ls",
+    "SHELLOPTS=xtrace; " + K + " exec p -- ls",
+    "CDPATH=/tmp; " + K + " exec p -- ls",
+    "GLOBIGNORE='*'; " + K + " exec p -- ls",
+    "LD_PRELOAD=/tmp/x.so; " + K + " exec p -- ls",
+    "export FOO=bar; " + K + " exec p -- ls",
+    "export PATH=/tmp/evil:$(echo x); " + K + " exec p -- ls",
+    "export PATH=/tmp:$PATH; " + K + " exec p -- ls",
+    "export PATH=.:$PATH; " + K + " exec p -- ls",
+    "export PATH=:$PATH; " + K + " exec p -- ls",
+    "export PATH=$PATH:bin; " + K + " exec p -- ls",
+    "export PATH=/opt/homebrew/opt/postgresql/bin:$HOME/bin; " + K + " exec p -- ls",
+    "path=/tmp; " + K + " exec p -- ls",
+    "fpath=/tmp; " + K + " exec p -- ls",
+    "cdpath=/tmp; " + K + " exec p -- ls",
+    "module_path=/tmp; " + K + " exec p -- ls",
+    "manpath=/tmp; " + K + " exec p -- ls",
+    K + " exec p -- wc *",
+    K + " exec p -- du -sh *",
+    K + " exec p -- ls ~root",
+    K + " exec p -- amtool alert query alertname=*",
+    K + " exec p -- ls /tm?",
+    "V=label=one\r; " + K + " exec p -- amtool alert query $V",
+    K + " exec $P${Q} -- ls",
+    K + " exec ${!P} -- ls",
+    K + " exec ${#P} -- ls",
+    K + " exec ${P:1} -- ls",
+    K + " exec ${P#pod/} -- ls",
+    K + " exec \"$P\" -- ls",
+    K + " exec p -- ls ${P}",
+    "FOO=1 " + K + " exec p -- ls",
+    "declare -x P=a; " + K + " exec $P -- ls",
+    "typeset P=a; " + K + " exec $P -- ls",
+    "read P; " + K + " exec $P -- ls",
+    "printf '%s' x; " + K + " exec p -- ls",
+    "eval true; " + K + " exec p -- ls",
+    "trap '' EXIT; " + K + " exec p -- ls",
+    "alias ll=ls; " + K + " exec p -- ls",
+    "shopt -s nullglob; " + K + " exec p -- ls",
+    "set -f; " + K + " exec p -- ls",
+    "builtin true; " + K + " exec p -- ls",
+    "command true; " + K + " exec p -- ls",
+    "kubectl() { true; }; " + K + " exec p -- ls",
+    "function kubectl { true; }; " + K + " exec p -- ls",
+    "(" + K + " exec p -- ls)",
+    "{ " + K + " exec p -- ls; }",
+    "bash -c '" + K + " exec p -- ls'",
+    "if true; then " + K + " exec p -- ls; fi",
+    "for i in 1; do " + K + " exec p -- ls; done",
+    "true && " + K + " exec p -- ls & ",
+    K + " exec p -- ls # comment",
+    K + " exec p -- ls > /tmp/out",
+    K + " exec p -- ls 2>/tmp/err",
+    K + " exec p -- ls | tee /tmp/out",
+    K + " exec p -- ls | sh",
+    K + " exec p -- ls | xargs echo",
+    K + " exec p -- ls |& head",
+    K + " exec p -- ls | head -n 1 /etc/passwd",
+    K + " exec p -- ls | sed -n 1p",
+    "echo $(whoami); " + K + " exec p -- ls",
+    "echo `whoami`; " + K + " exec p -- ls",
+    "echo $HOME; " + K + " exec p -- ls",
+    "echo x > /tmp/f; " + K + " exec p -- ls",
+    "sort -u; " + K + " exec p -- ls",
+    "head -3 f; " + K + " exec p -- ls",
+    "kubectl get pods; " + K + " exec p -- ls",
+    "env " + K + " exec p -- ls",
+    "P+=x; " + K + " exec $P -- ls",
+    "P[1]=x; " + K + " exec $P -- ls",
+    "P=(a b); " + K + " exec $P -- ls",
+    K + " exec p -- ls {a,b}",
+    K + " exec p -- ls $'\\x41'",
     # two execs: one bad one poisons the line
     K + " exec pod -- ls && " + K + " exec pod -- amtool silence add x",
+    # issue #72: `?` only on curl/wget URL operands, not on other command words
+    K + " exec p -- wc curl http://localhost/a?b",
+    K + " exec p -- ls wget http://localhost/a?b",
+    # issue #72: one deny row per ASSIGN_DENY name not covered elsewhere
+    "PS4=x; " + K + " exec p -- ls",
+    "POSIXLY_CORRECT=1; " + K + " exec p -- ls",
+    "FUNCNEST=10; " + K + " exec p -- ls",
+    "TMPDIR=/tmp; " + K + " exec p -- ls",
+    "TIMEFORMAT=x; " + K + " exec p -- ls",
+    "SHELL=/bin/sh; " + K + " exec p -- ls",
+    "DYLD_INSERT_LIBRARIES=/tmp/x.dylib; " + K + " exec p -- ls",
+    # review round 4 (fix round 5): curl/wget `?` in URLs must not bypass binder scan for $P
+    "timeout 20 " + K + " exec $P -- curl http://localhost/a?read",
+    K + " exec $P -- busybox wget -qO- http://localhost/a?read",
+    "timeout 20 " + K + " exec ${P} -- curl http://localhost/a?read",
+    # round 6: binder keywords in curl/wget URLs (no `$(`); 4f053cc wrongly allows these
+    K + " exec $P -- curl http://localhost/a?mapfile",
+    "timeout 20 " + K + " exec ${P} -- busybox wget -qO- http://localhost/a?source",
+    "P=$(kubectl get pods -o name | head -1); " + K + " exec $P -- curl http://localhost/a?read",
+    # review round 6: head must not be looser than main (prod gke_x_prodcluster)
+    "timeout 20 " + K + " exec $P -- busybox wget -qO- http://localhost/a?b | grep '${P:=x}'",
+    K + " exec p -- curl http://localhost/a?b | grep \"k()\"",
+    K + " exec p -- ps -eo pid,comm",
+    K + " exec p -- ps -u peter",
+    K + " exec p -- ps -eo pid,args",
+    K + " exec p -- ps -o pid= -p1",
+    K + " exec p -- ps -fp 1",
+  # regression guard only: plain $P/${P} rows above cover binder scan for unresolved pod
+    "P=$(kubectl get pods -o name | head -1); " + K + " exec $P -- curl http://localhost/a?mapfile",
+    # round 7: head must not allow via sh/bash -c what main denies on direct exec
+    K + " exec p -- sh -c 'ps -eo pid,comm'",
+    K + " exec p -- sh -c 'ps -u peter'",
+    K + " exec p -- sh -c 'ps -o pid= -p1'",
+    K + " exec p -- bash -c 'ps -fp 1'",
+    K + " exec p -- busybox sh -c 'ps -eo pid,comm'",
+    K + " exec p -- busybox sh -c 'ps -u peter'",
+    K + " exec p -- sh -c 'ls;ps -eo pid,comm'",
+    K + " exec p -- sh -c 'ps -ewwo pid,args'",
+    K + " exec p -- sh -c 'ls' | grep \"k()\"",
+    K + " exec $P -- sh -c 'ls' | grep '${P:=x}'",
+    K + " exec $P -- sh -c 'ls' | grep 'function kubectl'",
+    K + " exec p -- sh -c 'ls' | grep 'alias kubectl'",
+    # head-only stricter than main (no fail-without on main baseline)
+    K + " exec p -- sh -c 'ps -oenviron'",
+    K + " exec p -- sh -c 'ls # ; rm -rf /'",
 ]
 
 
@@ -268,6 +485,66 @@ class ProdExecReadOnly(HookCase):
             if "env" not in cmd:
                 self.assertIn("prod-exec", kinds, cmd)
 
+    def test_unparseable_outer_line_is_denied(self):
+        out = self.bash(K + " exec p -- ls 'unterminated")
+        self.assertIsNotNone(out)
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("cannot parse", out.get("permissionDecisionReason", str(out)))
+
+    def test_assign_deny_path_safe_value_blocks_exec_route(self):
+        cmd = "PATH=/tmp; " + K + " exec p -- ls"
+        out = self.bash(cmd)
+        self.assertIsNotNone(out, cmd)
+        self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_assign_deny_globignore_safe_value_blocks_exec_route(self):
+        cmd = "GLOBIGNORE=x; " + K + " exec p -- ls"
+        out = self.bash(cmd)
+        self.assertIsNotNone(out, cmd)
+        self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_assign_deny_prompt_command_safe_value_blocks_exec_route(self):
+        cmd = "PROMPT_COMMAND=x; " + K + " exec p -- ls"
+        out = self.bash(cmd)
+        self.assertIsNotNone(out, cmd)
+        self.assertEqual(out["permissionDecision"], "deny", cmd)
+
+    def test_outer_line_ok_called_once_with_many_execs_and_prod_delete(self):
+        spec = importlib.util.spec_from_file_location("prodguard_memo", os.path.join(HOOKS, "prod-guard.py"))
+        pg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pg)
+        calls = []
+        real = pg.outer_line_ok
+
+        def counting(text):
+            calls.append(text)
+            return real(text)
+
+        cmd = "; ".join([K + " exec p -- ls"] * 100) + "; " + K + " delete pod x"
+        with mock.patch.object(pg, "outer_line_ok", side_effect=counting):
+            pg.evaluate(cmd, self.cfg, cwd=self.dir)
+        self.assertEqual(len(calls), 1, "outer_line_ok should run once per line, got %d" % len(calls))
+
+    def test_outer_segments_256k_bare_word_finishes_under_one_second(self):
+        spec = importlib.util.spec_from_file_location("prodguard72", os.path.join(HOOKS, "prod-guard.py"))
+        pg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pg)
+        word = "a" * (256 * 1024)
+        t0 = time.time()
+        segs = pg.outer_segments(word)
+        elapsed = time.time() - t0
+        self.assertEqual(len(segs), 1)
+        self.assertLess(elapsed, 1.0, "elapsed %.3fs" % elapsed)
+
+    def test_path_export_has_no_redos(self):
+        cmd = ("export PATH=/opt/homebrew/opt/postgresql/bin:$HOME/bin; "
+               + K + " exec p -- ls")
+        t0 = time.time()
+        out = self.bash(cmd)
+        self.assertLess(time.time() - t0, 2.0)
+        self.assertIsNotNone(out)
+        self.assertEqual(out["permissionDecision"], "deny")
+
     def test_secret_rule_wins(self):
         cmd = K + " exec pod -- cat /var/run/secrets/kubernetes.io/serviceaccount/token"
         out = self.bash(cmd)
@@ -283,6 +560,14 @@ class ProdExecReadOnly(HookCase):
         self.assertEqual(self.observed()[-1]["would"], "deny")
         self.assertIsNone(self.bash(K + " exec p -- amtool silence query"))
         self.assertEqual(self.observed()[-1]["kind"], "exec-allowed")
+
+    def test_anchored_exec_still_passes(self):
+        day = TODAY.isoformat()
+        with open(os.path.join(self.inbox, day + ".md"), "w") as f:
+            f.write("- approved: now #restart\n")
+        cmd = "PROD_WRITE_OK=inbox/%s.md#restart " % day + K + " exec p -- amtool silence add x"
+        self.assertIsNone(self.bash(cmd))
+        self.assertIsNotNone(self.bash(K + " exec p -- amtool silence add x"))
 
     def test_dry_run_and_non_prod_unchanged(self):
         cmd = K + " exec p -- amtool silence add x"

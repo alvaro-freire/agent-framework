@@ -186,6 +186,10 @@ localhost or `*.svc`; one `psql -c` / `mysql -e` select, with, show or explain; 
 of those; never with `-i`) is not a finding and is logged as `exec-allowed`. In-pod
 `node -e` / `python -c` scripts are not allowed (their SQL cannot be proven read-only), so
 do not set `exec_enforce_from` until app databases have a read path that needs no exec.
+The outer line (what surrounds the exec) is an allow-list too: plain `NAME=value` (upper-case
+names, none of the shell-control ones), `export PATH=` built only from `$PATH` and a fixed set of
+absolute dirs, `echo`, `timeout N`, the exec itself and read-only pipe filters. Unquoted `*`, `?`, `[`,
+a leading `~` and a carriage return, or an unparseable quote, mean no route.
 
 The director's PM-only check (`director-direct-work` records in `hook-observe.jsonl`) has its
 own key, `guards.director_guard.pm_only_enforce_from`, with no default. It only logs, with
