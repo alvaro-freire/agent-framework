@@ -421,6 +421,9 @@ DENY = [
     "timeout 20 " + K + " exec $P -- curl http://localhost/a?read",
     K + " exec $P -- busybox wget -qO- http://localhost/a?read",
     "timeout 20 " + K + " exec ${P} -- curl http://localhost/a?read",
+    # round 6: binder keywords in curl/wget URLs (no `$(`); 4f053cc wrongly allows these
+    K + " exec $P -- curl http://localhost/a?mapfile",
+    "timeout 20 " + K + " exec ${P} -- busybox wget -qO- http://localhost/a?source",
     "P=$(kubectl get pods -o name | head -1); " + K + " exec $P -- curl http://localhost/a?read",
     # review round 6: head must not be looser than main (prod gke_x_prodcluster)
     "timeout 20 " + K + " exec $P -- busybox wget -qO- http://localhost/a?b | grep '${P:=x}'",
