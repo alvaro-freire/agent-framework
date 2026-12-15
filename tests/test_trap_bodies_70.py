@@ -357,10 +357,18 @@ class NeverLooserThanMain(tph.MainDenyTable):
     """Every main deny still denies when wrapped in harmless traps."""
 
     test_every_main_deny_still_denies = None  # runs in test_pysafe_hardening
+    # PR #79 review round 1 repros: all deny on this branch (prod-guard).
+    ROUND1 = ["git add -A; trap " + shlex.quote(DEEP) + " EXIT", "kubectl version; trap " + shlex.quote(DEEP) + " EXIT",
+              "".join("v%d=1;trap true EXIT;" % i for i in range(1000)), "trap '%s' EXIT" % ("\u20ac" * 22000),
+              "F=public; trap 'F=.env; cat $F' EXIT", "T=trap; $T \"$(cat f)\" EXIT", "T=trap; $T $'cat .env' EXIT",
+              "T=trap; \"$T\" \"$(cat f)\" EXIT", "X=; trap $X 'cat .env' EXIT", "X=''; trap $X 'cat .env' EXIT",
+              "X=; trap $X '%s' EXIT" % PROD, "trap '-x; cat .env' EXIT", "trap '-:; %s' EXIT" % PROD,
+              "trap 'eval $X' EXIT; X='cat .env'", "trap '$X' EXIT; X='cat .env'", "trap 'cat $F' EXIT; F=.env",
+              "cd {HOME}/.claude && trap 'rm -rf hooks' EXIT"]
 
     def test_main_denies_with_traps(self):
         with open(os.path.join(HERE, "main_deny_cases.json")) as f:
-            cases = [c.replace("{HOME}", self.dir) for c in json.load(f)]
+            cases = [c.replace("{HOME}", self.dir) for c in json.load(f) + self.ROUND1]
         wrapped = ["trap 'true' EXIT\n%s\ntrap - EXIT" % c for c in cases]
         path = os.path.join(self.dir, "cases.json")
         with open(path, "w") as f:
@@ -377,6 +385,7 @@ class NeverLooserThanMain(tph.MainDenyTable):
         res = json.loads(r.stdout.strip().splitlines()[-1])
         looser = [c for c, w in zip(cases, wrapped) if res["plain:" + c] and not res["wrapped:" + w]]
         self.assertEqual(looser, [])
+        self.assertEqual([c for c in self.ROUND1 if not res["plain:" + c.replace("{HOME}", self.dir)]], [])
         self.assertGreater(sum(res["plain:" + c] for c in cases), 300)
 
 
