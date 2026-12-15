@@ -418,6 +418,11 @@ DENY = [
     "TIMEFORMAT=x; " + K + " exec p -- ls",
     "SHELL=/bin/sh; " + K + " exec p -- ls",
     "DYLD_INSERT_LIBRARIES=/tmp/x.dylib; " + K + " exec p -- ls",
+    # review round 4 (fix round 5): curl/wget `?` in URLs must not bypass binder scan for $P
+    "timeout 20 " + K + " exec $P -- curl http://localhost/a?read",
+    K + " exec $P -- busybox wget -qO- http://localhost/a?read",
+    "timeout 20 " + K + " exec ${P} -- curl http://localhost/a?read",
+    "P=$(kubectl get pods -o name | head -1); " + K + " exec $P -- curl http://localhost/a?read",
 ]
 
 

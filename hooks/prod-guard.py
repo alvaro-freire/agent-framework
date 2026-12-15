@@ -1709,6 +1709,8 @@ def opt_parse(args, noval="", val="", nolong=(), vallong=(), digits=False):
 
 
 EXEC_SPECIAL_VARS = {"_", "PWD", "OLDPWD", "REPLY", "IFS", "PIPESTATUS", "RANDOM", "LINENO", "SECONDS"}
+EXEC_BINDERS = re.compile(
+    r"\b(?:mapfile|readarray|source|eval|declare|typeset|let|getopts|read)\b|printf\s+-v|(?:^|[\s;&|(])\.\s")
 
 
 def exec_value_ok(v, c, shell_vars):
@@ -1723,7 +1725,11 @@ def exec_value_ok(v, c, shell_vars):
     name = re.match(r"\$\{?(\w+)", v).group(1)
     if name in EXEC_SPECIAL_VARS or name.startswith("BASH"):
         return False
-    return not (name in shell_vars or name in c.assigns)  # shellparse expands what it can resolve
+    if name in shell_vars or name in c.assigns:
+        return False  # shellparse expands what it can resolve; what is left is unresolved
+    # Env-sourced variables: reject when the line can bind or split them (same as main).
+    return not (EXEC_BINDERS.search(_EVAL_COMMAND) or re.search(
+        r"\bfor\s+%s\b|\bselect\s+%s\b" % ((re.escape(name),) * 2), _EVAL_COMMAND))
 
 
 def exec_kube_shape(c, shell_vars):
