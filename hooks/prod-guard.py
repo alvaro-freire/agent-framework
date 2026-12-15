@@ -1654,7 +1654,7 @@ def exec_leak(remote):
 EXEC_KUBE_VALUE = {"-n", "--namespace", "-c", "--container", "--context", "--request-timeout",
                    "--pod-running-timeout"}
 EXEC_PLAIN = re.compile(r"^[\w./-]+$")
-EXEC_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?:#[\w./-]*)?\})$")   # $P, ${P#pod/}
+EXEC_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})$")   # $P, ${P}: no operators
 _CONN_NAME = r"(?:POSTGRES|PG|MYSQL|MARIADB|DB)_?(?:USER|DB|DATABASE|HOST|NAME)"
 CONN_VAR = re.compile(r"^\$(?:%s|\{%s(?::-[\w.-]*)?\})$" % (_CONN_NAME, _CONN_NAME))   # $PGUSER, ${POSTGRES_DB:-app}
 CONN_PLAIN = re.compile(r"^[\w.:-]+$")
@@ -1708,29 +1708,21 @@ def opt_parse(args, noval="", val="", nolong=(), vallong=(), digits=False):
 
 
 EXEC_SPECIAL_VARS = {"_", "PWD", "OLDPWD", "REPLY", "IFS", "PIPESTATUS", "RANDOM", "LINENO", "SECONDS"}
-EXEC_BINDERS = re.compile(
-    r"\b(?:mapfile|readarray|source|eval|declare|typeset|let|getopts|read)\b|printf\s+-v|(?:^|[\s;&|(])\.\s")
 
 
 def exec_value_ok(v, c, shell_vars):
-    """A kubectl option or target value: plain text, or a lone variable that
-    nothing in the line can have made multi-word (`for`/`read` loops, a
-    variable still holding `$(…)`, an assignment in front of this command)."""
+    """A kubectl option or target value: plain text, or a lone variable. The line
+    gate (`outer_line_ok`) already allows only literal assignments of the safe
+    charset, so a variable nobody assigns here comes from the caller's environment
+    and no command on the line can rebind or split it."""
     if EXEC_PLAIN.match(v):
         return True
     if not EXEC_VAR.match(v):
         return False
     name = re.match(r"\$\{?(\w+)", v).group(1)
-    if re.search(r"\$\{%s:?=" % re.escape(name), _EVAL_COMMAND):
-        return False  # `: ${P:='pod -- rm'}` rebinds the variable, and an unquoted $P splits
     if name in EXEC_SPECIAL_VARS or name.startswith("BASH"):
         return False
-    if name in shell_vars or name in c.assigns:
-        return False  # shellparse expands what it can resolve; what is left is unresolved
-    # A variable nobody in the line binds comes from the caller's environment. Any
-    # builtin that can bind or split one (read, mapfile, printf -v, source, …) fails.
-    return not (EXEC_BINDERS.search(_EVAL_COMMAND) or re.search(
-        r"\bfor\s+%s\b|\bselect\s+%s\b" % ((re.escape(name),) * 2), _EVAL_COMMAND))
+    return not (name in shell_vars or name in c.assigns)  # shellparse expands what it can resolve
 
 
 def exec_kube_shape(c, shell_vars):
@@ -2076,8 +2068,8 @@ FILTERS = {
 }
 
 
-def judge_filter(name, args):
-    spec = FILTERS[name]
+def judge_filter(name, args, table=None):
+    spec = (table or FILTERS)[name]
     r = opt_parse(args, spec.get("noval", ""), spec.get("val", ""), spec.get("nolong", ()), (),
                   spec.get("digits", False))
     if r is None:
@@ -2175,61 +2167,173 @@ def judge_script(script):
     return "; ".join(labels) or None
 
 
-# Whole-line gate: constructs that can change what `kubectl`, a word or a field
-# split means after the words were judged. Any hit means no route (fail closed).
-UNMODELLED = re.compile(
-    r"(?<![\w.-])(?:alias|unalias|hash|enable|function|shopt|builtin|command|BASH_ENV|PROMPT_COMMAND)\b"
-    r"|(?<![\w.-])ENV="
-    r"|\bset\s+[-+]o\b"
-    r"|(?<![\w.-])[\w.-]+\s*\(\s*\)"        # NAME() { … }
-    r"|\bIFS\b"                               # any change of the field separator
-    r"|\b\w+\[[^\]]*\]\+?="                   # NAME[i]=…
-    r"|\b\w+\+="                              # NAME+=…
-    r"|\b\w+=\(")                             # NAME=(…)
+# Whole-line gate: an ALLOW-LIST over the outer line, tokenised from the raw text
+# (quotes still visible). The route applies only when every outer simple command is
+# one of: a literal assignment, `export PATH=…`, `echo <plain>`, a `kubectl exec`
+# (optionally after `timeout N`), or a read-only filter fed by a pipe. Anything else
+# (declare, read, printf, eval, source, `.`, alias, shopt, enable, function, subshell,
+# `bash -c`, …) means no route. Quoted data (SQL, patterns) is never scanned here.
 SAFE_VAR_VALUE = re.compile(r"[A-Za-z0-9._/:=@,+-]*")
-ASSIGN_IN_LINE = re.compile(r"(?<![\w.-])([A-Za-z_]\w*)=('[^']*'|\"[^\"]*\"|[^\s;&|()]*)")
+ASSIGN_HEAD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
+PATH_EXPORT = re.compile(r"PATH=(?:[A-Za-z0-9._/+-]+|:|\$PATH|\$\{PATH\})+")
+OUTER_KUBECTL = re.compile(r"kubectl|k|/(?:usr/)?(?:local/)?bin/kubectl|/opt/homebrew/bin/kubectl")
+OUTER_TIMEOUT_N = re.compile(r"\d+[smhd]?")
+OUTER_ECHO_ARG = re.compile(r"[\w.,:/=+ -]*")
+ASSIGN_DENY = {"IFS", "ENV", "PROMPT_COMMAND", "PATH", "SHELLOPTS", "CDPATH", "GLOBIGNORE", "HOME", "SHELL",
+               "PS4", "POSIXLY_CORRECT", "FUNCNEST", "TMPDIR", "TIMEFORMAT"}
+ASSIGN_DENY_PREFIX = ("BASH", "LD_", "DYLD_", "KUBE")   # BASH_ENV, BASHOPTS, KUBECONFIG, KUBECTL_*
+OUTER_FILTERS = dict(FILTERS, wc={"noval": "lwcm"})
 
 
-def unquoted_var_uses(text):
-    """Names of variables substituted outside quotes, other than inside the value
-    of an assignment word (`PATH=/x:$PATH` does not split)."""
-    names, q, i, n, start = set(), None, 0, len(text), 0
+def outer_segments(text):
+    """The outer line as [(words, piped)]; a word is (raw, [(kind, text)]) with kind
+    b (bare) | s ('…') | d ("…", no expansion inside) | v ($NAME, ${NAME}) | r (2>&1).
+    Raises ValueError for anything the allow-list does not model: `\\`, backtick,
+    `$(`, `${…}` other than ${NAME}, `$'`, redirects other than 2>&1, `&`, `|&`,
+    parentheses, braces, comments, an unterminated quote."""
+    segs, words, frags = [], [], []
+    st = {"w": None, "piped": False, "op": None}
+    i, n = 0, len(text)
+
+    def end_word(k):
+        nonlocal frags
+        if frags:
+            words.append((text[st["w"]:k], frags))
+        frags, st["w"] = [], None
+
+    def end_seg(sep):
+        nonlocal words
+        if not words:
+            if sep == "nl" or (sep is None and st["op"] in (None, ";", "nl")):
+                return  # blank line, a line continuing after `|` / `&&`, a trailing `;`
+            raise ValueError("empty command")
+        segs.append((words, st["piped"]))
+        words, st["piped"], st["op"] = [], sep == "|", sep
+
     while i < n:
         ch = text[i]
-        if q == "'":
-            q = None if ch == "'" else q
-        elif ch == "\\":
+        if ch in " \t\r":
+            end_word(i)
             i += 1
+            continue
+        if ch == "\\" and text[i + 1:i + 2] == "\n":
+            end_word(i)
+            i += 2
+            continue
+        if ch == "\n":
+            end_word(i)
+            end_seg("nl")
+            i += 1
+            continue
+        if ch in ";&|":
+            end_word(i)
+            op = text[i:i + 2] if text[i:i + 2] in ("&&", "||") else ch
+            if op in ("&",) or text[i:i + 2] == "|&":
+                raise ValueError("background or |&")
+            end_seg(op)
+            i += len(op)
+            continue
+        if st["w"] is None:
+            st["w"] = i
+            if ch == "#":
+                raise ValueError("comment")
+            if text.startswith("2>&1", i) and text[i + 4:i + 5] in ("", " ", "\t", "\n", ";", "&", "|"):
+                frags.append(("r", "2>&1"))
+                i += 4
+                continue
+        if ch in "()<>`{}\\":
+            raise ValueError("unmodelled character")
+        if ch == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                raise ValueError("unterminated quote")
+            frags.append(("s", text[i + 1:j]))
+            i = j + 1
         elif ch == '"':
-            q = None if q == '"' else '"'
-        elif q == '"':
-            pass
-        elif ch == "'":
-            q = "'"
-        elif ch in " \t\n;&|()":
-            start = i + 1
+            k, buf = i + 1, []
+            while k < n and text[k] != '"':
+                c = text[k]
+                if c == "\\" and text[k + 1:k + 2] in ('"', "\\", "$", "`"):
+                    buf.append(text[k + 1])
+                    k += 2
+                    continue
+                if c == "`" or (c == "$" and re.match(r"[A-Za-z0-9_{(@*#?!$-]", text[k + 1:k + 2])):
+                    raise ValueError("expansion in double quotes")
+                buf.append(c)
+                k += 1
+            if k >= n:
+                raise ValueError("unterminated quote")
+            frags.append(("d", "".join(buf)))
+            i = k + 1
         elif ch == "$":
-            m = re.match(r"\$(?:\{[#!]?(\w+)|(\w+))", text[i:])
-            if m and not re.match(r"[A-Za-z_]\w*=", text[start:i + 1]):
-                names.add(m.group(1) or m.group(2))
-        i += 1
-    return names
+            m = re.match(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", text[i:])
+            if not m:
+                raise ValueError("unmodelled expansion")
+            frags.append(("v", m.group(1) or m.group(2)))
+            i += m.end()
+        else:
+            if frags and frags[-1][0] == "b":
+                frags[-1] = ("b", frags[-1][1] + ch)
+            else:
+                frags.append(("b", ch))
+            i += 1
+    end_word(n)
+    end_seg(None)
+    return segs
 
 
-def line_unmodelled(text):
-    """True when the whole line holds a construct the exec route cannot reason about."""
-    if UNMODELLED.search(text):
-        return True
-    values = {}
-    for m in ASSIGN_IN_LINE.finditer(text):
-        v = m.group(2)
-        if len(v) > 1 and v[0] in "'\"" and v[-1] == v[0]:
-            v = v[1:-1]
-        values.setdefault(m.group(1), []).append(v)
-    for name in unquoted_var_uses(text):
-        if any(not SAFE_VAR_VALUE.fullmatch(v) for v in values.get(name, ())):
-            return True  # an unquoted `$NAME` that splits or glues words once expanded
+def _cooked(w):
+    return "".join(t for k, t in w[1] if k != "v")
+
+
+def _plain_word(w):
+    return all(k in "bsd" for k, _t in w[1])
+
+
+def _outer_command_ok(words, piped):
+    w0 = words[0]
+    kind0, head = w0[1][0]
+    m = ASSIGN_HEAD.match(head) if kind0 == "b" else None
+    if m:  # NAME=value, alone: one bare word or one quoted string of the safe charset
+        if len(words) != 1 or piped or m.group(1) in ASSIGN_DENY or m.group(1).startswith(ASSIGN_DENY_PREFIX):
+            return False
+        rest = head[m.end():]
+        if len(w0[1]) == 1:
+            val = rest
+        elif len(w0[1]) == 2 and not rest and w0[1][1][0] in "sd":
+            val = w0[1][1][1]
+        else:
+            return False  # adjacent fragments, `$`, a second quoted piece
+        return bool(SAFE_VAR_VALUE.fullmatch(val))
+    raw = w0[0]
+    if raw == "export":
+        return len(words) == 2 and not piped and bool(PATH_EXPORT.fullmatch(words[1][0]))
+    args = words[1:]
+    if raw == "echo":
+        return all(_plain_word(a) and OUTER_ECHO_ARG.fullmatch(_cooked(a)) for a in args)
+    if raw == "timeout":
+        if not args or not OUTER_TIMEOUT_N.fullmatch(args[0][0]):
+            return False
+        raw, args = (args[1][0], args[2:]) if len(args) > 1 else ("", [])
+    if OUTER_KUBECTL.fullmatch(raw):
+        for a in args:
+            if not _plain_word(a) and not (len(a[1]) == 1 and a[1][0][0] == "v"):
+                return False  # a variable only as a whole word
+        cooked = [_cooked(a) if _plain_word(a) else "$" for a in args]
+        return "--" in cooked and "exec" in cooked[:cooked.index("--")]
+    if piped and raw in OUTER_FILTERS and all(_plain_word(a) for a in args):
+        return judge_filter(raw, [_cooked(a) for a in args], OUTER_FILTERS) is not None
     return False
+
+
+def outer_line_ok(text):
+    """True when every outer simple command is on the allow-list above."""
+    try:
+        segs = outer_segments(text)
+        segs = [([x for x in w if x[1][0][0] != "r"], p) for w, p in segs]  # `2>&1` only changes stderr
+        return bool(segs) and all(w and _outer_command_ok(w, p) for w, p in segs)
+    except ValueError:
+        return False
 
 
 def script_expands(script):
@@ -2258,7 +2362,7 @@ def exec_read_only(c, shell_vars=None):
     """A label such as "amtool alert query" when this `kubectl exec` provably runs
     only read-only in-pod commands, else None (see Design in issue #23)."""
     try:
-        if line_unmodelled(_EVAL_COMMAND):
+        if not outer_line_ok(_EVAL_COMMAND):
             return None  # the `kubectl` that runs may not be kubectl (general case: issue #64)
         remote = exec_kube_shape(c, shell_vars or {})
         if not remote or exec_leak(remote):
