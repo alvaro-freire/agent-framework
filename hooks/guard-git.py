@@ -61,7 +61,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
     import shellparse
-except Exception:  # never let a missing helper disable the Never-tier checks
+except Exception:  # evaluate() then denies: a missing helper must not disable the checks
     shellparse = None
 
 GIT = shutil.which("git") or "git"
@@ -262,6 +262,12 @@ UNPARSABLE_PIPED_MSG = (
 )
 
 
+MISSING_PARSER_MSG = (
+    "guard-git: hooks/lib/shellparse.py failed to import, so commands cannot be checked. "
+    "Reinstall the hooks (./install.sh) so hooks/lib sits next to this file, then retry."
+)
+
+
 def evaluate(command, cwd):
     """The strongest verdict over every simple command: deny beats ask."""
     cwd = cwd or os.getcwd()
@@ -269,7 +275,7 @@ def evaluate(command, cwd):
     if hit:
         return hit
     if shellparse is None:
-        return None
+        return "deny", MISSING_PARSER_MSG
     try:
         cmds, unparsable = shellparse.all_commands_partial(command)
     except ValueError:

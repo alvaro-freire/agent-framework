@@ -136,7 +136,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
     import shellparse
-except Exception:  # the coarse checks below still run
+except Exception:  # main() then denies with MISSING_PARSER; coarse checks alone are not enough
     shellparse = None
 try:
     import pysafe as _pysafe
@@ -3832,6 +3832,9 @@ def decide(data, cfg, findings):
     return "prod-guard: " + reason + ". " + hint
 
 
+MISSING_PARSER = ("prod-guard: hooks/lib/shellparse.py failed to import, so commands cannot be checked and "
+                  "every shell call is denied. Reinstall the hooks (./install.sh) so hooks/lib sits next to "
+                  "this file, then retry.")
 UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
                "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
                "program; put code in a file or a quoted heredoc) and run the pieces separately.")
@@ -3887,15 +3890,15 @@ def main():
     except Exception as exc:
         record(data, {"would": "n/a", "kind": "error", "reason": repr(exc)[:200], "command": what(data)})
         findings = coarse(command)  # names the matched pattern when there is one
-        if shellparse is not None:
-            # Fail closed: a command whose quoting cannot be resolved (or any
-            # parser crash) must not fall through to the coarse floor alone.
-            try:
-                msg = decide(data, cfg, findings)
-            except Exception:
-                msg = None
-            deny(msg or UNPARSEABLE)
-            return
+        # Fail closed: a command whose quoting cannot be resolved, any parser
+        # crash, or a parser that failed to import must not fall through to
+        # the coarse floor alone.
+        try:
+            msg = decide(data, cfg, findings)
+        except Exception:
+            msg = None
+        deny(msg or (UNPARSEABLE if shellparse is not None else MISSING_PARSER))
+        return
     try:
         msg = decide(data, cfg, findings)
     except Exception:

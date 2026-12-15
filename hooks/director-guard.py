@@ -77,7 +77,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "li
 try:
     import shellparse
 except Exception:
-    shellparse = None  # every Bash call then counts as own work
+    shellparse = None  # on_tool then denies every shell command in a director session
 try:
     import pysafe
 except Exception:
@@ -711,6 +711,12 @@ def on_post(data, cfg):
             save_state(sid, st)
 
 
+MISSING_PARSER_MSG = (
+    "director-guard: hooks/lib/shellparse.py failed to import, so shell commands cannot be "
+    "classified. Reinstall the hooks (./install.sh) so hooks/lib sits next to this file, then retry."
+)
+
+
 def on_tool(data, cfg):
     sid = data.get("session_id")
     tool = data.get("tool_name") or ""
@@ -722,6 +728,8 @@ def on_tool(data, cfg):
         return None
     if not os.path.exists(marker_path(sid)):
         return None
+    if shellparse is None and isinstance(inp, dict) and isinstance(inp.get("command"), str):
+        return MISSING_PARSER_MSG  # a command cannot be classified without the parser
     try:
         log_direct_work(data, cfg, tool, inp)
     except Exception:  # observe only: never affects the call

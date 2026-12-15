@@ -62,15 +62,22 @@ class ParseError(ValueError):
 
 
 class Word:
-    __slots__ = ("value", "subs", "quoted")
+    __slots__ = ("value", "subs", "quoted", "lead_eq")
 
-    def __init__(self, value, subs, quoted):
+    def __init__(self, value, subs, quoted, lead_eq=False):
         self.value = value  # quotes removed; $(…) kept as text
         self.subs = subs    # inner command strings of $(…), `…`, <(…)
         self.quoted = quoted
+        self.lead_eq = lead_eq  # starts with an unquoted `=` (zsh EQUALS, #71)
 
     def __repr__(self):
         return "Word(%r)" % self.value
+
+
+class _EqWord(str):
+    """A word that began with an unquoted `=`. If it ends up as the command
+    word, zsh (EQUALS on by default) runs the command whose name follows the
+    `=`, so `_unwrap` strips the `=` there. Anywhere else it is a plain str."""
 
 
 class Simple:
@@ -136,6 +143,96 @@ class Simple:
 # ---------------------------------------------------------------- lexer
 
 
+_ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+                "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _ansic(s, i):
+    """`$'…'` with s[i] the opening quote. Returns (decoded text, index past the
+    closing quote). Backslash escapes are modelled; one the parser cannot
+    decode (\\c, \\u, \\U) fails closed."""
+    n, buf = len(s), []
+    i += 1
+    while i < n:
+        c = s[i]
+        if c == "'":
+            return "".join(buf), i + 1
+        if c != "\\":
+            buf.append(c)
+            i += 1
+            continue
+        d = s[i + 1 : i + 2]
+        if d in _ANSI_SIMPLE and d:
+            buf.append(_ANSI_SIMPLE[d])
+            i += 2
+        elif d == "x":
+            m = re.match(r"[0-9A-Fa-f]{1,2}", s[i + 2 :])
+            if not m:
+                raise ParseError("bad \\x escape in $'…'")
+            buf.append(chr(int(m.group(0), 16)))
+            i += 2 + len(m.group(0))
+        elif d and d in "01234567":
+            m = re.match(r"[0-7]{1,3}", s[i + 1 :])
+            buf.append(chr(int(m.group(0), 8) & 0xFF))
+            i += 1 + len(m.group(0))
+        else:
+            raise ParseError("unsupported escape in $'…'")
+    raise ParseError("unterminated $'")
+
+
+def _find_backtick(s, i):
+    """Index of the backtick closing the one opened just before s[i]."""
+    n = len(s)
+    while i < n:
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == "`":
+            return i
+        i += 1
+    raise ParseError("unterminated backtick")
+
+
+def _match_brace(s, i, in_dq=False):
+    """Index just past the `}` closing the `${` whose `{` is s[i-1]. Quotes and
+    nested `${`/`$(` inside are skipped. Inside double quotes bash's treatment of
+    a quote in the word differs by version, so any quote there fails closed."""
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "}":
+            return i + 1
+        if c in "'\"`":
+            if in_dq:
+                raise ParseError("quote inside ${…} in double quotes")
+            if c == "'":
+                j = s.find("'", i + 1)
+                if j < 0:
+                    raise ParseError("unterminated quote")
+                i = j + 1
+            elif c == '"':
+                i = _skip_dquote(s, i + 1)
+            else:
+                i = _find_backtick(s, i + 1) + 1
+            continue
+        if c == "$":
+            nxt = s[i + 1 : i + 2]
+            if nxt == "{":
+                i = _match_brace(s, i + 2, in_dq)
+                continue
+            if nxt == "(":
+                i = _match_paren(s, i + 2)
+                continue
+            if nxt == "'" and not in_dq:
+                i = _ansic(s, i + 1)[1]
+                continue
+        i += 1
+    raise ParseError("unterminated ${")
+
+
 def _match_paren(s, i):
     """Index just past the `)` closing the `(` at s[i-1]. Quote-aware."""
     depth, n = 1, len(s)
@@ -152,6 +249,12 @@ def _match_paren(s, i):
             continue
         if c == '"':
             i = _skip_dquote(s, i + 1)
+            continue
+        if c == "$" and s[i + 1 : i + 2] == "'":
+            i = _ansic(s, i + 1)[1]
+            continue
+        if c == "$" and s[i + 1 : i + 2] == "{":
+            i = _match_brace(s, i + 2)
             continue
         if c == "(":
             depth += 1
@@ -174,6 +277,9 @@ def _skip_dquote(s, i):
             return i + 1
         if c == "$" and s[i + 1 : i + 2] == "(":
             i = _match_paren(s, i + 2)
+            continue
+        if c == "$" and s[i + 1 : i + 2] == "{":
+            i = _match_brace(s, i + 2, True)
             continue
         i += 1
     raise ParseError("unterminated quote")
@@ -199,7 +305,7 @@ def _dquote_subs(inner):
             while j < n and inner[j] != "`":
                 j += 2 if inner[j] == "\\" else 1
             if j >= n:
-                break
+                raise ParseError("unterminated backtick")
             subs.append(inner[i + 1 : j])
             i = j + 1
             continue
@@ -259,6 +365,7 @@ def lex(s):
 
 def _read_word(s, i):
     n, buf, subs, quoted = len(s), [], [], False
+    lead_eq = s[i : i + 1] == "="  # zsh EQUALS: a leading unquoted `=` (#71)
     while i < n:
         c = s[i]
         if c in " \t\r\n;&|()":
@@ -272,7 +379,7 @@ def _read_word(s, i):
                 continue
             break
         if c == "\\":
-            if i + 1 < n:
+            if i + 1 < n and s[i + 1] != "\n":  # backslash-newline: removed
                 buf.append(s[i + 1])
             i += 2
             continue
@@ -284,12 +391,20 @@ def _read_word(s, i):
             quoted = True
             i = j + 1
             continue
+        if c == "$" and s[i + 1 : i + 2] == "'":  # ANSI-C quoting $'…'
+            text, i = _ansic(s, i + 1)
+            buf.append(text)
+            quoted = True
+            continue
+        if c == "$" and s[i + 1 : i + 2] == '"':  # localized "…": same as "…"
+            i += 1
+            continue
         if c == '"':
             quoted = True
             j = _skip_dquote(s, i + 1)
             inner = s[i + 1 : j - 1]
             subs.extend(_dquote_subs(inner))
-            buf.append(re.sub(r"\\([\"\\$`])", r"\1", inner))
+            buf.append(re.sub(r"\\([\"\\$`\n])", lambda m: "" if m.group(1) == "\n" else m.group(1), inner))
             i = j
             continue
         if c == "$" and s[i + 1 : i + 2] == "(":
@@ -300,23 +415,19 @@ def _read_word(s, i):
             i = j
             continue
         if c == "$" and s[i + 1 : i + 2] == "{":
-            j = s.find("}", i)
-            if j < 0:
-                raise ParseError("unterminated ${")
-            buf.append(s[i : j + 1])
-            i = j + 1
+            j = _match_brace(s, i + 2)
+            buf.append(s[i:j])
+            i = j
             continue
         if c == "`":
-            j = s.find("`", i + 1)
-            if j < 0:
-                raise ParseError("unterminated backtick")
+            j = _find_backtick(s, i + 1)
             subs.append(s[i + 1 : j])
             buf.append(s[i : j + 1])
             i = j + 1
             continue
         buf.append(c)
         i += 1
-    return Word("".join(buf), subs, quoted), i
+    return Word("".join(buf), subs, quoted, lead_eq), i
 
 
 HEREDOC_OP = re.compile(r"(?<!<)<<(-?)\s*(?!__HEREDOC)(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
@@ -331,7 +442,27 @@ def _in_quotes(line, pos):
     while i < pos:
         ch = line[i]
         if ch == "\\" and q != "'":
+            if i + 1 == pos:
+                return True  # `\<<EOF`: the first `<` is escaped, not a heredoc
             i += 2
+            continue
+        if q != "'" and ch == "$" and line.startswith("$((", i):
+            j = _match_paren(line, i + 2)  # `$((1<<EOF))`: arithmetic
+            if j > pos:
+                return True
+            i = j
+            continue
+        if q is None and ch == "$" and line.startswith("$'", i):
+            j = _ansic(line, i + 1)[1]  # `$'\''` holds an escaped quote
+            if j > pos:
+                return True
+            i = j
+            continue
+        if q != "'" and ch == "$" and line.startswith("${", i):
+            j = _match_brace(line, i + 2, q == '"')
+            if j > pos:
+                return True
+            i = j
             continue
         if q is None and ch == "#" and (i == 0 or line[i - 1] in " \t\n;&|("):
             nl = line.find("\n", i)
@@ -500,7 +631,8 @@ def walk(command, depth=0, vars_=None, bodies=None):
             rest = []
         for w in rest:  # `env T="$(…)" cmd`, `make T=$(…)`: still an assignment
             subs.extend((s, "assign" if ASSIGN.match(w.value) else "arg") for s in w.subs)
-        c.argv = [_expand(w.value, vars_) for w in rest]
+        c.argv = [_EqWord(_expand(w.value, vars_)) if w.lead_eq else _expand(w.value, vars_)
+                  for w in rest]
         for op, fd, target in redirs:
             if op in ("<<", "<<-"):
                 c.redirects.append((op, fd, target.value))
@@ -577,6 +709,8 @@ def _unwrap(c, depth, vars_, bodies):
     for _ in range(8):
         if not c.argv:
             return [c]
+        if isinstance(c.argv[0], _EqWord) and len(c.argv[0]) > 1:
+            c.argv[0] = str(c.argv[0])[1:]  # `=git` is `git` (#71)
         name = os.path.basename(c.argv[0])
         if name in ALIASES:
             c.argv = [ALIASES[name]] + c.argv[1:]
@@ -645,18 +779,24 @@ def feed_shell_from_echo(cmds, depth=0, unparsable=None):
     Text that does not parse raises ParseError (fail closed), unless
     `unparsable` is a list: then a marker is appended to it and the commands
     parsed so far are kept, so the caller can fail closed on that part alone."""
+    if depth > MAX_DEPTH:
+        raise ParseError("echo … | sh nested too deep")  # fail closed at the limit
     extra = []
     for c in cmds:
         if c.name in ("echo", "printf") and c.pipe_next and c.pipe_next[0].name in SHELLS:
             text = " ".join(a for a in c.argv[1:] if not (c.name == "echo" and a in ("-e", "-n")))
             try:
-                for x in walk(text, depth + 1):
-                    x.via.add("shell")
-                    extra.append(x)
+                inner = walk(text, depth + 1)
             except ParseError:
                 if unparsable is None:
                     raise ParseError("unparsable text piped to a shell")  # fail closed
                 unparsable.append(text)
+                continue
+            for x in inner:
+                x.via.add("shell")
+            extra.extend(inner)
+            # the echoed text may itself pipe an echo into a shell
+            extra.extend(feed_shell_from_echo(inner, depth + 1, unparsable))
     return extra
 
 
