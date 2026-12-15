@@ -1614,8 +1614,8 @@ def exec_leak(remote):
         return False
     try:
         cmds = shellparse.all_commands(" ".join(shlex.quote(a) for a in remote))
-    except ValueError:
-        return bool(re.search(r"\b(printenv|env)\b|/environ", " ".join(remote)))
+    except ValueError:  # unparsable remote command: fail closed
+        return True
     files = set()
     for x in cmds:
         if x.argv and x.name in MULTICALL and len(x.argv) > 1:
@@ -3255,6 +3255,11 @@ def decide(data, cfg, findings):
     return "prod-guard: " + reason + ". " + hint
 
 
+UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
+               "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
+               "program; put code in a file or a quoted heredoc) and run the pieces separately.")
+
+
 def deny(reason):
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -3302,9 +3307,18 @@ def main():
         findings = evaluate(command, cfg, data.get("cwd"), tainted)
         if tainted.changed:
             save_tainted(session, tainted)
-    except Exception as exc:  # parser bug: keep the Never-tier floor only
-        findings = coarse(command)
+    except Exception as exc:
         record(data, {"would": "n/a", "kind": "error", "reason": repr(exc)[:200], "command": what(data)})
+        findings = coarse(command)  # names the matched pattern when there is one
+        if shellparse is not None:
+            # Fail closed: a command whose quoting cannot be resolved (or any
+            # parser crash) must not fall through to the coarse floor alone.
+            try:
+                msg = decide(data, cfg, findings)
+            except Exception:
+                msg = None
+            deny(msg or UNPARSEABLE)
+            return
     try:
         msg = decide(data, cfg, findings)
     except Exception:

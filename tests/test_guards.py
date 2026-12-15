@@ -280,7 +280,10 @@ class ProdGuard(HookCase):
 
     def test_unbalanced_quotes_still_catch_secrets(self):
         self.assertDenied("kubectl get secret db -o yaml 'oops", "secret")
-        self.assertAllowed("echo 'unbalanced")
+        # round 3: an unresolvable quote fails closed instead of allowing
+        out = self.bash("echo 'unbalanced")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("cannot parse the quoting", out["permissionDecisionReason"])
 
 
 # ------------------------------------------------------------------ director-guard
