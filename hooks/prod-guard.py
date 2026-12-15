@@ -1971,6 +1971,246 @@ PS_FLAGS = "eAafxlw"          # selection / layout flags without a value
 PS_VALUE = {"o": r"[\w,=%]+", "p": r"[\d,]+", "u": r"[A-Za-z0-9_,]+"}
 
 
+# Main-branch exec-route checks (issue #68 round 6): the allow path must stay a subset
+# of what origin/main would allow; head may be stricter but never looser.
+EXEC_PLAIN_MAIN = re.compile(r"^[\w.:/@-]+$")
+EXEC_VAR_MAIN = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?:#[\w./-]*)?\})$")
+KUBECTL_REDEFINED = re.compile(
+    r"\bfunction\s+(?:kubectl|k)\b|(?<![\w./-])(?:kubectl|k)\s*\(\s*\)|\balias\s+(?:-\w+\s+)*(?:kubectl|k)\b")
+
+
+def exec_value_ok_main(v, c, shell_vars):
+    if EXEC_PLAIN_MAIN.match(v):
+        return True
+    if not EXEC_VAR_MAIN.match(v):
+        return False
+    name = re.match(r"\$\{?(\w+)", v).group(1)
+    if re.search(r"\$\{%s:?=" % re.escape(name), _EVAL_COMMAND):
+        return False
+    if name in EXEC_SPECIAL_VARS or name.startswith("BASH"):
+        return False
+    if name in shell_vars or name in c.assigns:
+        return False
+    return not (EXEC_BINDERS.search(_EVAL_COMMAND) or re.search(
+        r"\bfor\s+%s\b|\bselect\s+%s\b" % ((re.escape(name),) * 2), _EVAL_COMMAND))
+
+
+def main_exec_kube_shape(c, shell_vars):
+    if c.name != "kubectl" or c.piped_in or "xargs" in c.via:
+        return None
+    if any(op in INPUT_REDIRECTS for op, _fd, _t in c.redirects):
+        return None
+    args = c.argv[1:]
+    if "--" not in args:
+        return None
+    k = args.index("--")
+    head, remote = args[:k], args[k + 1:]
+    pos, i = [], 0
+    while i < len(head):
+        a = head[i]
+        i += 1
+        if a in ("-t", "--tty"):
+            continue
+        if a.startswith("--"):
+            name, eq, v = a.partition("=")
+            if name not in EXEC_KUBE_VALUE:
+                return None
+        elif a.startswith("-") and len(a) > 1 and a[1] in "nc":
+            name, v = "-" + a[1], a[2:]
+            eq = "=" if v else ""
+        elif a.startswith("-") and len(a) > 1:
+            return None
+        else:
+            pos.append(a)
+            continue
+        if not eq:
+            if i >= len(head):
+                return None
+            v = head[i]
+            i += 1
+        if not exec_value_ok_main(v, c, shell_vars):
+            return None
+    if len(pos) != 2 or pos[0] != "exec" or not exec_value_ok_main(pos[1], c, shell_vars):
+        return None
+    return remote or None
+
+
+def ps_safe_main(args):
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a in ("-o", "-p"):
+            if i >= len(args) or not re.fullmatch(r"[\w,=%]+", args[i]) or "environ" in args[i]:
+                return False
+            i += 1
+        elif a.startswith("-"):
+            if not re.fullmatch(r"-[A-Za-z]+", a):
+                return False
+        elif not re.fullmatch(r"[A-Za-df-z]+", a):
+            return False
+    return True
+
+
+def judge_fixed_main(name, args):
+    if not fixed_opts_ok(name, args):
+        return None
+    for a in args:
+        if name == "date" and a.startswith("+") and re.fullmatch(r"\+[\w%:/ .-]*", a):
+            continue
+        if not FIXED_ARG.match(a) or "files0" in a:
+            return None
+        if POD_SECRET_PATH.search(a) or (SECRET_FILE.search(a) and not SECRET_FILE_SAFE.search(a)):
+            return None
+        if name == "date" and a not in ("-u", "--utc", "-R", "-I"):
+            return None
+        if name == "hostname" and not re.fullmatch(r"-[fisdaAI]+", a):
+            return None
+    if name == "ps" and not ps_safe_main(args):
+        return None
+    return name
+
+
+def judge_amtool_main(args):
+    r = opt_parse(args, "q", "o",
+                  {"--verbose", "--quiet", "--active", "--expired", "--inhibited", "--silenced", "--unprocessed"},
+                  {"--alertmanager.url", "--output", "--within", "--limit", "--author", "--receiver"})
+    if r is None:
+        return None
+    opts, pos = r
+    for o, v in opts:
+        ok = (AM_URL.match(v) if o == "--alertmanager.url" else
+              v in ("simple", "extended", "json") if o in ("-o", "--output") else
+              re.fullmatch(r"[\w.]+", v) if o == "--within" else
+              re.fullmatch(r"\d+", v) if o == "--limit" else
+              re.fullmatch(r"[\w.@ -]+", v) if o in ("--author", "--receiver") else True)
+        if not ok:
+            return None
+    for verb in AM_VERBS:
+        if tuple(pos[:len(verb)]) == verb:
+            rest = pos[len(verb):]
+            if rest and verb[1:] != ("query",):
+                return None
+            return "amtool " + " ".join(verb)
+    return None
+
+
+def main_judge_command(words, piped, allow_vars):
+    if not words:
+        return None
+    first = words[0][0]
+    m = POD_BIN.match(first)
+    name = m.group(1) if m else first
+    if not re.fullmatch(r"[A-Za-z][\w.-]*", name):
+        return None
+    if name in DB_RO:
+        return judge_db(name, words, allow_vars)
+    args = [t for t, _q in words[1:]]
+    if any("$" in a or "`" in a for a in args):
+        return None
+    if name == "amtool":
+        return judge_amtool_main(args)
+    if name in ("wget", "curl"):
+        return judge_http(name, args)
+    if name in FIXED_TOOLS:
+        return judge_fixed_main(name, args)
+    if name in FILTERS and piped and not m:
+        return judge_filter(name, args)
+    return None
+
+
+def main_exec_read_only(c, shell_vars=None):
+    """Same proof as origin/main's exec_read_only (subset gate for #68)."""
+    try:
+        if KUBECTL_REDEFINED.search(_EVAL_COMMAND):
+            return None
+        remote = main_exec_kube_shape(c, shell_vars or {})
+        if not remote or exec_leak(remote):
+            return None
+        while remote and os.path.basename(remote[0]) in MULTICALL:
+            remote = remote[1:]
+        if not remote:
+            return None
+        if remote[0] in ("sh", "bash") or os.path.basename(remote[0]) in shellparse.SHELLS:
+            if remote[0] in ("sh", "bash") and len(remote) == 3 and remote[1] == "-c":
+                return None if script_expands_main(remote[2]) else main_judge_script(remote[2])
+            return None
+        if any("$" in a or "`" in a for a in remote):
+            return None
+        return main_judge_command([(a, True) for a in remote], False, False)
+    except Exception:
+        return None
+
+
+def script_expands_main(script):
+    """Main's `script_expands` (no `#` comment rule) for the subset gate."""
+    q, i, n = None, 0, len(script)
+    while i < n:
+        ch = script[i]
+        if q == "'":
+            q = None if ch == "'" else q
+        elif ch == "\\":
+            i += 1
+        elif q == '"':
+            q = None if ch == '"' else q
+        elif ch in "'\"":
+            q = ch
+        elif ch in "*?[" or (ch == "{" and script[i - 1:i] != "$"):
+            return True
+        i += 1
+    return False
+
+
+def main_judge_script(script):
+    if "((" in script:
+        return None
+    try:
+        toks = shellparse.lex(script)
+    except ValueError:
+        return None
+    labels, words, redirect, joiner = [], [], None, None
+    for t in toks:
+        if t[0] == "w":
+            w = t[1]
+            if w.subs or "`" in w.value or "$(" in w.value:
+                return None
+            if redirect is not None:
+                fd, op = redirect
+                redirect = None
+                if not ((op == ">" and fd in ("", "1", "2") and w.value == "/dev/null")
+                        or (op == ">&" and fd == "2" and w.value == "1")):
+                    return None
+            else:
+                words.append((w.value, w.quoted))
+        elif t[0] == "redir":
+            if redirect is not None or not words:
+                return None
+            redirect = (t[1], t[2])
+        else:
+            op = ";" if t[0] == "nl" else t[1]
+            if op not in ("|", "&&", "||", ";") or redirect is not None:
+                return None
+            if not words:
+                if t[0] == "nl" and (not labels or joiner in ("|", "&&", "||")):
+                    continue
+                return None
+            label = main_judge_command(words, joiner == "|", True)
+            if label is None:
+                return None
+            labels.append(label)
+            words, joiner = [], op
+    if redirect is not None:
+        return None
+    if words:
+        label = main_judge_command(words, joiner == "|", True)
+        if label is None:
+            return None
+        labels.append(label)
+    elif joiner in ("|", "&&", "||"):
+        return None
+    return "; ".join(labels) or None
+
+
 def ps_safe(args):
     """`ps` from an explicit option allow-list: dash clusters of PS_FLAGS that may end
     in -o/-p/-u with a checked value (attached or next word; `environ` is refused),
@@ -2464,7 +2704,10 @@ def exec_read_only(c, shell_vars=None):
             return None
         if any("$" in a or "`" in a for a in remote):
             return None
-        return judge_command([(a, True) for a in remote], False, False)
+        label = judge_command([(a, True) for a in remote], False, False)
+        if label is None or main_exec_read_only(c, shell_vars) is None:
+            return None
+        return label
     except Exception:
         return None
 

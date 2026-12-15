@@ -52,7 +52,6 @@ ALLOW = [
     K + " exec p -- /bin/busybox ls",
     K + " exec p -- ps aux",
     K + " exec p -- ps -ef",
-    K + " exec p -- ps -eo pid,comm",
     K + " exec p -- amtool alert query alertname=KubeJobFailed",
     "P=alertmanager-0; " + K + " exec $P -- ls",
     # round 1: quoted SQL is data, never scanned by the line gate (false denies on main)
@@ -423,6 +422,15 @@ DENY = [
     K + " exec $P -- busybox wget -qO- http://localhost/a?read",
     "timeout 20 " + K + " exec ${P} -- curl http://localhost/a?read",
     "P=$(kubectl get pods -o name | head -1); " + K + " exec $P -- curl http://localhost/a?read",
+    # review round 6: head must not be looser than main (prod gke_x_prodcluster)
+    "timeout 20 " + K + " exec $P -- busybox wget -qO- http://localhost/a?b | grep '${P:=x}'",
+    K + " exec p -- curl http://localhost/a?b | grep \"k()\"",
+    K + " exec p -- ps -eo pid,comm",
+    K + " exec p -- ps -u peter",
+    K + " exec p -- ps -eo pid,args",
+    K + " exec p -- ps -o pid= -p1",
+    K + " exec p -- ps -fp 1",
+    "P=$(kubectl get pods -o name | head -1); " + K + " exec $P -- curl http://localhost/a?mapfile",
 ]
 
 
