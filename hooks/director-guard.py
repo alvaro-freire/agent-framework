@@ -483,8 +483,10 @@ def free_bash(command, cwd=None):
         return False
     if piped_bad or trap_bad:
         return False
-    # #70: each trap body is its own line, from the line's starting cwd.
-    return all(free_line(body, cwd) for body in [cmds] + [b for _t, b in bodies])
+    # #70: each trap body is its own line, from the line's starting and final cwd.
+    end = shellparse.final_cwd(cmds, cwd)
+    return free_line(cmds, cwd) and all(
+        free_line(b, at) for _t, b in bodies for at in dict.fromkeys((cwd, end)))
 
 
 def free_line(cmds, cwd):

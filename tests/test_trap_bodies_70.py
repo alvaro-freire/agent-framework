@@ -250,6 +250,91 @@ class DirectorTrap(unittest.TestCase):
         self.assertEqual(seen, [("trap", "/start"), ("ls", "/start"), ("ls", "/elsewhere")])
 
 
+DEEP = "echo " + '"$(echo ' * 550 + "true" + ')"' * 550  # round 1, item 1
+
+
+class Round1(tg.R3Base):
+    """PR #79 review round 1: one test per finding (items 1-8)."""
+
+    def test_1_deep_body_keeps_outer_deny(self):
+        line = "git add -A; trap " + shlex.quote(DEEP) + " EXIT"
+        _c, _b, _bodies, bad = shellparse.all_commands_isolated(line)
+        self.assertTrue(bad)
+        for hook in ("guard-git.py", "prod-guard.py"):
+            t = time.time()
+            out = self.sh(line, hook=hook)
+            self.assertLess(time.time() - t, 5.0, hook)
+            self.assertDeny(out, hook)
+
+    def test_1_deep_body_director_still_counts(self):
+        dg = tg.load_hook("director-guard")
+        line = "kubectl version; trap " + shlex.quote(DEEP) + " EXIT"
+        self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})])
+        self.assertFalse(dg.free_bash(line, "/"))
+        self.write_config({"director_guard": {"enforce_from": tg.PAST, "budget": 0}})
+        self.run_hook({"session_id": "d1", "hook_event_name": "UserPromptSubmit", "prompt": "/direct x"},
+                      hook="director-guard.py")
+        t = time.time()
+        out = self.run_hook({"session_id": "d1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                             "tool_input": {"command": line}, "cwd": "/repo"}, hook="director-guard.py")
+        self.assertLess(time.time() - t, 5.0)
+        self.assertDeny(out, line)
+
+    def test_2_linear_snapshots_and_utf8_cap(self):
+        line = "".join("v%d=1;trap true EXIT;" % i for i in range(1000))
+        cmds = shellparse.walk(line)
+        self.assertEqual(sum(len(c.trap_vars or {}) for c in cmds), 0)  # no per-trap copy of the map
+        t = time.time()
+        _c, _b, bodies, bad = shellparse.all_commands_isolated(line)
+        self.assertLess(time.time() - t, 2.0)
+        self.assertTrue(bad)  # 1000 bodies: over the body budget, fail closed
+        _c, _b, _bodies, bad = shellparse.all_commands_isolated("trap '%s' EXIT" % ("€" * 22000))
+        self.assertTrue(bad)  # 66 KB of UTF-8 > 64 KiB
+
+    def test_3_body_local_assignment(self):
+        self.denied(["F=.env; cat $F", "F=public; trap 'F=.env; cat $F' EXIT"], word="secret")
+
+    def test_4_trap_through_a_variable(self):
+        self.denied(["T=trap; $T \"$(cat f)\" EXIT", "T=trap; $T $'cat .env' EXIT",
+                     "T=trap; \"$T\" \"$(cat f)\" EXIT"])
+        self.denied(["T=trap; $T \"$(cat f)\" EXIT"], hook="guard-git.py")
+
+    def test_5_empty_unquoted_word_dropped(self):
+        self.denied(["X=; trap $X 'cat .env' EXIT", "X=''; trap $X 'cat .env' EXIT"], word="secret")
+        self.denied(["X=; trap $X '%s' EXIT" % PROD], word="prod")
+        self.assertIsNotNone(self.sh("X=; trap $X 'git push --force origin main' EXIT", hook="guard-git.py"))
+        self.allowed(["X=; trap \"$X\" INT", "trap '' INT"])
+
+    def test_6_zsh_dash_body(self):
+        self.denied(["trap '-x; cat .env' EXIT"], word="secret")
+        self.denied(["trap '-:; %s' EXIT" % PROD], word="prod")
+        self.allowed(["trap -lp", "trap -p EXIT"])
+
+    def test_7_late_assignment(self):
+        self.denied(["trap 'eval $X' EXIT; X='cat .env'", "trap '$X' EXIT; X='cat .env'",
+                     "trap 'cat $F' EXIT; F=.env"])
+        self.denied(["trap 'cat $F' EXIT; F=.env"], word="secret")
+        self.denied(["trap '$X' EXIT", "trap 'eval $X' EXIT", "trap 'source $X' EXIT"])  # unknown command
+        self.allowed(["trap 'rm -f \"$tmp\"' EXIT", "tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT; tmp=/tmp/y"])
+
+    def test_8_body_judged_from_final_cwd_too(self):
+        gg = tg.load_hook("guard-git")
+        seen = []
+        gg.check_segment = lambda argv, cwd: seen.append((argv[0], cwd))
+        gg.evaluate("cd /b && trap 'git status' EXIT", "/a")
+        self.assertEqual(seen, [("trap", "/b"), ("git", "/a"), ("git", "/b")])
+        dg = tg.load_hook("director-guard")
+        seen = []
+        dg.free_command = lambda c, cwd, moved=False: seen.append((c.argv[0], cwd)) or True
+        dg.free_bash("cd /b && trap 'ls' EXIT", "/a")
+        self.assertEqual(seen, [("trap", "/b"), ("ls", "/a"), ("ls", "/b")])
+        pg = tg.load_hook("prod-guard")
+        seen, orig = [], pg.prod_reason
+        pg.prod_reason = lambda c, cfg, cwd, *a, **k: seen.append((c.argv[0], cwd)) or orig(c, cfg, cwd, *a, **k)
+        pg.evaluate("cd /b && trap 'ls' EXIT", {}, "/a")
+        self.assertEqual(seen, [("trap", "/b"), ("ls", "/a"), ("ls", "/b")])
+
+
 DRIVER = r"""
 import io, json, sys
 from importlib import util

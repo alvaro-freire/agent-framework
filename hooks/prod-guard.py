@@ -4053,11 +4053,14 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     if bodies:
         saved = (_EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK)
         try:
+            start = cwd or "/"
             for text, body in bodies:
-                # A read-only snapshot: what was tainted before or after the line.
-                snapshot = Taint(before + list(tainted_files))
-                for kind, reason in evaluate_line(text, body, cfg, cwd, snapshot):
-                    found.append((kind, "trap body: " + reason))
+                # From the line's starting and final cwd, on a read-only snapshot
+                # of what was tainted before or after the line.
+                for at in dict.fromkeys((start, shellparse.final_cwd(cmds, start))):
+                    snapshot = Taint(before + list(tainted_files))
+                    for kind, reason in evaluate_line(text, body, cfg, at, snapshot):
+                        found.append((kind, "trap body: " + reason))
         finally:
             _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK = saved
     return found

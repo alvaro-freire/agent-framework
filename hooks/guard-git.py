@@ -280,6 +280,7 @@ def judge_line(cmds, cwd, verdicts):
         v = check_segment(c.argv, cwd)
         if v:
             verdicts.append(v)
+    return cwd
 
 
 def evaluate(command, cwd):
@@ -301,11 +302,12 @@ def evaluate(command, cwd):
         verdicts.append(("deny", UNPARSABLE_PIPED_MSG))
     if trap_bad:
         verdicts.append(("deny", UNPARSABLE_TRAP_MSG))
-    judge_line(cmds, cwd, verdicts)
+    end = judge_line(cmds, cwd, verdicts)
     for _text, body in bodies:
-        # #70: each trap body is its own line, from the line's starting cwd;
-        # a `cd` inside it does not move the commands around it.
-        judge_line(body, cwd, verdicts)
+        # #70: each trap body is its own line, from the line's starting cwd and
+        # from its final cwd; a `cd` inside it does not move the commands around it.
+        for at in dict.fromkeys((cwd, end)):
+            judge_line(body, at, verdicts)
     for want in ("deny", "ask"):
         for v in verdicts:
             if v[0] == want:

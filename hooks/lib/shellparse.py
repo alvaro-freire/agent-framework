@@ -61,6 +61,8 @@ TRAP_MAX_BYTES = 64 * 1024
 # Text outside single quotes that the shell fills in when the trap is set:
 # an unresolved $X, ${…}, $1, $@, $(…) or `…`. The body is then unknown.
 SET_TIME_DYNAMIC = re.compile(r"\$[A-Za-z_{0-9@*(]|`")
+UNRESOLVED = re.compile(r"\$[A-Za-z_{0-9@*]")
+VAR_REF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
 
 
 class ParseError(ValueError):
@@ -98,9 +100,13 @@ class Simple:
         # #70: `trap 'body' SIG`. The body is checked as its own line (see
         # trap_bodies); it is never spliced into the commands of this line.
         self.dynamic_args = set()  # argv values only known when the line runs
-        self.trap_body = None      # the body text
+        self.trap_raw = {}         # argv value -> the word before $X expansion
+        self.trap_empty = False    # an unquoted word expanded to nothing (dropped)
+        self.trap_body = None      # the body text, $X filled in when the trap is set
+        self.trap_raw_body = None  # the same body as written (its $X expand when it runs)
         self.trap_dynamic = False  # a body that cannot be known before it runs
-        self.trap_vars = None      # variables known when the trap was set
+        self.trap_vars = None      # the variables the body names, when the trap is set
+        self.trap_live = None      # the line's variables (as they are at its end)
 
     @property
     def name(self):
@@ -521,10 +527,13 @@ def walk(command, depth=0, vars_=None, bodies=None):
         for w in rest:  # `env T="$(…)" cmd`, `make T=$(…)`: still an assignment
             subs.extend((s, "assign" if ASSIGN.match(w.value) else "arg") for s in w.subs)
         c.argv = [_expand(w.value, vars_) for w in rest]
-        if any(w.value == "trap" for w in rest):  # #70: only a trap needs this
+        if "trap" in c.argv:  # #70: only a trap needs this (also `$T` with T=trap)
             for w, a in zip(rest, c.argv):
-                if w.subs or w.ansi or SET_TIME_DYNAMIC.search(_expand(w.live, vars_)):
+                if w.subs or w.ansi or SET_TIME_DYNAMIC.search(_expand(w.live, vars_)) \
+                        or c.trap_raw.setdefault(a, w.value) != w.value:
                     c.dynamic_args.add(a)
+                if a == "" and not w.quoted:
+                    c.trap_empty = True  # `X=; trap $X 'body' EXIT`: the shell drops it
         for op, fd, target in redirs:
             if op in ("<<", "<<-"):
                 c.redirects.append((op, fd, target.value))
@@ -635,13 +644,16 @@ def _unwrap(c, depth, vars_, bodies):
         if name == "trap":
             # #70: record the body only. `trap` stays one ordinary command
             # (its pipe and redirects untouched); see trap_bodies().
-            action = _trap_action(c.argv)
+            argv = [a for a in c.argv if a != ""] if c.trap_empty else c.argv
+            action = _trap_action(argv)
             if action is not None:
                 if action in c.dynamic_args or "$'" in action:
                     c.trap_dynamic = True
                 else:
                     c.trap_body = action
-                    c.trap_vars = dict(vars_)
+                    c.trap_raw_body = c.trap_raw.get(action, action)
+                    c.trap_vars = _named_vars(c.trap_raw_body, vars_)
+                    c.trap_live = vars_  # no copy: read at the end of the line
             return [c]
         return [c]
     return [c]
@@ -654,14 +666,26 @@ def _trap_action(argv):
     args = argv[1:]
     if args and args[0] == "--":
         args = args[1:]
-    elif args and args[0].startswith("-") and args[0] != "-":
-        return None  # -p, -l, -P: print
+    elif args and re.fullmatch(r"-[plP]+", args[0]):
+        return None  # -p, -l, -P: print. zsh has no options: `trap '-x; cmd' EXIT` runs
     if len(args) < 2:
         return None
     action = args[0]
     if action in ("", "-") or re.fullmatch(r"\d+", action):
         return None
     return action
+
+
+def _named_vars(text, vars_):
+    """The known variables `text` names, and those their values name: only
+    these, so recording them costs the size of the text, not of `vars_`."""
+    out, todo = {}, VAR_REF.findall(text)
+    while todo:
+        name = todo.pop()
+        if name in vars_ and name not in out:
+            out[name] = vars_[name]
+            todo.extend(VAR_REF.findall(out[name]))
+    return out
 
 
 def _dash_c(argv):
@@ -729,19 +753,35 @@ def trap_bodies(cmds):
             continue
         if c.trap_body is None:
             continue
-        count += 1
-        size += len(c.trap_body)
-        if count > TRAP_MAX_BODIES or size > TRAP_MAX_BYTES:
-            bad.append("too many or too large trap bodies")
-            break
-        try:
-            inner = walk(c.trap_body, c.depth + 1, dict(c.trap_vars or {}))
-            inner = inner + feed_shell_from_echo(inner, c.depth + 1, bad)
-        except ParseError:
-            bad.append(c.trap_body[:200])
-            continue
-        bodies.append((c.trap_body, inner))
-        queue.extend(inner)
+        # The body as filled in when the trap is set, and as written with the
+        # variables of when it is set and of the end of the line: each judged.
+        raw = c.trap_raw_body
+        seen, variants = set(), []
+        for text, vs in ((c.trap_body, c.trap_vars), (raw, c.trap_vars),
+                         (raw, _named_vars(raw, c.trap_live or {}))):
+            key = (text, tuple(sorted(vs.items())))
+            if key not in seen:
+                seen.add(key)
+                variants.append((text, vs))
+        for text, vs in variants:
+            count += 1
+            size += len(text.encode("utf-8"))
+            if count > TRAP_MAX_BODIES or size > TRAP_MAX_BYTES:
+                bad.append("too many or too large trap bodies")
+                return bodies, bad
+            try:
+                inner = walk(text, c.depth + 1, dict(vs))
+                inner = inner + feed_shell_from_echo(inner, c.depth + 1, bad)
+            except Exception:  # ParseError, RecursionError, …: fail closed on this body only
+                bad.append(text[:200])
+                continue
+            if any(x.argv and (UNRESOLVED.search(x.argv[0]) or (
+                    x.name in ("source", ".") and any(UNRESOLVED.search(a) for a in x.argv[1:])))
+                    for x in inner):
+                bad.append(text[:200])  # `trap '$X' EXIT`, `eval $X`: runs an unknown command
+                continue
+            bodies.append((text, inner))
+            queue.extend(inner)
     return bodies, bad
 
 
@@ -751,6 +791,14 @@ def all_commands_isolated(command):
     cmds, bad = all_commands_partial(command)
     bodies, trap_bad = trap_bodies(cmds)
     return cmds, bad, bodies, trap_bad
+
+
+def final_cwd(cmds, cwd):
+    """The cwd after the `cd`/`pushd` commands of one line."""
+    for c in cmds:
+        if c.argv and c.name in ("cd", "pushd"):
+            cwd = resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
+    return cwd
 
 
 def all_commands(command):
