@@ -587,9 +587,11 @@ def direct_work(tool, inp, cwd=None):
     cmd = inp.get("command")
     if isinstance(cmd, str) and shellparse is not None:
         try:
-            cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
+            cmds, unparsable = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
         except ValueError:
-            cmds = []
+            cmds, unparsable = [], []
+        for text in unparsable:
+            found.append(("unparsable-trap", text[:200]))
         for c in cmds:
             if not c.argv:
                 continue

@@ -3526,9 +3526,11 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
     it deletes or overwrites with something else are dropped from it."""
-    cmds = shellparse.all_commands(command)
+    cmds, unparsable = shellparse.all_commands_partial(command)
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
+    for _text in unparsable:
+        found.append(("secret", "unparsable trap body; rewrite it"))
     line = {"ro_wrapper": any(re.search(r"(^|[/\s;&|(])" + re.escape(w) + r"\b", command)
                               for w in setting(cfg, "read_only_wrappers"))}
     if tainted_files is None:

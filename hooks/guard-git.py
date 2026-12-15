@@ -260,6 +260,10 @@ UNPARSABLE_PIPED_MSG = (
     "parse, so it cannot tell what that shell would run. Write the commands "
     "out directly instead of piping them to a shell."
 )
+UNPARSABLE_TRAP_MSG = (
+    "Unparsable trap body; rewrite it so this guard can see what would run "
+    "on EXIT/RETURN."
+)
 
 
 def evaluate(command, cwd):
@@ -276,9 +280,10 @@ def evaluate(command, cwd):
         return None
     verdicts = []
     if unparsable:
-        # Fail closed for the piped-to-shell text alone: the commands parsed
+        # Fail closed for unparsable nested text alone: the commands parsed
         # from the rest of the line are still judged below.
-        verdicts.append(("deny", UNPARSABLE_PIPED_MSG))
+        trap_msg = UNPARSABLE_TRAP_MSG if re.search(r"(?<![\w.-])\btrap\b", command) else UNPARSABLE_PIPED_MSG
+        verdicts.append(("deny", trap_msg))
     for c in cmds:
         if not c.argv:
             continue
