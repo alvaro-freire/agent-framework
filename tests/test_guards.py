@@ -965,6 +965,30 @@ class FixProdWrites(HookCase):
         self.write_config({"prod_guard": self.cfg})
         self.assertIsNone(self.bash("cd %s && terraform apply -input=false x.plan" % clone))
 
+    def test_coproc_is_a_command_prefix(self):  # #77
+        self.write_config({"prod_guard": dict(self.cfg, exec_enforce_from=PAST)})
+        ctx = "--context gke_x_prodcluster "
+        for cmd in (
+            "coproc kubectl " + ctx + "delete pod x",
+            "coproc kubectl " + ctx + "exec p -- rm -rf /",
+            "time kubectl " + ctx + "exec p -- rm -rf /",
+            "time coproc kubectl " + ctx + "delete pod x",
+            "coproc { kubectl " + ctx + "delete pod x; }",
+            "coproc N { kubectl " + ctx + "exec p -- rm -rf /; }",
+            "coproc N { k " + ctx + "delete pod x; } && wait",
+            "coproc N if kubectl " + ctx + "delete pod x; then :; fi",
+            "coproc N while kubectl " + ctx + "delete pod x; do :; done",
+            "coproc N if coproc M { kubectl " + ctx + "delete pod x; }; then :; fi",
+            "coproc coproc N { kubectl " + ctx + "delete pod x; }",
+            "coproc N ( kubectl " + ctx + "delete pod x )",
+            "bash -c 'coproc kubectl " + ctx + "delete pod x'",
+            "echo x | coproc N { kubectl " + ctx + "delete pod x; }",
+        ):
+            self.assertDeny(cmd)
+        for cmd in ("coproc N { sleep 1; }", "coproc kubectl " + ctx + "get pods",
+                    "coproc kubectl --context dev delete pod x"):
+            self.assertIsNone(self.bash(cmd), cmd)
+
     def test_prod_exec_observe_only_without_its_own_date(self):
         cmd = "kubectl --context gke_x_prodcluster exec -n app deploy/x -- psql -c \"delete from t\""  # A6 (a read-only select is allowed since #23)
         self.assertIsNone(self.bash(cmd))

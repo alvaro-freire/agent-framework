@@ -5,6 +5,7 @@ in order, after stripping what only wraps another command:
 
     timeout 60 x, env A=1 x, nice -n 5 x, sudo x, nohup x, time x, command x,
     exec x, stdbuf -oL x, watch -n 2 x, xargs -n1 x   -> x  (via records them)
+    coproc x, coproc NAME { x; }                      -> x  (and `NAME {`, zsh's reading)
     bash -c '…', sh -c "…", zsh -lc …, eval …        -> the commands inside
     bash <<EOF … EOF, echo '…' | sh                   -> the commands inside
     $(…), `…`, <(…)                                   -> the commands inside,
@@ -48,7 +49,10 @@ WRAPPERS = {
 }
 # A wrapper whose first positional is its own argument, not the command.
 WRAPPER_POSITIONAL = {"timeout": 1, "gtimeout": 1}
-KEYWORDS_LEAD = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"}
+KEYWORDS_LEAD = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time", "coproc"}
+# `coproc NAME <one of these> …`: bash runs the compound command and NAME only
+# names the coprocess; zsh runs NAME as a command. Both readings are walked.
+COPROC_BODY = {"{", "if", "while", "until", "[["}
 KEYWORDS_ALONE = {"fi", "done", "}", "esac", "then", "else", "do", ";;"}
 OPERATORS = ("&&", "||", "|&", ";;", ";", "|", "&")
 REDIR = re.compile(r"(\d*)(>>|>\||>&|>|<<<|<<-|<<|<>|<&|<)")
@@ -458,6 +462,27 @@ def _raw_segments(toks, bodies):
     return segs
 
 
+def _coproc_named(words):
+    """The words bash runs for `[time|!|…] coproc NAME compound …` (nested ones
+    too: `coproc A { coproc B if …`), else None. zsh only ever runs the first
+    NAME, which walk() sees as it is. None too when walk() would skip the bash
+    reading anyway (`for` head, lone `}`). One pass over the leading words."""
+    j, k = 0, None
+    while j < len(words) and words[j].value in KEYWORDS_LEAD and not words[j].quoted:
+        body = words[j + 2] if words[j].value == "coproc" and j + 2 < len(words) else None
+        if body is not None and body.value in COPROC_BODY and not body.quoted:
+            j = k = j + 2  # skip NAME; the compound keyword is next
+        else:
+            j += 1
+    if k is None or j >= len(words):
+        return None
+    rest = words[j:]
+    if not rest[0].quoted and (rest[0].value in ("for", "case", "select", "function") or (
+            len(rest) == 1 and rest[0].value in KEYWORDS_ALONE)):
+        return None
+    return rest
+
+
 def walk(command, depth=0, vars_=None, bodies=None):
     """All simple commands `command` runs, in execution order (see module doc)."""
     if depth > MAX_DEPTH:
@@ -467,7 +492,18 @@ def walk(command, depth=0, vars_=None, bodies=None):
     bodies = dict(bodies or {}, **new_bodies)
     out = []
     prev = None  # previous Simple in the current pipeline
+    twin, arm = None, False  # bash reading of a `coproc NAME compound` link
+    segs = []
     for words, redirs, sep in _raw_segments(lex(text), bodies):
+        segs.append((words, redirs, sep, False))
+        named = _coproc_named(words)
+        if named is not None:
+            segs.append((named, redirs, sep, True))
+    for words, redirs, sep, is_twin in segs:
+        if is_twin:  # same pipeline slot as the zsh reading just walked
+            prev, after = before, prev
+        else:
+            before = prev
         if words and words[0].value in KEYWORDS_ALONE and len(words) == 1 and not redirs:
             prev = None
             continue
@@ -522,7 +558,14 @@ def walk(command, depth=0, vars_=None, bodies=None):
             for e in expanded[:1]:
                 e.piped_in = True
             # earlier links in the same pipeline see the whole rest of it
+        if arm:
+            twin.pipe_next.extend(expanded[:1])
+        twin, arm = None, False
         out.extend(expanded)
+        if is_twin:
+            twin = expanded[-1] if expanded and sep in ("|", "|&") else None
+            prev, arm = after, twin is not None
+            continue
         if sep in ("|", "|&"):
             prev = expanded[-1] if expanded else None
         else:
