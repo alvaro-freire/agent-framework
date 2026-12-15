@@ -229,6 +229,16 @@ DENY = [
     K + " exec p -- psql -c \"select subconninfo from pg_subscription\"",
     K + " exec p -- psql -c \"select * from information_schema.user_mapping_options\"",
     K + " exec p -- psql -c \"select srvoptions from pg_foreign_server\"",
+    # issue #43: SQL quote confusion and credential-catalog gaps
+    K + " exec p -- psql -c \"select 1 as \\\"a'\\\", int4pl(1,2), 2 as \\\"'\\\"\"",
+    K + " exec p -- mysql -e \"select \\\"a'\\\", sys_exec('id'), \\\"'\\\"\"",
+    K + " exec p -- psql -c \"select 1 as \\\"a'\\\", query_to_xml("
+    "chr(115)||chr(101)||chr(116)||chr(118)||chr(97)||chr(108)"
+    "||chr(40)||chr(39)||chr(115)||chr(39)||chr(44)||chr(49)||chr(41)"
+    ", true, true, chr(32)) as q, 2 as \\\"'\\\"\"",
+    K + " exec p -- psql -c \"select * from information_schema._pg_user_mappings\"",
+    K + " exec p -- sh -c 'mysql -D \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- mysql -e 'select * from \"mysql\".user'",
     K + " exec p -- sh -c 'psql -U \"$POSTGRES_PASSWORD\" -c \"select 1\"'",
     K + " exec p -- sh -c 'psql -h \"${DB_SECRET:-x}\" -c \"select 1\"'",
     K + " exec p -- sh -c 'psql -U \"$HOME\" -c \"select 1\"'",

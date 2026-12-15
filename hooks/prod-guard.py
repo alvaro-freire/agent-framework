@@ -1658,6 +1658,7 @@ EXEC_PLAIN = re.compile(r"^[\w./-]+$")
 EXEC_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})$")   # $P, ${P}: no operators
 _CONN_NAME = r"(?:POSTGRES|PG|MYSQL|MARIADB|DB)_?(?:USER|DB|DATABASE|HOST|NAME)"
 CONN_VAR = re.compile(r"^\$(?:%s|\{%s(?::-[\w.-]*)?\})$" % (_CONN_NAME, _CONN_NAME))   # $PGUSER, ${POSTGRES_DB:-app}
+CONN_VAR_DEFAULT = re.compile(r"^\$\{%s(?::-([\w.-]+))?\}$" % _CONN_NAME)   # default in ${DB:-app}
 CONN_PLAIN = re.compile(r"^[\w.:-]+$")
 INPUT_REDIRECTS = {"<", "<<", "<<-", "<<<", "<&", "<>"}
 POD_BIN = re.compile(r"^/(?:usr/)?(?:local/)?s?bin/([\w.-]+)$")
@@ -1787,9 +1788,10 @@ RO_SQL_EXTRAS = re.compile(
     r"|pg_advisory\w*|pg_backup\w*|pg_start_backup|pg_stop_backup|pg_wal_replay\w*|pg_import_\w+"
     r"|pg_logical_\w+|txid_\w+|pg_file_\w+|brin_\w*summarize\w*|gin_clean_pending_list"
     r"|pg_stat_statements_reset|pg_try_advisory\w*|pg_(?:clear|restore|set)_\w*stats"
-    r"|pg_authid|pg_shadow|pg_user_mappings?|authentication_string|global_priv|slave_master_info"
+    r"|pg_authid|pg_shadow|(?<![A-Za-z0-9])_?pg_user_mappings?|authentication_string|global_priv|slave_master_info"
     r"|(?:master|replica|slave)_\w*info|pg_subscription|subconninfo|user_mapping_options|srvoptions)\b"
-    r"|\bmysql\b\s*`?\s*\."
+    r"|\bquery_to_xml(?:_and_xmlschema)?\b|\bcursor_to_xml\b"
+    r"|\bmysql\b\s*[`\"]?\s*\."
     r"|\bset\s+(?:session\s+|local\s+)?(?:characteristics\s+as\s+)?transaction\s+read\s+write",
     re.I)
 DB_RO = {
@@ -1823,14 +1825,64 @@ SQL_JSON_READ = re.compile(r"jsonb?_(?:array_length|array_elements|array_element
                            r"extract_path|extract_path_text|object_keys|typeof|pretty|path_query\w*|path_exists)")
 
 
-def sql_calls_ok(t):
+def sql_quote_body(t, mysql=False):
+    """Strip string/identifier quotes before call scanning; fail closed on confusion."""
+    if mysql and '"' in t:
+        return None
+    out, i = [], 0
+    while i < len(t):
+        ch = t[i]
+        if ch == "'":
+            j = i + 1
+            while j < len(t):
+                if t[j] == "'":
+                    if j + 1 < len(t) and t[j + 1] == "'":
+                        j += 2
+                    else:
+                        break
+                else:
+                    j += 1
+            else:
+                return None
+            out.append(" ")
+            i = j + 1
+        elif ch == '"':
+            j = i + 1
+            inner = []
+            while j < len(t):
+                if t[j] == '"':
+                    if j + 1 < len(t) and t[j + 1] == '"':
+                        inner.append('"')
+                        j += 2
+                    else:
+                        break
+                else:
+                    inner.append(t[j])
+                    j += 1
+            else:
+                return None
+            if "'" in inner:
+                return None
+            out.append(" ")
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def sql_calls_ok(t, mysql=False):
     """Function calls are an allow-list: every `name(` must be a keyword or a known
     pure function; qualified (`s.f(`) and quoted (`"f"(`) calls never pass."""
     if "$" in t or "`" in t or re.search(r"\banaly[sz]e\b|^explain\s*\(", t, re.I):
         return False
-    body = SQL_STRING.sub("''", t).replace("''", "")
-    if "'" in body:
-        return False  # an unbalanced quote
+    if not mysql and re.search(r'"(?:[^"]|"")*"\s*\(', t):
+        return False
+    body = sql_quote_body(t, mysql=mysql)
+    if body is None:
+        return False
+    if "'" in body or '"' in body:
+        return False
     for m in SQL_CALL.finditer(body):
         dot, ident = m.groups()
         n = ident.lower()
@@ -1839,8 +1891,9 @@ def sql_calls_ok(t):
     return True
 
 
-def read_only_sql(s):
+def read_only_sql(s, db="psql"):
     """True for exactly one plain read statement (a query, or a psql \\d / \\l)."""
+    mysql = db in ("mysql", "mariadb")
     t = s.strip()
     if t.endswith(";"):
         t = t[:-1].rstrip()
@@ -1850,17 +1903,22 @@ def read_only_sql(s):
         return bool(PSQL_META_RO.match(t))
     if "\\" in t or not RO_SQL_START.match(t):
         return False
-    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t)) and sql_calls_ok(t)
+    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t)) and sql_calls_ok(t, mysql=mysql)
 
 
 def judge_db(name, words, allow_vars):
     """psql/mysql/mariadb: one -c/-e read statement and connection options only."""
     spec = DB_RO[name]
     args = []
+    db_defaults = []
     for j, (text, quoted) in enumerate(words[1:], 1):
         if "$" in text:
             if not (allow_vars and quoted and CONN_VAR.match(text) and words[j - 1][0] in spec["var"]):
                 return None
+            if words[j - 1][0] in ("-D", "-d", "--database", "--dbname"):
+                m = CONN_VAR_DEFAULT.match(text)
+                if m and m.group(1):
+                    db_defaults.append(m.group(1))
             text = "VAR"  # a connection value taken from the pod's own environment
         args.append(text)
     r = opt_parse(args, spec["noval"], spec["val"], spec["nolong"], spec["vallong"])
@@ -1868,13 +1926,13 @@ def judge_db(name, words, allow_vars):
         return None
     opts, pos = r
     stmts = [v for o, v in opts if o in spec["stmt"]]
-    if len(stmts) != 1 or not read_only_sql(stmts[0]):
+    if len(stmts) != 1 or not read_only_sql(stmts[0], name):
         return None
     if any(not CONN_PLAIN.match(v) for o, v in opts if o not in spec["stmt"] and v is not None):
         return None
     if any(not re.fullmatch(r"[\w.-]+", p) for p in pos):
         return None
-    dbs = [v for o, v in opts if o in ("-D", "-d", "--database", "--dbname")] + pos
+    dbs = [v for o, v in opts if o in ("-D", "-d", "--database", "--dbname")] + pos + db_defaults
     if any(d.lower() == "mysql" for d in dbs):
         return None  # the `mysql` schema holds the credential tables
     probe = shellparse.Simple()
