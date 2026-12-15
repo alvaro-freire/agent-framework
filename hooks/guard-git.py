@@ -282,9 +282,11 @@ def evaluate(command, cwd):
     if unparsable:
         # Fail closed for unparsable nested text alone: the commands parsed
         # from the rest of the line are still judged below.
-        trap_msg = UNPARSABLE_TRAP_MSG if re.search(r"(?<![\w.-])\btrap\b", command) else UNPARSABLE_PIPED_MSG
-        verdicts.append(("deny", trap_msg))
+        verdicts.append(("deny", UNPARSABLE_TRAP_MSG if any(getattr(u, "origin", "") == "trap" for u in unparsable)
+                         else UNPARSABLE_PIPED_MSG))
+    scope = shellparse.TrapScope()
     for c in cmds:
+        cwd = scope.enter(c, cwd)
         if not c.argv:
             continue
         if c.name == "cd" and len(c.argv) > 1:

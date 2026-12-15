@@ -3518,6 +3518,15 @@ def sets_xtrace(c):
         a == "-o" and args[i + 1 : i + 2] == ["xtrace"] for i, a in enumerate(args))
 
 
+class UnparsableTrap(Exception):
+    """A trap handler this guard cannot parse: it cannot tell what would run."""
+
+
+UNPARSABLE_TRAP = ("prod-guard: unparsable trap body (dynamic handler such as $'…', \"$(…)\", "
+                   "an unset variable, or broken quoting), so it cannot be checked. Use a plain "
+                   "single-quoted handler or a function name (`trap cleanup EXIT`).")
+
+
 def evaluate(command, cfg, cwd=None, tainted_files=None):
     global _EVAL_CWD, _EVAL_COMMAND
     _EVAL_COMMAND = command
@@ -3530,7 +3539,9 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
     for _text in unparsable:
-        found.append(("secret", "unparsable trap body; rewrite it"))
+        if getattr(_text, "origin", "") == "trap":
+            raise UnparsableTrap()  # unconditional deny, not gated by enforce_from
+        raise shellparse.ParseError("unparsable text piped to a shell")  # as on main: UNPARSEABLE
     line = {"ro_wrapper": any(re.search(r"(^|[/\s;&|(])" + re.escape(w) + r"\b", command)
                               for w in setting(cfg, "read_only_wrappers"))}
     if tainted_files is None:
@@ -3550,7 +3561,9 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     for c in cmds:
         for p in c.pipe_next:
             upstream.setdefault(id(p), []).append(c)
+    scope = shellparse.TrapScope()
     for c in cmds:
+        cwd, moved = scope.enter(c, (cwd, moved))
         if not c.argv:
             shell_vars.update(c.assigns)
             for _fd, t in c.out_targets():
@@ -3886,6 +3899,10 @@ def main():
         findings = evaluate(command, cfg, data.get("cwd"), tainted)
         if tainted.changed:
             save_tainted(session, tainted)
+    except UnparsableTrap:
+        record(data, {"would": "n/a", "kind": "unparsable-trap", "reason": "unparsable trap body", "command": what(data)})
+        deny(UNPARSABLE_TRAP)
+        return
     except Exception as exc:
         record(data, {"would": "n/a", "kind": "error", "reason": repr(exc)[:200], "command": what(data)})
         findings = coarse(command)  # names the matched pattern when there is one

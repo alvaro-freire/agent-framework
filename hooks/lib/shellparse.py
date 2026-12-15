@@ -19,6 +19,8 @@ This is a floor for hooks, not a shell: it never runs anything, and callers
 must treat what it can't follow (an unknown `$VAR`, a script file) as unknown.
 """
 
+import copy
+import itertools
 import os
 import re
 
@@ -87,6 +89,7 @@ class Simple:
         self.via = set()        # wrappers stripped: xargs, shell, eval, timeout, ...
         self.depth = 0
         self.text = ""          # the segment as written (for logs)
+        self.trap_block = None  # id of the trap body it came from (None: not in one)
 
     @property
     def name(self):
@@ -458,7 +461,57 @@ def _raw_segments(toks, bodies):
     return segs
 
 
-def walk(command, depth=0, vars_=None, bodies=None, unparsable=None, trap_tail=None):
+class Unparsable(str):
+    """Text this parser could not read. `origin`: 'trap' (a trap handler) or
+    'piped' (text fed to a shell through `echo … | sh`)."""
+
+    def __new__(cls, text, origin):
+        o = super().__new__(cls, text)
+        o.origin = origin
+        return o
+
+
+_TRAP_BLOCKS = itertools.count(1)
+
+
+def _clone_block(cmds):
+    """Copies of `cmds` (links between them kept), all tagged with one new
+    trap-block id: the same body checked at one more position."""
+    blk = next(_TRAP_BLOCKS)
+    mapping, out = {}, []
+    for c in cmds:
+        n = copy.copy(c)
+        n.argv, n.assigns, n.redirects = list(c.argv), dict(c.assigns), list(c.redirects)
+        n.via = set(c.via) | {"trap"}
+        n.trap_block = blk
+        mapping[id(c)] = n
+        out.append(n)
+    for n in out:
+        n.pipe_next = [mapping.get(id(p), p) for p in n.pipe_next]
+        n.parent = mapping.get(id(n.parent), n.parent)
+    return out
+
+
+class TrapScope:
+    """Lets a cwd tracker keep a trap body's `cd` inside that body. Call
+    `state = scope.enter(c, state)` before handling each command: `state` is
+    whatever the tracker carries (cwd, …); on leaving a body block the state
+    from before it is returned."""
+
+    def __init__(self):
+        self.blk, self.saved = None, None
+
+    def enter(self, c, state):
+        blk = getattr(c, "trap_block", None)
+        if blk == self.blk:
+            return state
+        if self.blk is not None:
+            state = self.saved
+        self.blk, self.saved = blk, (state if blk is not None else None)
+        return state
+
+
+def walk(command, depth=0, vars_=None, bodies=None, unparsable=None):
     """All simple commands `command` runs, in execution order (see module doc)."""
     if depth > MAX_DEPTH:
         raise ParseError("nested too deep")
@@ -466,6 +519,7 @@ def walk(command, depth=0, vars_=None, bodies=None, unparsable=None, trap_tail=N
     text, new_bodies = cut_heredocs(command)
     bodies = dict(bodies or {}, **new_bodies)
     out = []
+    tail = []    # trap bodies registered in this script: also checked at its end (EXIT)
     prev = None  # previous Simple in the current pipeline
     for words, redirs, sep in _raw_segments(lex(text), bodies):
         if words and words[0].value in KEYWORDS_ALONE and len(words) == 1 and not redirs:
@@ -500,25 +554,7 @@ def walk(command, depth=0, vars_=None, bodies=None, unparsable=None, trap_tail=N
             rest = []
         c.argv = [_expand(w.value, vars_) for w in rest]
         c.argv_words = rest
-        trap_bad = False
-        trap_handler_i = None
-        if c.argv and c.argv[0] == "trap":
-            trap_handler_i = _trap_handler_argv_index(c.argv)
-            if trap_handler_i is not None:
-                try:
-                    _trap_handler_fail_closed(rest[trap_handler_i], vars_)
-                except ParseError:
-                    if unparsable is not None:
-                        unparsable.append(rest[trap_handler_i].value)
-                        trap_bad = True
-                        trap_handler_i = None
-                    else:
-                        raise
         for j, w in enumerate(rest):  # `env T="$(…)" cmd`, `make T=$(…)`: still an assignment
-            if trap_bad:
-                continue
-            if trap_handler_i is not None and j == trap_handler_i:
-                continue  # dynamic `trap "$(…)"` must not run the substitution first
             subs.extend((s, "assign" if ASSIGN.match(w.value) else "arg") for s in w.subs)
         for op, fd, target in redirs:
             if op in ("<<", "<<-"):
@@ -530,12 +566,12 @@ def walk(command, depth=0, vars_=None, bodies=None, unparsable=None, trap_tail=N
             vars_.update(c.assigns)  # `A=x;` applies to later commands
         # commands inside $(…) run first
         for sub, how in subs:
-            for inner in walk(sub, depth + 1, dict(vars_), bodies, unparsable, trap_tail):
+            for inner in walk(sub, depth + 1, dict(vars_), bodies, unparsable):
                 if inner.captured is None:
                     inner.captured = how
                     inner.parent = c
                 out.append(inner)
-        expanded = [] if trap_bad else _unwrap(c, depth, vars_, bodies, unparsable, trap_tail)
+        expanded = _unwrap(c, depth, vars_, bodies, unparsable, tail)
         if prev is not None:
             prev.pipe_next.extend(expanded[:1])
             for e in expanded[:1]:
@@ -544,8 +580,11 @@ def walk(command, depth=0, vars_=None, bodies=None, unparsable=None, trap_tail=N
         out.extend(expanded)
         if sep in ("|", "|&"):
             prev = expanded[-1] if expanded else None
+            if expanded and expanded[0].argv and expanded[0].argv[0] == "trap":
+                prev = expanded[0]  # the pipe carries the trap command's output, not its handler's
         else:
             prev = None
+    out.extend(tail)
     _close_pipelines(out)
     return out
 
@@ -591,7 +630,7 @@ def _strip_flags(argv, takes_value, positional=0):
     return argv[i:]
 
 
-def _unwrap(c, depth, vars_, bodies, unparsable=None, trap_tail=None):
+def _unwrap(c, depth, vars_, bodies, unparsable=None, tail=None):
     """Replace wrapper commands by what they run. Returns a list of Simples."""
     for _ in range(8):
         if not c.argv:
@@ -612,7 +651,7 @@ def _unwrap(c, depth, vars_, bodies, unparsable=None, trap_tail=None):
             if name == "env" and "-S" in c.argv:
                 j = c.argv.index("-S")
                 return _from_script(c, " ".join(c.argv[j + 1 :]), "env-S", depth, vars_, bodies,
-                                    unparsable, trap_tail)
+                                    unparsable)
             if not rest:
                 return [c]  # a bare `env`, `time`: the wrapper is the command
             c.via.add(name)
@@ -621,18 +660,15 @@ def _unwrap(c, depth, vars_, bodies, unparsable=None, trap_tail=None):
         if name in SHELLS:
             script = _dash_c(c.argv)
             if script is not None:
-                return _from_script(c, script, "shell", depth, vars_, bodies, unparsable, trap_tail)
+                return _from_script(c, script, "shell", depth, vars_, bodies, unparsable)
             body = c.heredoc() or c.herestring()
             if body is not None and len([a for a in c.argv[1:] if not a.startswith("-")]) == 0:
-                return _from_script(c, body, "shell", depth, vars_, bodies, unparsable, trap_tail)
+                return _from_script(c, body, "shell", depth, vars_, bodies, unparsable)
             return [c]
         if name == "eval":
-            return _from_script(c, " ".join(c.argv[1:]), "eval", depth, vars_, bodies, unparsable, trap_tail)
+            return _from_script(c, " ".join(c.argv[1:]), "eval", depth, vars_, bodies, unparsable)
         if name == "trap":
-            script = _trap_script(c.argv)
-            if script is not None:
-                return _from_script(c, script, "trap", depth, vars_, bodies, unparsable, trap_tail)
-            return []
+            return [c] + _trap_body(c, depth, vars_, bodies, unparsable, tail)
         return [c]
     return [c]
 
@@ -683,14 +719,6 @@ def _trap_handler_fail_closed(word, vars_):
             raise ParseError("unresolved variable in trap handler")
 
 
-def _trap_script(argv):
-    """Handler string when `trap` sets one, or None when it only lists/removes traps."""
-    rest = _trap_skip_options(argv[1:])
-    if not rest or len(rest) == 1 or rest[0] == "-" or re.fullmatch(r"\d+", rest[0]):
-        return None
-    return rest[0]
-
-
 def _dash_c(argv):
     skip = False
     for i, a in enumerate(argv[1:], 1):
@@ -707,14 +735,33 @@ def _dash_c(argv):
     return None
 
 
-def _from_script(c, script, how, depth, vars_, bodies, unparsable=None, trap_tail=None):
+def _trap_body(c, depth, vars_, bodies, unparsable, tail):
+    """Commands of the handler of trap command `c` (wrappers already stripped).
+    The `trap` command itself stays a normal command with its own redirects;
+    the handler is a separate block, checked here (registration: covers
+    DEBUG/ERR/RETURN) and again at the end of the enclosing script (EXIT)."""
+    idx = _trap_handler_argv_index(c.argv)
+    if idx is None:
+        return []
+    word = c.argv_words[len(c.argv_words) - len(c.argv) + idx]
+    script = c.argv[idx]
     try:
-        inner = walk(script, depth + 1, dict(vars_), bodies, unparsable, None)
+        _trap_handler_fail_closed(word, vars_)
+        inner = walk(script, depth + 1, dict(vars_), bodies, unparsable)
     except ParseError:
-        if unparsable is not None and how == "trap":
-            unparsable.append(script)
-            return []
-        raise
+        if unparsable is None:
+            raise
+        unparsable.append(Unparsable(script, "trap"))
+        return []
+    for x in inner:
+        x.via |= c.via
+    if tail is not None:
+        tail.extend(_clone_block(inner))
+    return _clone_block(inner)
+
+
+def _from_script(c, script, how, depth, vars_, bodies, unparsable=None):
+    inner = walk(script, depth + 1, dict(vars_), bodies, unparsable)
     for x in inner:
         x.via |= c.via | {how}
         if x.captured is None and c.captured is not None:
@@ -722,9 +769,6 @@ def _from_script(c, script, how, depth, vars_, bodies, unparsable=None, trap_tai
     # The wrapper's own redirects and pipe apply to the last inner command.
     if inner:
         inner[-1].redirects = inner[-1].redirects + c.redirects
-    if how == "trap" and trap_tail is not None:
-        trap_tail.extend(inner)
-        return []
     return inner or [c]
 
 
@@ -744,16 +788,14 @@ def feed_shell_from_echo(cmds, depth=0, unparsable=None):
             except ParseError:
                 if unparsable is None:
                     raise ParseError("unparsable text piped to a shell")  # fail closed
-                unparsable.append(text)
+                unparsable.append(Unparsable(text, "piped"))
     return extra
 
 
 def all_commands(command):
     """walk() plus commands fed to a shell through `echo … | sh`."""
-    trap_tail = []
-    cmds = walk(command, trap_tail=trap_tail)
-    all_ = cmds + trap_tail
-    return all_ + feed_shell_from_echo(all_)
+    cmds = walk(command)
+    return cmds + feed_shell_from_echo(cmds)
 
 
 def all_commands_partial(command):
@@ -762,10 +804,8 @@ def all_commands_partial(command):
     `unparsable` lists the piped texts that did not parse (empty when none).
     A ParseError in the line itself still raises."""
     bad = []
-    trap_tail = []
-    cmds = walk(command, unparsable=bad, trap_tail=trap_tail)
-    all_ = cmds + trap_tail
-    return all_ + feed_shell_from_echo(all_, unparsable=bad), bad
+    cmds = walk(command, unparsable=bad)
+    return cmds + feed_shell_from_echo(cmds, unparsable=bad), bad
 
 
 # ---------------------------------------------------------------- raw helpers

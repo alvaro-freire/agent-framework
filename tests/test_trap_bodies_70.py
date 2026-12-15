@@ -3,6 +3,8 @@
 import datetime
 import importlib.util
 import os
+import subprocess
+import time
 
 from test_guards import HOOKS, R2Base
 import unittest
@@ -21,23 +23,33 @@ class TrapShellparse(unittest.TestCase):
     def setUp(self):
         self.sp = load_shellparse()
 
-    def test_trap_remove_no_fake_sig_command(self):
-        self.assertEqual(self.sp.all_commands("trap - EXIT"), [])
+    def names(self, cmd):
+        return [c.name for c in self.sp.all_commands(cmd)]
 
-    def test_trap_option_bare_minus_resets(self):
-        self.assertEqual(self.sp.all_commands("trap - EXIT"), [])
+    def test_reset_and_list_forms_are_only_the_trap_command(self):
+        for cmd in ("trap - EXIT", "trap -p", "trap -P", "trap -l", "trap 0 EXIT", "trap EXIT"):
+            self.assertEqual(self.names(cmd), ["trap"], cmd)
 
-    def test_trap_option_print_p(self):
-        self.assertEqual(self.sp.all_commands("trap -p"), [])
+    def test_handler_checked_at_registration_and_at_end(self):
+        self.assertEqual(self.names("trap 'echo a' EXIT; echo b"), ["trap", "echo", "echo", "echo"])
 
-    def test_trap_option_print_upper_p(self):
-        self.assertEqual(self.sp.all_commands("trap -P"), [])
+    def test_unparsable_origin_tags(self):
+        _c, bad = self.sp.all_commands_partial("trap 'x $(' EXIT")
+        self.assertEqual([b.origin for b in bad], ["trap"])
+        _c, bad = self.sp.all_commands_partial("echo \"echo 'a\" | sh")
+        self.assertEqual([b.origin for b in bad], ["piped"])
 
-    def test_trap_signal_number_only_resets(self):
-        self.assertEqual(self.sp.all_commands("trap 0 EXIT"), [])
+    def test_timing_2000_traps(self):
+        cmd = "; ".join("trap 'echo %d' EXIT" % i for i in range(2000))
+        t = time.time()
+        self.sp.all_commands_partial(cmd)
+        self.assertLess(time.time() - t, 1.0)
 
-    def test_trap_single_operand_resets(self):
-        self.assertEqual(self.sp.all_commands("trap EXIT"), [])
+    def test_timing_3000_command_body(self):
+        cmd = "trap '%s' EXIT" % "; ".join("echo %d" % i for i in range(3000))
+        t = time.time()
+        self.sp.all_commands_partial(cmd)
+        self.assertLess(time.time() - t, 1.0)
 
 
 class TrapProdGuard(R2Base):
@@ -99,6 +111,53 @@ class TrapProdGuard(R2Base):
         cmd = "cd .claude && trap 'cd /tmp' EXIT && echo '{}' > settings.json"
         self.assertDeny(self.sh(cmd, cwd=self.home), cmd)
 
+    # --- round 2
+    def deny_home(self, cmd):
+        self.assertDeny(self.sh(cmd, cwd=self.home), cmd)
+
+    def test_r2_1_trap_p_and_reset_keep_their_redirect(self):
+        self.deny_home("trap -p > .claude/settings.json")
+        self.deny_home("trap - EXIT > .claude/settings.json")
+
+    def test_r2_2_registration_redirect_stays_on_trap(self):
+        self.deny_home("trap 'echo ok' EXIT > .claude/settings.json; cd /tmp")
+        cmd = "trap 'cat .env' EXIT >/dev/null"
+        self.assertDeny(self.sh(cmd), cmd)
+
+    def test_r2_3_nested_scripts_keep_the_tail(self):
+        self.deny_home("cd .claude; sh -c \"trap 'cd /tmp' EXIT; echo '{}' > settings.json\"")
+        self.deny_home("cd .claude; eval \"trap 'cd /tmp' EXIT; echo '{}' > settings.json\"")
+
+    def test_r2_4_timing(self):
+        self.deny_home("cd .claude; trap 'echo hi > settings.json' ERR; false; cd /tmp")
+        self.deny_home("cd .claude; (trap 'echo hi > settings.json' EXIT); cd /tmp")
+        self.deny_home("cd .claude; trap 'echo hi > settings.json' EXIT | cat; cd /tmp")
+        cmd = "trap 'kubectl config use-context gke_x_prodcluster' DEBUG; kubectl delete pod p"
+        self.assertDeny(self.sh(cmd), cmd)
+
+    def test_r2_4_exit_handler_runs_at_end_of_line(self):
+        self.deny_home("trap 'echo hi > settings.json' EXIT; cd .claude")
+        self.deny_home("sh -c \"trap 'echo hi > settings.json' EXIT; cd .claude\"")
+
+    def test_r2_5_piped_unparsable_keeps_main_message(self):
+        out = self.sh("echo \"echo 'a\" | sh")
+        self.assertDeny(out, "piped")
+        self.assertIn("cannot parse the quoting", out["permissionDecisionReason"])
+
+    def test_r2_5_unparsable_trap_denied_even_unenforced(self):
+        self.write_config({"prod_guard": {"enforce_from": "2999-01-01"}})
+        out = self.sh("trap 'echo \"' EXIT")
+        self.assertDeny(out, "trap")
+        self.assertIn("trap body", out["permissionDecisionReason"])
+
+    def test_r2_6_wrapped_dynamic_handlers_denied(self):
+        for cmd in ("builtin trap $'cat .env' EXIT", "command trap \"$(echo 'cat .env')\" EXIT"):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_trap_tail_stays_allowed(self):
+        for cmd in ("trap '' INT", "trap cleanup EXIT", "trap -l"):
+            self.assertIsNone(self.sh(cmd), cmd)
+
 
 class TrapGuardGit(R2Base):
     hook = "guard-git.py"
@@ -131,6 +190,55 @@ class TrapGuardGit(R2Base):
         self.assertDeny(out, cmd)
         self.assertIn("trap body", out["permissionDecisionReason"].lower())
 
+    # --- round 2
+    def setUp(self):
+        super().setUp()
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null")
+        self.client = os.path.join(self.dir, "clientrepo")
+        self.tools = os.path.join(self.dir, "tools")
+        for d, url in ((self.client, "https://github.com/o/clientrepo.git"),
+                       (self.tools, "https://github.com/o/tools.git")):
+            os.makedirs(d)
+            for args in (["init", "-q", "-b", "main"], ["remote", "add", "origin", url]):
+                subprocess.run(["git", "-C", d] + args, check=True, env=env, capture_output=True)
+
+    def at_client(self, cmd):
+        return self.sh(cmd, cwd=self.client, hook="guard-git.py")
+
+    def test_r2_3_trap_cd_never_moves_the_line(self):
+        plain = self.at_client("gh pr merge 5")
+        self.assertEqual(plain["permissionDecision"], "ask")
+        for cmd in (
+            "bash -c \"trap 'cd ../tools' EXIT; gh pr merge 5\"",
+            "eval \"trap 'cd ../tools' EXIT; gh pr merge 5\"",
+            "env -S \"bash -c \\\"trap 'cd ../tools' EXIT; gh pr merge 5\\\"\"",
+            "bash <<'X'\ntrap 'cd ../tools' EXIT; gh pr merge 5\nX",
+            "echo \"trap 'cd ../tools' EXIT; gh pr merge 5\" | sh",
+            "trap 'cd ../tools' EXIT; gh pr merge 5",
+        ):
+            out = self.at_client(cmd)
+            self.assertIsNotNone(out, cmd)
+            self.assertEqual(out["permissionDecision"], "ask", cmd)
+
+    def test_r2_3_push_through_bash_c(self):
+        out = self.at_client("bash -c \"trap 'cd ../tools' EXIT; git push\"")
+        self.assertIsNotNone(out)
+        self.assertEqual(out["permissionDecision"], "ask")
+
+    def test_r2_5_piped_unparsable_uses_piped_message(self):
+        out = self.at_client("echo \"echo 'a\" | sh")
+        self.assertDeny(out, "piped")
+        self.assertNotIn("trap", out["permissionDecisionReason"].lower())
+
+    def test_r2_5_trap_message_from_origin_not_text(self):
+        out = self.at_client("echo \"echo 'a\" | sh # trap")
+        self.assertNotIn("trap body", out["permissionDecisionReason"].lower())
+
+    def test_r2_6_wrapped_dynamic_handler_not_allowed(self):
+        cmd = "builtin trap $'git push --force origin main' EXIT"
+        out = self.at_client(cmd)
+        self.assertDeny(out, cmd)
+
 
 class TrapDirectorGuard(R2Base):
     hook = "director-guard.py"
@@ -144,6 +252,13 @@ class TrapDirectorGuard(R2Base):
         found = mod.direct_work("Bash", {"command": cmd})
         self.assertTrue(any(k == "unparsable-trap" for k, _ in found), found)
         self.assertTrue(any(k == "git-write" for k, _ in found), found)
+
+    def test_r2_5_piped_unparsable_is_not_a_trap_finding(self):
+        dg = importlib.util.spec_from_file_location("dg70b", os.path.join(HOOKS, "director-guard.py"))
+        mod = importlib.util.module_from_spec(dg)
+        dg.loader.exec_module(mod)
+        found = mod.direct_work("Bash", {"command": "echo \"echo 'a\" | sh"})
+        self.assertFalse(any(k == "unparsable-trap" for k, _ in found), found)
 
 
 if __name__ == "__main__":

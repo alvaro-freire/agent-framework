@@ -591,7 +591,8 @@ def direct_work(tool, inp, cwd=None):
         except ValueError:
             cmds, unparsable = [], []
         for text in unparsable:
-            found.append(("unparsable-trap", text[:200]))
+            if getattr(text, "origin", "") == "trap":
+                found.append(("unparsable-trap", text[:200]))
         for c in cmds:
             if not c.argv:
                 continue
