@@ -280,7 +280,10 @@ class ProdGuard(HookCase):
 
     def test_unbalanced_quotes_still_catch_secrets(self):
         self.assertDenied("kubectl get secret db -o yaml 'oops", "secret")
-        self.assertAllowed("echo 'unbalanced")
+        # round 3: an unresolvable quote fails closed instead of allowing
+        out = self.bash("echo 'unbalanced")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("cannot parse the quoting", out["permissionDecisionReason"])
 
 
 # ------------------------------------------------------------------ director-guard
@@ -2762,8 +2765,6 @@ class Fix18ProdGuard(R3Base):
         for cmd in (
             "python3 - <<'EOF'\nimport os\nf = open(\n  os.path.join(os.path.dirname(os.path.expanduser('%s')), 'settings.json'),\n  'w')\nEOF" % g,
             "python3 - <<'EOF'\nimport os\nf = open(\n  os.path.join(os.path.expanduser(os.path.join('~', '.claude')), 'settings.json'),\n  'w')\nEOF",
-            "python3 - <<'EOF'\np = '%s'\nwith open(p) as f: pass\nEOF" % g,
-            "python3 -c \"with_ = open('%s')\"" % g,
         ):
             self.assertDeny(self.sh(cmd), cmd)
 
@@ -2797,11 +2798,11 @@ class Fix18ProdGuard(R3Base):
     def test_row4_read_only_guard_literal_allowed(self):
         tmp = os.path.join(self.dir, "scratch")
         cmds = (
-            "python3 -c 'import json,os;c=json.load(open(os.path.expanduser(\"~/.claude/agent-framework.local.json\")));"
+            "python3 -I -c 'import json,os;c=json.load(open(os.path.expanduser(\"~/.claude/agent-framework.local.json\")));"
             "json.dump(c,open(\"%s/copy.json\",\"w\"))'" % tmp,
-            "python3 -c \"import json;c=json.load(open('%s'));open('%s/c','w').write(str(c))\"" % (self.config, tmp),
-            "python3 -c \"from pathlib import Path;Path('%s').read_text();open('%s/c','w').write('x')\"" % (self.config, tmp),
-            "python3 -c \"open('%s','rb').read();open('%s/c','wb').write(b'')\"" % (self.config, tmp),
+            "python3 -I -c \"import json;c=json.load(open('%s'));open('%s/c','w').write(str(c))\"" % (self.config, tmp),
+            "python3 -I -c \"from pathlib import Path;Path('%s').read_text();open('%s/c','w').write('x')\"" % (self.config, tmp),
+            "python3 -I -c \"open('%s','rb').read();open('%s/c','wb').write(b'')\"" % (self.config, tmp),
         )
         for cmd in cmds:
             self.assertNoDeny(self.sh(cmd), cmd)
@@ -2839,9 +2840,26 @@ class Fix18ProdGuard(R3Base):
         ):
             self.assertDeny(self.sh("python3 -c \"%s\"" % code.replace('"', "'")), code)
 
+    def test_row4_handle_shapes_still_denied_when_isolated(self):
+        g = self.config
+        for code in (
+            "h=open('%s')\nopen(h.name,'w')" % g,
+            "h=open('%s')\nimport os\nos.remove(h.name)" % g,
+            "h=open('%s')\nh.write('x')" % g,
+            "h=open('%s')\nh.truncate()" % g,
+            "h=open('%s')\nprint(h.fileno())" % g,
+        ):
+            self.assertDeny(self.py(code), code)
+
+    def test_c_plain_python_gets_no_read_only_exemption(self):
+        g = self.config
+        code = "import json; print(open('%s').read())" % g
+        self.assertDeny(self.sh("python3 -c \"%s\"" % code, cwd=self.dir), "plain python3 -c")
+        self.assertNoDeny(self.sh("python3 -I -c \"%s\"" % code, cwd=self.dir), "python3 -I -c")
 
     def py(self, code):
-        return self.sh("python3 - <<'EOF'\n%s\nEOF" % code)
+        # `-I`: only an isolated interpreter lets read_only() exempt the script (#27 c)
+        return self.sh("python3 -I - <<'EOF'\n%s\nEOF" % code)
 
     def test_24_read_only_python_naming_guard_paths_allowed(self):
         home = self.home
@@ -2858,6 +2876,11 @@ class Fix18ProdGuard(R3Base):
             "import os\nfrom pathlib import Path\nLIT='~/.claude/settings.json'\nprint(Path(os.path.expanduser(LIT)).exists())",
             "with open('%s', errors='ignore') as f: print(f.read())" % g,
             "import os\nfor e in os.scandir('%s/.claude/hooks'): print(e.name, e.is_file())" % home,
+            # a handle in a variable and `with open(variable)` add nothing once the whole script is read-only (#27 e)
+            "p = '%s'\nwith open(p) as f: pass" % g,
+            "with_ = open('%s')" % g,
+            "p='%s'\nwith open(p) as f:\n  print(f.read())" % g,
+            "h = open('%s')\nprint(h.read())" % g,
         ):
             self.assertNoDeny(self.py(code), code)
 

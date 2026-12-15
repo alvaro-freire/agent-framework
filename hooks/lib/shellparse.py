@@ -651,7 +651,7 @@ def feed_shell_from_echo(cmds, depth=0):
                     x.via.add("shell")
                     extra.append(x)
             except ParseError:
-                pass
+                raise ParseError("unparsable text piped to a shell")  # fail closed
     return extra
 
 

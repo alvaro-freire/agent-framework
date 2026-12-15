@@ -29,10 +29,10 @@ Every tool call in a director session is one of three kinds:
               except preview/device; ToolSearch, Skill, TodoWrite,
               AskUserQuestion, waits. Every tool with a `command` (Bash,
               Monitor, PowerShell) is classified like Bash; ~/.claude/bin
-              scripts are not free, except ~/.claude/bin/slack-wait.sh. `python3 -` / `python3 -c`
+              scripts are not free, except ~/.claude/bin/slack-wait.sh. `python3 -I -` / `python3 -I -c`
               is free only when lib/pysafe.py proves the script safe (stdlib allowlist, no exec/eval/
               subprocess/os.system/removal, every open()/Path() path a literal that is a free path;
-              sys.argv and relative paths are unresolvable, so own; `python3 -I` is the safe form: plain python3 is own after a cd or an env assignment). A Bash line is free only when every
+              sys.argv and relative paths are unresolvable, so own; plain `python3 -`/`-c` is own work: only `-I` ignores a planted cwd module). A Bash line is free only when every
               command in it is: the cwd never makes a command free, and a pipe
               filter must be on an allowlist (never awk with system/|/getline,
               sed with e/w, or xargs).
@@ -405,19 +405,18 @@ LOOP_CONTROL = {":", "break", "continue"}
 
 
 def python_source(c, moved=False):
-    """The script of `python3 - <<EOF` or `python3 -c CODE`, or None for any
-    other way to run python (a file, a module, extra args, a pipe, an env
-    assignment). Plain `python3 -`/`-c` put the cwd first on sys.path (a planted
-    json.py would run), so they are free only when no cd/pushd/popd or
-    assignment came before; `python3 -I` ignores cwd and PYTHON* and is the
-    safe form."""
+    """The script of `python3 -I - <<EOF` or `python3 -I -c CODE`, or None for
+    any other way to run python (plain `python3 -c`/`-`, a file, a module, extra
+    args, a pipe, an env assignment). Plain python3 puts the cwd first on
+    sys.path (a planted json.py would run) and the hook sees only the cwd of
+    this command line, not one carried over from an earlier call: `-I` (ignores
+    cwd and PYTHON*) is the only free form. `moved` is no longer needed."""
     if c.via or c.piped_in or c.assigns:
         return None
     argv = c.argv[1:]
-    if argv[:1] == ["-I"]:
-        argv = argv[1:]
-    elif moved:
+    if argv[:1] != ["-I"]:
         return None
+    argv = argv[1:]
     if argv == ["-"]:
         body = c.heredoc()
         return body if isinstance(body, str) else None
