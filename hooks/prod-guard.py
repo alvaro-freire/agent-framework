@@ -1557,7 +1557,7 @@ def exec_leak(remote):
 
 EXEC_KUBE_VALUE = {"-n", "--namespace", "-c", "--container", "--context", "--request-timeout",
                    "--pod-running-timeout"}
-EXEC_PLAIN = re.compile(r"^[\w.:/@-]+$")
+EXEC_PLAIN = re.compile(r"^[\w./-]+$")
 EXEC_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?:#[\w./-]*)?\})$")   # $P, ${P#pod/}
 _CONN_NAME = r"(?:POSTGRES|PG|MYSQL|MARIADB|DB)_?(?:USER|DB|DATABASE|HOST|NAME)"
 CONN_VAR = re.compile(r"^\$(?:%s|\{%s(?::-[\w.-]*)?\})$" % (_CONN_NAME, _CONN_NAME))   # $PGUSER, ${POSTGRES_DB:-app}
@@ -1790,6 +1790,7 @@ def judge_db(name, words, allow_vars):
 
 
 AM_URL = re.compile(r"^http://(?:localhost|127\.0\.0\.1)(?::\d{1,5})?/?$")
+AM_MATCHER = re.compile(r"^[A-Za-z_][\w.]*(?:=~|!~|!=|=)[^\x00-\x1f]*$")
 AM_VERBS = [("alert", "query"), ("silence", "query"), ("config", "show"), ("config", "routes", "show"),
             ("check-config",), ("cluster", "show")]
 
@@ -1813,6 +1814,8 @@ def judge_amtool(args):
         if tuple(pos[:len(verb)]) == verb:
             rest = pos[len(verb):]
             if rest and verb[1:] != ("query",):
+                return None
+            if not all(AM_MATCHER.match(m) for m in rest):
                 return None
             return "amtool " + " ".join(verb)
     return None
@@ -1869,22 +1872,36 @@ FIXED_TOOLS = {"ls", "df", "du", "ps", "date", "hostname", "uname", "id", "whoam
 FIXED_ARG = re.compile(r"^[\w./:=+@%,*?~-]+$")
 
 
+PS_FLAGS = "eAafxlw"          # selection / layout flags without a value
+PS_VALUE = {"o": r"[\w,=%]+", "p": r"[\d,]+", "u": r"[A-Za-z0-9_,]+"}
+
+
 def ps_safe(args):
-    """`ps` with a fixed argument shape. A BSD word with `e` (`ps e`, `ps ax e`,
-    `ps -A e`) prints every process's environment, so a word without a dash may not
-    hold e/E unless it is the value of -o/-p; dash words are plain clusters."""
+    """`ps` from an explicit option allow-list: dash clusters of PS_FLAGS that may end
+    in -o/-p/-u with a checked value (attached or next word; `environ` is refused),
+    and BSD words made of a, x, u, w, f only (`ps aux`). Anything else fails closed
+    (`ps e` and `ps -A e` print every process's environment)."""
     i = 0
     while i < len(args):
         a = args[i]
         i += 1
-        if a in ("-o", "-p"):
-            if i >= len(args) or not re.fullmatch(r"[\w,=%]+", args[i]) or "environ" in args[i]:
-                return False
-            i += 1
-        elif a.startswith("-"):
-            if not re.fullmatch(r"-[A-Za-z]+", a):
-                return False
-        elif not re.fullmatch(r"[A-Za-df-z]+", a):
+        if a.startswith("-") and len(a) > 1:
+            for k, ch in enumerate(a[1:], 1):
+                if ch in PS_FLAGS:
+                    continue
+                if ch not in PS_VALUE:
+                    return False
+                v = a[k + 1:]
+                if not v:
+                    if i >= len(args):
+                        return False
+                    v = args[i]
+                    i += 1
+                ok = re.fullmatch(PS_VALUE[ch], v) and "environ" not in v
+                if not ok:
+                    return False
+                break
+        elif not re.fullmatch(r"[axuwf]+", a):
             return False
     return True
 
@@ -2062,13 +2079,66 @@ def judge_script(script):
     return "; ".join(labels) or None
 
 
-KUBECTL_REDEFINED = re.compile(
-    r"\bfunction\s+(?:kubectl|k)\b|(?<![\w./-])(?:kubectl|k)\s*\(\s*\)|\balias\s+(?:-\w+\s+)*(?:kubectl|k)\b")
+# Whole-line gate: constructs that can change what `kubectl`, a word or a field
+# split means after the words were judged. Any hit means no route (fail closed).
+UNMODELLED = re.compile(
+    r"(?<![\w.-])(?:alias|unalias|hash|enable|function|shopt|builtin|command|BASH_ENV|PROMPT_COMMAND)\b"
+    r"|(?<![\w.-])ENV="
+    r"|\bset\s+[-+]o\b"
+    r"|(?<![\w.-])[\w.-]+\s*\(\s*\)"        # NAME() { … }
+    r"|\bIFS\b"                               # any change of the field separator
+    r"|\b\w+\[[^\]]*\]\+?="                   # NAME[i]=…
+    r"|\b\w+\+="                              # NAME+=…
+    r"|\b\w+=\(")                             # NAME=(…)
+SAFE_VAR_VALUE = re.compile(r"[A-Za-z0-9._/:=@,+-]*")
+ASSIGN_IN_LINE = re.compile(r"(?<![\w.-])([A-Za-z_]\w*)=('[^']*'|\"[^\"]*\"|[^\s;&|()]*)")
+
+
+def unquoted_var_uses(text):
+    """Names of variables substituted outside quotes, other than inside the value
+    of an assignment word (`PATH=/x:$PATH` does not split)."""
+    names, q, i, n, start = set(), None, 0, len(text), 0
+    while i < n:
+        ch = text[i]
+        if q == "'":
+            q = None if ch == "'" else q
+        elif ch == "\\":
+            i += 1
+        elif ch == '"':
+            q = None if q == '"' else '"'
+        elif q == '"':
+            pass
+        elif ch == "'":
+            q = "'"
+        elif ch in " \t\n;&|()":
+            start = i + 1
+        elif ch == "$":
+            m = re.match(r"\$(?:\{[#!]?(\w+)|(\w+))", text[i:])
+            if m and not re.match(r"[A-Za-z_]\w*=", text[start:i + 1]):
+                names.add(m.group(1) or m.group(2))
+        i += 1
+    return names
+
+
+def line_unmodelled(text):
+    """True when the whole line holds a construct the exec route cannot reason about."""
+    if UNMODELLED.search(text):
+        return True
+    values = {}
+    for m in ASSIGN_IN_LINE.finditer(text):
+        v = m.group(2)
+        if len(v) > 1 and v[0] in "'\"" and v[-1] == v[0]:
+            v = v[1:-1]
+        values.setdefault(m.group(1), []).append(v)
+    for name in unquoted_var_uses(text):
+        if any(not SAFE_VAR_VALUE.fullmatch(v) for v in values.get(name, ())):
+            return True  # an unquoted `$NAME` that splits or glues words once expanded
+    return False
 
 
 def script_expands(script):
-    """True when an `sh -c` script has an unquoted `{`, `*`, `?` or `[` (brace or
-    pathname expansion changes argv after the words were judged)."""
+    """True when an `sh -c` script has an unquoted `{`, `*`, `?`, `[` (brace or
+    pathname expansion changes argv after the words were judged) or a `#` comment."""
     q, i, n = None, 0, len(script)
     while i < n:
         ch = script[i]
@@ -2082,6 +2152,8 @@ def script_expands(script):
             q = ch
         elif ch in "*?[" or (ch == "{" and script[i - 1:i] != "$"):
             return True
+        elif ch == "#" and (i == 0 or script[i - 1] in " \t\n;&|("):
+            return True  # a comment hides the rest of the line from the word judge
         i += 1
     return False
 
@@ -2090,14 +2162,17 @@ def exec_read_only(c, shell_vars=None):
     """A label such as "amtool alert query" when this `kubectl exec` provably runs
     only read-only in-pod commands, else None (see Design in issue #23)."""
     try:
-        if KUBECTL_REDEFINED.search(_EVAL_COMMAND):
+        if line_unmodelled(_EVAL_COMMAND):
             return None  # the `kubectl` that runs may not be kubectl (general case: issue #64)
         remote = exec_kube_shape(c, shell_vars or {})
         if not remote or exec_leak(remote):
             return None
-        while remote and os.path.basename(remote[0]) in MULTICALL:
+        if remote and os.path.basename(remote[0]) in MULTICALL:
+            # same bare-name / standard-dir rule as the final tool; one wrapper only
+            if remote[0] not in MULTICALL and not POD_BIN.match(remote[0]):
+                return None
             remote = remote[1:]
-        if not remote:
+        if not remote or os.path.basename(remote[0]) in MULTICALL:
             return None
         if remote[0] in ("sh", "bash") or os.path.basename(remote[0]) in shellparse.SHELLS:
             if remote[0] in ("sh", "bash") and len(remote) == 3 and remote[1] == "-c":

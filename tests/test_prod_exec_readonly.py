@@ -4,9 +4,10 @@ An allowed exec is no finding and is logged as `exec-allowed`; everything else
 keeps the `prod-exec` finding (denied once `exec_enforce_from` is past).
 """
 
+import os
 import unittest
 
-from test_guards import PAST, HookCase
+from test_guards import PAST, TODAY, HookCase
 
 K = "kubectl --context gke_x_prodcluster"
 AM = "amtool --alertmanager.url=http://localhost:9093"
@@ -39,6 +40,14 @@ ALLOW = [
     "export PATH=/opt/bin:$PATH; " + K + " -n a exec p -- uptime",
     "timeout 20 " + K + " -n a exec p -- uptime",
     "k --context gke_x_prodcluster -n a exec p -- uptime",
+    # fix round 2: still allowed
+    K + " exec p -- busybox ls",
+    K + " exec p -- /bin/busybox ls",
+    K + " exec p -- ps aux",
+    K + " exec p -- ps -ef",
+    K + " exec p -- ps -eo pid,comm",
+    K + " exec p -- amtool alert query alertname=KubeJobFailed",
+    "P=alertmanager-0; " + K + " exec $P -- ls",
 ]
 
 DENY = [
@@ -232,6 +241,44 @@ DENY = [
     K + " exec p -- ls -Z",
     K + " exec p -- wc --files0-from=f",
     K + " exec p -- df --unknown",
+    # review round 2 (fix round 2): whole-line gate
+    "shopt -s expand_aliases\nalias other=true kubectl='echo'\n" + K + " exec p -- ls",
+    "shopt -s expand_aliases\nalias 'k=echo'\nk --context gke_x_prodcluster exec p -- ls",
+    "shopt -s expand_aliases\nalias -- kubectl='kubectl -i'\n" + K + " exec p -- ls",
+    "shopt -s expand_aliases\nalias -- k='kubectl -i'\nk --context gke_x_prodcluster exec p -- ls",
+    "hash -p /tmp/evil kubectl; " + K + " exec p -- ls",
+    "U='http://localhost:9093/api/v2/silence/abc|-XDELETE'; IFS='|'; " + K
+    + " -n monitoring exec alertmanager-0 -- curl -s $U",
+    "U='http://localhost:9093/api/v2/silences|--post-file=/tmp/s.json'; IFS='|'; " + K
+    + " -n monitoring exec alertmanager-0 -- wget -qO- $U",
+    "Q='select 1%-o/tmp/x'; IFS=%; " + K + " exec db-0 -- psql -c $Q",
+    "P=pod:--:rm:-rf:/data; IFS=:; " + K + " exec $P -- ls",
+    "export IFS=:; " + K + " exec p -- ls",
+    "P[0]='pod -- id'; " + K + " exec $P -- ls",
+    "P[0]='pod -- rm'; " + K + " exec $P -- ls",
+    "P+=' -- rm'; " + K + " exec $P -- ls",
+    "P=(a b); " + K + " exec $P -- ls",
+    "builtin command kubectl --context gke_x_prodcluster exec p -- ls",
+    "command kubectl --context gke_x_prodcluster exec p -- ls",
+    "set -o posix; " + K + " exec p -- ls",
+    "BASH_ENV=/tmp/x " + K + " exec p -- ls",
+    "U='http://localhost:9093/x -XDELETE'; " + K + " exec p -- curl -s $U",
+    "Q='select 1 -o/tmp/x'; " + K + " exec p -- psql -c $Q",
+    "A='alert query'; " + K + " exec p -- amtool $A",
+    "P='pod -- rm'; " + K + " exec $P -- ls",
+    K + " exec p -- bash -c 'ls # \"\nls | grep {pattern,fixture.txt}'",
+    K + " exec p -- sh -c 'ls # comment'",
+    # multicall wrappers
+    K + " exec p -- ./busybox ls",
+    K + " exec p -- /tmp/toybox ls",
+    K + " exec p -- busybox busybox ls",
+    # ps option allow-list
+    K + " exec p -- ps -xyzunknown",
+    K + " exec p -- ps -oenviron",
+    K + " exec p -- ps -eoenviron",
+    # amtool matcher grammar
+    K + " exec p -- amtool alert query arbitrary",
+    K + " exec p -- amtool silence query abc-123",
     # two execs: one bad one poisons the line
     K + " exec pod -- ls && " + K + " exec pod -- amtool silence add x",
 ]
@@ -283,6 +330,14 @@ class ProdExecReadOnly(HookCase):
         self.assertEqual(self.observed()[-1]["would"], "deny")
         self.assertIsNone(self.bash(K + " exec p -- amtool silence query"))
         self.assertEqual(self.observed()[-1]["kind"], "exec-allowed")
+
+    def test_anchored_exec_still_passes(self):
+        day = TODAY.isoformat()
+        with open(os.path.join(self.inbox, day + ".md"), "w") as f:
+            f.write("- approved: now #restart\n")
+        cmd = "PROD_WRITE_OK=inbox/%s.md#restart " % day + K + " exec p -- amtool silence add x"
+        self.assertIsNone(self.bash(cmd))
+        self.assertIsNotNone(self.bash(K + " exec p -- amtool silence add x"))
 
     def test_dry_run_and_non_prod_unchanged(self):
         cmd = K + " exec p -- amtool silence add x"
