@@ -255,6 +255,13 @@ def check_segment(argv, cwd):
     return None
 
 
+UNPARSABLE_PIPED_MSG = (
+    "Text piped to a shell (`echo '...' | sh`) has quoting this guard cannot "
+    "parse, so it cannot tell what that shell would run. Write the commands "
+    "out directly instead of piping them to a shell."
+)
+
+
 def evaluate(command, cwd):
     """The strongest verdict over every simple command: deny beats ask."""
     cwd = cwd or os.getcwd()
@@ -264,10 +271,14 @@ def evaluate(command, cwd):
     if shellparse is None:
         return None
     try:
-        cmds = shellparse.all_commands(command)
+        cmds, unparsable = shellparse.all_commands_partial(command)
     except ValueError:
         return None
     verdicts = []
+    if unparsable:
+        # Fail closed for the piped-to-shell text alone: the commands parsed
+        # from the rest of the line are still judged below.
+        verdicts.append(("deny", UNPARSABLE_PIPED_MSG))
     for c in cmds:
         if not c.argv:
             continue
