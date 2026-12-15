@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Wake the agent that waits for a person's PR merge. One run = one tick; no daemon.
+
+Run it every 2 minutes from launchd (templates/launchd/com.innogando.merge-watch.plist.example).
+It reads the `MERGE-ASK` lines agents wrote into ~/.claude/inbox/*.md (bin/merge-ask):
+
+    MERGE-ASK pr=<url> thread=<id|none> [fallback=<id>] state=open after="<next step>" asked=<UTC ISO minutes>
+
+and for each line with state=open asks `gh pr view`. When the PR is merged or closed it
+(a) rewrites only that line in place (state=merged sha=.. by=.. at=.. woke=pending), then
+(b) wakes the thread with `t3 thread send`, falling back to `fallback`, and finally marks
+woke=sent|fallback|dead|none|failed. Nobody reachable: a line under
+"## Merged, nobody waiting" in today's inbox. Lines older than merge_watch.lookback_days
+become state=expired.
+
+It never merges, comments or writes anywhere but the inbox line, ~/.claude/merge-watch.log,
+~/.claude/merge-watch/state.json and the T3 send. An error leaves the inbox as it was.
+Config: "merge_watch" in ~/.claude/agent-framework.local.json
+(lookback_days, max_wake_attempts, t3_cli, gh_token_cmd). Test overrides, honoured only
+inside ~/.claude or a temp dir: MERGE_WATCH_INBOX, MERGE_WATCH_STATE, MERGE_WATCH_GH, MERGE_WATCH_T3.
+"""
+import datetime
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+KV = re.compile(r'(\w+)=("[^"]*"|\S+)')
+LINE = re.compile(r'^(\s*)MERGE-ASK\s+(.*)$')
+PR_URL = re.compile(r'^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+$')
+DEFAULTS = {"lookback_days": 14, "max_wake_attempts": 5, "t3_cli": "~/.t3/bin/t3"}
+HEADING_NOBODY = "Merged, nobody waiting"
+HEADING_WATCHER = "Merge watcher"
+GH_FAILS_BEFORE_NOTE = 10
+CMD_TIMEOUT = 60
+
+
+def load_hook():
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(os.path.dirname(here), "hooks", "cleanup.py")
+    spec = importlib.util.spec_from_file_location("agent_framework_cleanup", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+C = load_hook()
+
+
+# ------------------------------------------------------------------------ paths
+
+def claude_home():
+    return os.environ.get("CLAUDE_HOME") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def _inside(path, roots):
+    rp = os.path.realpath(path)
+    return any(rp == r or rp.startswith(r + os.sep) for r in roots)
+
+
+def override(name, default):
+    """An env override is honoured only inside ~/.claude or a temp dir."""
+    v = os.environ.get(name)
+    if not v:
+        return default
+    v = os.path.expanduser(v)
+    roots = {os.path.realpath(p) for p in (claude_home(), tempfile.gettempdir(), "/tmp", "/private/tmp")}
+    if _inside(v, roots):
+        return v
+    log("ignored %s=%s (outside ~/.claude and temp dirs)" % (name, v))
+    return default
+
+
+def inbox_dir():
+    return override("MERGE_WATCH_INBOX", os.path.join(claude_home(), "inbox"))
+
+
+def state_path():
+    return override("MERGE_WATCH_STATE", os.path.join(claude_home(), "merge-watch", "state.json"))
+
+
+def log_path():
+    return os.path.join(claude_home(), "merge-watch.log")
+
+
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso_min(dt):
+    return dt.strftime("%Y-%m-%dT%H:%MZ")
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(log_path()), exist_ok=True)
+        with open(log_path(), "a") as f:
+            f.write("%s %s\n" % (now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), msg.replace("\n", " ")))
+    except OSError:
+        pass
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(os.path.join(claude_home(), "agent-framework.local.json")) as f:
+            raw = json.load(f).get("merge_watch") or {}
+        if isinstance(raw, dict):
+            cfg.update(raw)
+    except (OSError, ValueError, AttributeError):
+        pass
+    for k in ("lookback_days", "max_wake_attempts"):
+        try:
+            cfg[k] = max(1, int(cfg[k]))
+        except (TypeError, ValueError):
+            cfg[k] = DEFAULTS[k]
+    return cfg
+
+
+# ----------------------------------------------------------------- line format
+
+def parse(line):
+    """-> (indent, [(key, value)...]) for a MERGE-ASK line, else None."""
+    m = LINE.match(line.rstrip("\n"))
+    if not m:
+        return None
+    pairs = [(k, v[1:-1] if v.startswith('"') else v) for k, v in KV.findall(m.group(2))]
+    d = dict(pairs)
+    if not PR_URL.match(d.get("pr", "")):
+        return None
+    return m.group(1), pairs
+
+
+def fmt_value(v):
+    v = str(v).replace('"', "'").replace("\n", " ")
+    return '"%s"' % v if (not v or re.search(r"\s", v)) else v
+
+
+def fmt(indent, pairs):
+    return indent + "MERGE-ASK " + " ".join("%s=%s" % (k, fmt_value(v)) for k, v in pairs)
+
+
+def update(pairs, **new):
+    """Replace state/sha/by/at/woke right after state, keep every other pair in order."""
+    order = ["state", "sha", "by", "at", "woke"]
+    out, placed = [], False
+    for k, v in pairs:
+        if k in order:
+            if k == "state":
+                out += [(o, new[o]) for o in order if o in new]
+                placed = True
+            continue
+        out.append((k, v))
+    if not placed:
+        out += [(o, new[o]) for o in order if o in new]
+    return out
+
+
+# ------------------------------------------------------------------- inbox I/O
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def replace_line(path, old, new):
+    """Replace one exact line in place under flock (the lock bin/merge-ask and
+    inbox_append take). In place, not temp+rename: an appender waiting on the lock
+    already holds the old inode, and a rename would drop its line. The new content is
+    written over the old from offset 0, then truncated. False when the line is gone
+    (an agent edited it), which leaves the file untouched."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    with os.fdopen(fd, "r+b") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            data = f.read().decode("utf-8")
+            lines = data.split("\n")
+            for i, l in enumerate(lines):
+                if l == old:
+                    lines[i] = new
+                    break
+            else:
+                return False
+            out = "\n".join(lines).encode("utf-8")
+            f.seek(0)
+            f.write(out)
+            f.truncate(len(out))
+            f.flush()
+            os.fsync(f.fileno())
+            return True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def inbox_append(heading, lines):
+    C.INBOX = inbox_dir()
+    C.inbox_append(heading, lines)
+
+
+def date_of(name, path):
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", name)
+    try:
+        if m:
+            return datetime.date.fromisoformat(m.group(1))
+        return datetime.date.fromtimestamp(os.path.getmtime(path))
+    except (ValueError, OSError):
+        return None
+
+
+def scan(cfg, today):
+    """Every MERGE-ASK line in the recent inbox files: [{path, raw, indent, pairs}]."""
+    d = inbox_dir()
+    cutoff = today - datetime.timedelta(days=cfg["lookback_days"] + 7)
+    out = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(d, name)
+        if not name.endswith(".md") or not os.path.isfile(path):
+            continue
+        fd = date_of(name, path)
+        if fd is None or fd < cutoff:
+            continue
+        for raw in read_text(path).split("\n"):
+            p = parse(raw)
+            if p:
+                out.append({"path": path, "raw": raw, "indent": p[0], "pairs": p[1], "file_date": fd})
+    return out
+
+
+# ------------------------------------------------------------------- commands
+
+def run(argv, env=None):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=CMD_TIMEOUT, env=env)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, "", str(e)
+
+
+def gh_cmd():
+    return override("MERGE_WATCH_GH", "gh")
+
+
+def t3_cmd(cfg):
+    p = override("MERGE_WATCH_T3", os.path.expanduser(str(cfg.get("t3_cli") or DEFAULTS["t3_cli"])))
+    return p if os.path.exists(p) else "t3"
+
+
+def gh_env(cfg):
+    env = dict(os.environ)
+    cmd = cfg.get("gh_token_cmd")
+    if cmd:
+        rc, out, _ = run(shlex.split(str(cmd)))
+        if rc == 0 and out.strip():
+            env["GH_TOKEN"] = out.strip()
+        else:
+            log("gh_token_cmd failed (rc=%s)" % rc)
+    return env
+
+
+def pr_info(url, cfg, env):
+    """-> dict(state, sha, by, at) or None when gh failed."""
+    rc, out, err = run([gh_cmd(), "pr", "view", url, "--json", "state,mergedAt,closedAt,mergedBy,mergeCommit,baseRefName"], env)
+    if rc != 0:
+        log("gh pr view %s failed rc=%d: %s" % (url, rc, err.strip()[:200]))
+        return None
+    try:
+        j = json.loads(out)
+        st = str(j.get("state") or "").upper()
+    except (ValueError, AttributeError):
+        log("gh pr view %s: unreadable output" % url)
+        return None
+    at = (j.get("mergedAt") if st == "MERGED" else j.get("closedAt")) or ""
+    return {"state": st, "sha": ((j.get("mergeCommit") or {}).get("oid") or "unknown"),
+            "by": ((j.get("mergedBy") or {}).get("login") or "unknown"), "at": at[:16] + ("Z" if at else "")}
+
+
+def thread_status(t3, tid):
+    """alive | dead (gone or archived) | error (server down, anything else: retry)."""
+    rc, out, err = run([t3, "thread", "show", "--json", "--messages", "1", tid])
+    if rc != 0:
+        return "dead" if "no longer available" in (out + err).lower() else "error"
+    try:
+        if (json.loads(out).get("thread") or {}).get("archived"):
+            return "dead"
+    except (ValueError, AttributeError):
+        return "error"
+    return "alive"
+
+
+def message(kind, e, pairs):
+    d = dict(pairs)
+    after = d.get("after") or "none recorded"
+    if kind == "merged":
+        return ('[merge-watch] PR %s was MERGED at %s by %s (sha %s). Your inbox line is marked. '
+                'Next step you recorded: "%s". Check the PR and the inbox line first; if you already '
+                'handled this, ignore it. Do not ask Álvaro to confirm.' % (d["pr"], e["at"], e["by"], e["sha"], after))
+    return ('[merge-watch] PR %s was CLOSED without merging at %s. Your inbox line is marked state=closed. '
+            'Check the PR and decide the next step; the merge step you recorded ("%s") no longer applies. '
+            'Do not ask Álvaro to confirm.' % (d["pr"], e["at"], after))
+
+
+# ------------------------------------------------------------------------ state
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            s = json.load(f)
+        if isinstance(s, dict):
+            return s
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_state(path, st):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".state-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------------------- tick
+
+def rewrite(entry, **new):
+    pairs = update(entry["pairs"], **new)
+    line = fmt(entry["indent"], pairs)
+    if replace_line(entry["path"], entry["raw"], line):
+        entry["raw"], entry["pairs"] = line, pairs
+        return True
+    log("line changed under us in %s, left alone for the next tick" % entry["path"])
+    return False
+
+
+def tick(cfg=None, today=None):
+    cfg = cfg or load_config()
+    today = today or datetime.date.today()
+    entries = scan(cfg, today)
+    if not entries:
+        return
+    sp = state_path()
+    st = load_state(sp)
+    st.setdefault("attempts", {})
+    st.setdefault("sent", {})
+    cutoff = now_utc() - datetime.timedelta(days=cfg["lookback_days"])
+
+    # expire old open asks
+    for e in entries:
+        d = dict(e["pairs"])
+        if d.get("state") != "open":
+            continue
+        try:
+            asked = datetime.datetime.strptime(d["asked"], "%Y-%m-%dT%H:%MZ").replace(tzinfo=datetime.timezone.utc)
+        except (KeyError, ValueError):
+            asked = datetime.datetime.combine(e["file_date"], datetime.time(), datetime.timezone.utc)
+        if asked < cutoff:
+            rewrite(e, state="expired")
+            log("expired %s" % d["pr"])
+
+    # resolve open asks: one gh call per distinct PR
+    env = None
+    info, gh_ok, gh_bad = {}, 0, 0
+    for e in entries:
+        d = dict(e["pairs"])
+        if d.get("state") != "open":
+            continue
+        url = d["pr"]
+        if url not in info:
+            env = env or gh_env(cfg)
+            info[url] = pr_info(url, cfg, env)
+            gh_ok, gh_bad = gh_ok + (info[url] is not None), gh_bad + (info[url] is None)
+        r = info[url]
+        if not r or r["state"] not in ("MERGED", "CLOSED"):
+            continue
+        if r["state"] == "MERGED":
+            rewrite(e, state="merged", sha=r["sha"], by=r["by"], at=r["at"], woke="pending")
+        else:
+            rewrite(e, state="closed", at=r["at"], woke="pending")
+        e["info"] = r
+        log("%s %s sha=%s" % (url, r["state"].lower(), r["sha"]))
+    if gh_ok:
+        st["gh_fails"], st["gh_noted"] = 0, False
+    elif gh_bad:
+        st["gh_fails"] = st.get("gh_fails", 0) + 1
+        if st["gh_fails"] >= GH_FAILS_BEFORE_NOTE and not st.get("gh_noted"):
+            inbox_append(HEADING_WATCHER, ["- merge-watch: `gh` failed %d ticks in a row (auth or network); "
+                                           "PR merges are not being detected. See ~/.claude/merge-watch.log." % st["gh_fails"]])
+            st["gh_noted"] = True
+
+    # wake: every line that is merged/closed with woke=pending (this tick's and earlier retries)
+    t3 = None
+    for e in entries:
+        d = dict(e["pairs"])
+        if d.get("woke") != "pending" or d.get("state") not in ("merged", "closed"):
+            continue
+        t3 = t3 or t3_cmd(cfg)
+        wake(e, d, st, cfg, t3, sp)
+    save_state(sp, st)
+
+
+def wake(e, d, st, cfg, t3, sp=None):
+    sp = sp or state_path()
+    key = d["pr"] + "|" + d.get("thread", "none")
+    kind = d["state"]
+    info = {"at": d.get("at", ""), "by": d.get("by", "unknown"), "sha": d.get("sha", "unknown")}
+    if key in st["sent"]:  # sent, then died before the line was marked
+        if rewrite(e, **_keep(d, woke=st["sent"][key])):
+            st["sent"].pop(key, None)
+            st["attempts"].pop(key, None)
+        return
+    targets = [("sent", d[k]) for k in ("thread",) if d.get(k) not in (None, "", "none")]
+    targets += [("fallback", d["fallback"])] if d.get("fallback") not in (None, "", "none") else []
+    errored, woke = False, None
+    for label, tid in targets:
+        s = thread_status(t3, tid)
+        if s == "dead":
+            continue
+        if s == "error":
+            errored = True
+            break
+        rc, out, err = run([t3, "thread", "send", tid, message(kind, info, e["pairs"])])
+        if rc == 0:
+            woke = label
+            break
+        log("t3 thread send %s failed rc=%d: %s" % (tid[:60], rc, err.strip()[:200]))
+        errored = True
+        break
+    if woke:
+        st["sent"][key] = woke
+        save_state(sp, st)  # persist before the line rewrite: a crash must not re-send
+        if rewrite(e, **_keep(d, woke=woke)):
+            st["sent"].pop(key, None)
+            st["attempts"].pop(key, None)
+        return
+    if errored:
+        n = st["attempts"].get(key, 0) + 1
+        st["attempts"][key] = n
+        save_state(sp, st)
+        if n < cfg["max_wake_attempts"]:
+            log("wake %s failed (attempt %d/%d), will retry" % (d["pr"], n, cfg["max_wake_attempts"]))
+            return
+        final = "failed"
+    else:
+        final = "dead" if targets else "none"
+    if rewrite(e, **_keep(d, woke=final)):
+        st["attempts"].pop(key, None)
+        what = "merged %s at %s" % (info["sha"], info["at"]) if kind == "merged" else "closed without merging at %s" % info["at"]
+        inbox_append(HEADING_NOBODY, ["- PR %s %s; after: %s (woke=%s)" % (d["pr"], what, d.get("after", "none recorded"), final)])
+
+
+def _keep(d, **new):
+    out = {"state": d["state"], "woke": new["woke"]}
+    for k in ("sha", "by", "at"):
+        if d.get(k) is not None:
+            out[k] = d[k]
+    return out
+
+
+def main():
+    try:
+        lock_path = os.path.join(claude_home(), "merge-watch.lock")
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        with open(lock_path, "a") as lf:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            tick()
+    except Exception as e:  # fail-safe: never leave the inbox half-written, never crash launchd
+        log("error: %s: %s" % (type(e).__name__, e))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

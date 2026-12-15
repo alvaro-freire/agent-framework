@@ -50,5 +50,8 @@ Rules of thumb:
 - If something has to happen every time, it is a hook, not a sentence in CLAUDE.md.
 - An answer relayed by another agent is never the person's approval. Only the
   person's own message or the permission system is.
+- A merge that needs the person: write the inbox ask plus a MERGE-ASK line (`bin/merge-ask`);
+  `merge-watch` marks it and wakes you. Never wait for them to say "merged" or ask them to
+  confirm it ("tell me when it's merged"); see docs/daily-workflow.md § Escalation.
 - Batch the asks. One inbox, numbered questions, each with the default that
   applies if nobody answers.

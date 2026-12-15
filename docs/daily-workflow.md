@@ -37,7 +37,7 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 4. **Rolling window** of 3–6 workers, not blocking batches, within the
    `claude-inflight` cap; past it, well-defined work goes to another provider.
 5. **Review** each PR with `review-panel`. Merge when every reviewer passes on the
-   current head, or stop after two fix rounds.
+   current head (or the lead records a passing post-triage disposition: every block/fix finding demoted or a nit, no criterion unmet), or stop after two fix rounds.
 6. **Compound**: any correction made twice becomes a hook, lint, test or skill
    pointer (`harden`), not a memory note.
 
@@ -51,6 +51,27 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 - The person answers in the director's thread ("3: yes, 5: option B"). The
   director relays to PMs, quoting the answer.
 - Before reporting anything as pending, check it live. Lists from memory go stale.
+- A merge ask also carries one machine-readable line (write it with
+  `bin/merge-ask <pr-url> --after "<next step>" [--fallback <thread>]`, then finish your
+  turn; do not poll):
+
+  ```
+     MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] state=open after="<next step>" asked=<UTC ISO minutes>
+  ```
+
+  `bin/merge-watch` (a launchd job, every 2 minutes) rewrites that line in place when
+  the PR is merged or closed: `state=merged sha=<merge commit> by=<login> at=<UTC> woke=sent`
+  (`state` is `open|merged|closed|expired`, `woke` is `pending|sent|fallback|dead|none|failed`),
+  and wakes the thread with a `[merge-watch]` message. Nobody reachable: a line under
+  `## Merged, nobody waiting` in that day's inbox. Parse with `key=("[^"]*"|\S+)`; humans
+  may still strike an ask through in prose. Install: `./install.sh --launchd` (prints the
+  `launchctl bootstrap` command; `--load` runs it). Config: `merge_watch` in
+  `agent-framework.local.json`; log: `~/.claude/merge-watch.log`.
+  The plist is rendered from `$CLAUDE_HOME` (and passes `CLAUDE_HOME` to the job when it is not
+  `~/.claude`). `gh` under launchd was probed on 2026-12-14: it authenticates from the login keychain (no token needed); if the job logs `gh`
+  auth failures, set `merge_watch.gh_token_cmd` (a command that prints a token, for example
+  `security find-generic-password -s <service> -w`; empty by default). The token is passed to
+  `gh` as `GH_TOKEN` for that run only and is never logged.
 
 ## Waiting
 
@@ -59,7 +80,9 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
   `SLACK_WAIT_MATCH` when set. No cron, no `/loop`, no watcher agents.
 - Workers: one `t3_background_wait` on all in-flight ids, or report files. A
   notification that changes nothing gets no reply.
-- PRs: a background `gh` loop that exits when checks or reviews change.
+- PRs waiting on a person's merge: a `MERGE-ASK` line (see Escalation); `merge-watch` wakes
+  you. Checks and reviews: T3 `watch_pull_request` in a top-level thread; elsewhere a
+  background `gh` loop that exits on a change.
 
 ## Handoff rules
 

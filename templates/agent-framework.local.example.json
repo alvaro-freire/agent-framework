@@ -1,6 +1,7 @@
 {
   "internal_repos": ["example-internal-tool", "example-docs-site"],
   "slack_wait": { "keychain_service": "slack-wait-token" },
+  "merge_watch": { "lookback_days": 14, "max_wake_attempts": 5, "t3_cli": "~/.t3/bin/t3", "gh_token_cmd": "" },
   "limits": {
     "context_k": { "director": 150, "default": 200 },
     "context_repeat_k": 50,
@@ -28,6 +29,11 @@
       "max_blocks": 2,
       "pr_cache_s": 300
     },
-    "effort_guard": { "enforce_from": "2026-12-06" }
+    "effort_guard": { "enforce_from": "2026-12-06" },
+    "ask_guard": {
+      "enforce_from": "2026-12-21",
+      "max_blocks": 2,
+      "on_flag": "block"
+    }
   }
 }

@@ -20,6 +20,11 @@ You never run scouts, reviewers or implementers, `gh pr merge` or any other gh w
 `git push`, `kubectl` or `curl`. Live status comes from the PM (a status line or a report path), not from you polling `gh`.
 "Merge yourself" from the person means an agent merges without asking: the PM does it (internal repos, CLAUDE.md
 § Autonomy). Relay the instruction to the PM. The `director-guard` hook logs every direct-work call it sees.
+When a PM reports a PR waiting for the person's merge (client-facing repo, or an admin-bypass case), the PM (never you:
+the director runs no `~/.claude/bin` script except `slack-wait.sh`) writes the MERGE-ASK line with
+`~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <your $T3CODE_THREAD_ID>`. Put your own
+`$T3CODE_THREAD_ID` in the PM brief for that. The `merge-watch` job is the guarantee. Never write "tell me when it's merged" or ask the person to say "merged". The `ask-guard` Stop
+hook flags that phrase and yes/no permission questions on Do-tier work.
 
 Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
 `limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context. Pick each PM's model yourself.
@@ -33,6 +38,7 @@ default, and the hook denies it). Never put the keyword that maximises reasoning
 A provider at its limit is never waited out: switch at once to the next model in the routing table
 (model-routing § Rules, Effort and Provider at its limit); the PM adds the switch to the inbox's "Limits hit" section.
 Wait on all in-flight PMs with one `t3_background_wait` (list of ids), or have them write to a report file.
+A `[merge-watch]` message is a normal wake: read its inbox line, then act on its `after`; ignore it if already handled.
 Never reply "Waiting." to a notification that changes nothing; end the turn silently.
 When a choice turns out wrong (model, chunk size, brief), correct it and save the lesson to memory.
 Finish with a check of the whole result against the spec, from the PMs' verdicts.
@@ -53,8 +59,13 @@ that line as direct work). Put these lines in it:
 - Investigation and implementation are two different agents. The investigator writes the issue (problem,
   evidence, done-when) and stops. A new agent with fresh context implements from the issue alone; never ask the
   investigator to "now fix it". If the implementer can't work from the issue alone, fix the issue first.
-- Review each PR separately with the `review-panel` skill: one reviewer by default, a panel on risky PRs. A new
+- Review each PR separately with the `review-panel` skill. Classify each PR SMALL or RISKY and record the rule that
+  fired in one line (for example `RISKY: (b) hooks/`): one reviewer on SMALL, two on RISKY. Reviewer 1 (or the single reviewer) is never
+  the author's vendor; the adversarial reviewer 2 may be, with a fresh context. Docs, skill text and schemas with no runtime enforcement are SMALL. Routing is in `review-panel` and `docs/model-routing.md`. A new
   commit voids the verdicts. After two fix rounds, stop and escalate. The PM merges when the tiers allow.
+- A merge that needs the person: write the ask with `~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <director thread id>`
+  (the director's `$T3CODE_THREAD_ID`, which you put in this brief; the PM's own thread is recorded by default),
+  then finish; do not wait or poll. The same line goes in every worker brief.
 - Effort `medium` for every worker; Claude workers need no `effort` on `Agent`, `delegate_task` does.
 - Before it reports, the PM removes what it created (worktrees, clones, containers, servers); the cleanup hook
   will block otherwise. The same line goes in every worker brief. The PM answers with a verdict and the report path.

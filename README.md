@@ -11,8 +11,8 @@ keep improving, not a product. Take what is useful.
    trigger, not the workflow.
 2. **The director doesn't do the work.** It gets every session to completion or
    escalates, keeps its context light, and replaces a PM whose context has bloated.
-3. **Reviews are checkable.** One reviewer per PR; on risky PRs a panel
-   (spec / correctness / correctness on a second vendor); a fixed JSON verdict with evidence
+3. **Reviews are checkable.** Reviewer 1 (or the single reviewer) is never the author vendor (the adversarial second reviewer may be, with a fresh context); one
+   reviewer on SMALL PRs, two on RISKY ones (see `docs/model-routing.md`); a fixed JSON verdict with evidence
    per acceptance criterion; a new commit voids verdicts; at most two fix rounds.
 4. **Trust by tiers, not approvals.** Never (hook-blocked) / Ask (one batched
    inbox with defaults) / Do and log (action log, daily digest, spend cap) / Do
@@ -27,8 +27,9 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 |---|---|
 | `skills/direct` | `/direct <goal>`: this session directs, it doesn't do |
 | `skills/resume-project` | `/resume-project <name>`: resume a long-running project as its director |
-| `skills/review-panel` | one or three read-only reviewers, JSON verdicts, one triaged list |
+| `skills/review-panel` | one or two read-only reviewers, JSON verdicts, one triaged list |
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
+| `skills/slack-context` | read a Slack message + thread from a link or a name, then continue the task with it |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
 | `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push (also through MCP file tools), merges outside internal repos; denies `git add -A`, `--admin` on `gh pr merge`/`gh api`, `gh alias set/import`, API merges and PR-merge MCP tools |
 | `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, and commands that print secrets or tokens |
@@ -41,12 +42,37 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
 | `hooks/limits.py` | tells a session past its context limit (150k directors, 200k others) to refresh its handoff and keep working, and after a compaction to re-read it; marks live Claude runs; writes usage-limit deaths to the inbox under "Limits hit". Never blocks |
 | `hooks/effort-guard.py` | PreToolUse on `Agent` and `delegate_task`: denies the top effort level or `high`/`xhigh`/`max` effort (also the keyword in a brief, and an unset effort on a Claude `delegate_task`) without an `Effort: high because <reason>` line in the brief; logs every grant. Observe-only until its date |
+| `hooks/ask-guard.py` | Stop: flags a final message that asks yes/no permission for Do / Do and log work (merge in an internal repo, launch an agent, push, publish a draft, "¿sigo?") or says "tell me when it's merged"; observe first, then block or write to the inbox |
 | `agents/` | pinned subagent definitions: `reviewer` (top, read-only), `implementer` (normal), `scout` (small, read-only) |
+| `bin/merge-ask` | writes the `MERGE-ASK` line for a PR that waits on a person's merge (`merge-ask <pr-url> --after "<next step>"`; thread defaults to `$T3CODE_THREAD_ID`) |
+| `bin/merge-watch` | launchd job: marks `MERGE-ASK` lines when their PR is merged or closed and wakes the waiting thread |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread (`SLACK_WAIT_FROM`, `SLACK_WAIT_MATCH` narrow it) |
 | `bin/claude-inflight` | counts live Claude runs against the cap; exits 1 when full |
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
 | `policies/review-verdict.schema.json` | the reviewer output contract |
 | `templates/` | examples of the private `*.local.*` files and a `CLAUDE.md` snippet |
+
+## Merge watcher
+
+A merge that needs a person gets a machine-readable line in the day's inbox, written with
+`bin/merge-ask <pr-url> --after "<next step>" [--fallback <thread>]`; then the agent finishes its turn
+(no polling, never "tell me when it's merged"):
+
+```
+MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] state=open after="<next step>" asked=<UTC ISO minutes>
+```
+
+`bin/merge-watch` (a launchd job, every 2 minutes) rewrites that line in place when the PR is merged or
+closed: `state=merged sha=<merge commit> by=<login> at=<UTC> woke=sent` (`state` is
+`open|merged|closed|expired`, `woke` is `pending|sent|fallback|dead|none|failed`) and wakes the thread with a
+`[merge-watch]` message. If nobody is reachable it writes a line under `## Merged, nobody waiting`; a
+resumed director reads that first. Parse lines with `key=("[^"]*"|\S+)`.
+
+- Config: `merge_watch` in `agent-framework.local.json` (`lookback_days`, `max_wake_attempts`, `t3_cli`,
+  `gh_token_cmd` as a fallback when `gh` cannot find its token under launchd).
+- Install: `./install.sh --launchd` renders the plist and prints the `launchctl bootstrap` command;
+  `--load` runs it.
+- Log: `~/.claude/merge-watch.log`. State: `~/.claude/merge-watch/state.json`.
 
 ## Install
 
@@ -335,6 +361,29 @@ Check a hook by feeding it the JSON Claude Code would send:
 ```bash
 echo '{"tool_name":"Bash","tool_input":{"command":"git add -A"},"cwd":"'"$PWD"'"}' \
   | python3 hooks/guard-git.py
+```
+
+`ask-guard.py` is one more Stop entry (next to `cleanup.py`). It reads the last assistant turn and flags
+a message that ENDS with a yes/no permission question about work the autonomy policy allows ("¿La
+mergeo?", "Should I merge it?", "OK to deploy to dev?", "Want me to re-run CI?", "¿Sigo?"), or that asks
+to be told when a PR is merged. Merge questions count only for repos in `internal_repos` (named in the
+message, and nothing else repo-like or product-like is named). Ask-tier or Never-tier context (client-facing repo, prod,
+customers, pay, spend, admin bypass, force-push, secrets), design questions with options, questions
+mid-report, statements of intent and quotes or code blocks are never flagged. Until
+`guards.ask_guard.enforce_from` (default 2026-12-21) it only logs `ask-would-block` (fields `tier`,
+`verb`, `snippet`) to `~/.claude/hook-observe.jsonl`; other events: `ask-tier`, `ask-block`, `ask-inbox`,
+`skip`, `config-warning`. After the date `on_flag: "block"` (default) blocks with a reason (a director
+is told to delegate), at most `max_blocks` (2) times per session and never when `stop_hook_active`;
+`on_flag: "inbox"` appends to `## Asked instead of acted` in `~/.claude/inbox/<date>.md` instead.
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/ask-guard.py\"", "timeout": 10 }] }
+    ]
+  }
+}
 ```
 
 Run the hook tests with `python3 -m unittest discover -s tests -v`.
