@@ -99,7 +99,12 @@ scope; the floor for those is server-side (a ruleset with no admin bypass).
                 valid when that inbox file (7 days at most) has a line with
                 both `#rotate-keys` and `approved:`.
     prod-exec   `kubectl exec` in prod: logged only, until
-                `exec_enforce_from` is set (it has no default).
+                `exec_enforce_from` is set (it has no default). A read-only
+                exec is not a finding: when an allow-list proof (amtool
+                queries, a GET to localhost/*.svc, one read-only psql/mysql
+                statement, fixed inspection tools, or an `sh -c` of those; no
+                -i, no stdin, no interpreters) holds, it is logged as
+                `exec-allowed` instead. `node -e` / `python -c` stay findings.
 
 Wrappers are looked through: timeout, env, nice, sudo, xargs, bash -c, sh -c,
 eval, $(…), backticks, `k` for kubectl (see lib/shellparse.py).
@@ -346,8 +351,12 @@ PROD_HINT = (
     "`approved: <ts> #<id>` and re-run as `PROD_WRITE_OK=inbox/<date>.md#<id> <command>`."
 )
 EXEC_HINT = (
-    "Read-only prod queries go through the read-only wrapper (prod-ro.sh); other "
-    "execs need an approved inbox item: `PROD_WRITE_OK=inbox/<date>.md#<id> kubectl exec …`."
+    "Allowed without an anchor (no -i, no stdin): amtool queries (alert|silence query, config show, "
+    "cluster show), a GET with wget/curl to localhost or *.svc, one read-only psql/mysql statement "
+    "(-c/-e select|with|show|explain), ls/df/du/ps/date/hostname/uname/id/whoami/pwd/uptime/wc, "
+    "or `sh -c` of those. Anything else (node -e, python -c, writes): app-DB reads through the "
+    "read-only wrapper (prod-ro.sh), else an approved inbox item: "
+    "`PROD_WRITE_OK=inbox/<date>.md#<id> kubectl exec …`."
 )
 SELF_HINT = (
     "Never tier: the guards' own state, config, hooks and settings are not "
@@ -1075,6 +1084,7 @@ DOTENV = re.compile(
     r"\.env(\.(?!(?:pem|key|crt|cer|cert|der|p12|pfx|json|jks|p8|asc|gpg)(?:\.|$))[a-z]+(\.local)?)?|[^/]+\.env",
     re.I)
 _EVAL_CWD = "/"
+_EVAL_COMMAND = ""  # the line being judged (exec_value_ok looks for loops in it)
 
 
 def dotenv_file(f):
@@ -1536,6 +1546,568 @@ def exec_leak(remote):
             if not contained(x):
                 return True
     return False
+
+
+# ------------------------------------------------- read-only `kubectl exec` route
+#
+# `exec_read_only(c)` is an allow-list proof, not a filter: it returns a short
+# label only when the kubectl call and every in-pod command match a known
+# read-only form, and None on any doubt (parse error, unknown tool or flag,
+# variable, substitution, redirect, stdin). None keeps the `prod-exec` finding.
+
+EXEC_KUBE_VALUE = {"-n", "--namespace", "-c", "--container", "--context", "--request-timeout",
+                   "--pod-running-timeout"}
+EXEC_PLAIN = re.compile(r"^[\w.:/@-]+$")
+EXEC_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?:#[\w./-]*)?\})$")   # $P, ${P#pod/}
+_CONN_NAME = r"(?:POSTGRES|PG|MYSQL|MARIADB|DB)_?(?:USER|DB|DATABASE|HOST|NAME)"
+CONN_VAR = re.compile(r"^\$(?:%s|\{%s(?::-[\w.-]*)?\})$" % (_CONN_NAME, _CONN_NAME))   # $PGUSER, ${POSTGRES_DB:-app}
+CONN_PLAIN = re.compile(r"^[\w.:-]+$")
+INPUT_REDIRECTS = {"<", "<<", "<<-", "<<<", "<&", "<>"}
+POD_BIN = re.compile(r"^/(?:usr/)?(?:local/)?s?bin/([\w.-]+)$")
+
+
+def opt_parse(args, noval="", val="", nolong=(), vallong=(), digits=False):
+    """(opts, positionals) of an allow-listed option set, else None. `opts` is
+    [(name, value|None)]. Short flags may be clustered (`-At`, `-qO-`); a bare `-`
+    is a positional; `--` and any option not listed fail closed."""
+    opts, pos, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            return None
+        if a.startswith("--"):
+            name, eq, v = a.partition("=")
+            if name in nolong and not eq:
+                opts.append((name, None))
+            elif name in vallong:
+                if not eq:
+                    if i >= len(args):
+                        return None
+                    v = args[i]
+                    i += 1
+                opts.append((name, v))
+            else:
+                return None
+        elif a.startswith("-") and len(a) > 1:
+            if digits and re.fullmatch(r"-\d+", a):
+                opts.append(("-n", a[1:]))
+                continue
+            for k, ch in enumerate(a[1:], 1):
+                if ch in val:
+                    v = a[k + 1:]
+                    if not v:
+                        if i >= len(args):
+                            return None
+                        v = args[i]
+                        i += 1
+                    opts.append(("-" + ch, v))
+                    break
+                if ch not in noval:
+                    return None
+                opts.append(("-" + ch, None))
+        else:
+            pos.append(a)
+    return opts, pos
+
+
+EXEC_SPECIAL_VARS = {"_", "PWD", "OLDPWD", "REPLY", "IFS", "PIPESTATUS", "RANDOM", "LINENO", "SECONDS"}
+EXEC_BINDERS = re.compile(
+    r"\b(?:mapfile|readarray|source|eval|declare|typeset|let|getopts|read)\b|printf\s+-v|(?:^|[\s;&|(])\.\s")
+
+
+def exec_value_ok(v, c, shell_vars):
+    """A kubectl option or target value: plain text, or a lone variable that
+    nothing in the line can have made multi-word (`for`/`read` loops, a
+    variable still holding `$(…)`, an assignment in front of this command)."""
+    if EXEC_PLAIN.match(v):
+        return True
+    if not EXEC_VAR.match(v):
+        return False
+    name = re.match(r"\$\{?(\w+)", v).group(1)
+    if re.search(r"\$\{%s:?=" % re.escape(name), _EVAL_COMMAND):
+        return False  # `: ${P:='pod -- rm'}` rebinds the variable, and an unquoted $P splits
+    if name in EXEC_SPECIAL_VARS or name.startswith("BASH"):
+        return False
+    if name in shell_vars or name in c.assigns:
+        return False  # shellparse expands what it can resolve; what is left is unresolved
+    # A variable nobody in the line binds comes from the caller's environment. Any
+    # builtin that can bind or split one (read, mapfile, printf -v, source, …) fails.
+    return not (EXEC_BINDERS.search(_EVAL_COMMAND) or re.search(
+        r"\bfor\s+%s\b|\bselect\s+%s\b" % ((re.escape(name),) * 2), _EVAL_COMMAND))
+
+
+def exec_kube_shape(c, shell_vars):
+    """The in-pod argv when `c` is `kubectl [opts] exec [opts] <target> -- <remote…>`
+    with only the allowed options, nothing piped or redirected into it, else None."""
+    if c.name != "kubectl" or c.piped_in or "xargs" in c.via:
+        return None
+    if any(op in INPUT_REDIRECTS for op, _fd, _t in c.redirects):
+        return None
+    args = c.argv[1:]
+    if "--" not in args:
+        return None
+    k = args.index("--")
+    head, remote = args[:k], args[k + 1:]
+    pos, i = [], 0
+    while i < len(head):
+        a = head[i]
+        i += 1
+        if a in ("-t", "--tty"):
+            continue  # -i/--stdin and any cluster holding `i` fall through to None
+        if a.startswith("--"):
+            name, eq, v = a.partition("=")
+            if name not in EXEC_KUBE_VALUE:
+                return None
+        elif a.startswith("-") and len(a) > 1 and a[1] in "nc":
+            name, v = "-" + a[1], a[2:]
+            eq = "=" if v else ""
+        elif a.startswith("-") and len(a) > 1:
+            return None
+        else:
+            pos.append(a)
+            continue
+        if not eq:
+            if i >= len(head):
+                return None
+            v = head[i]
+            i += 1
+        if not exec_value_ok(v, c, shell_vars):
+            return None
+    if len(pos) != 2 or pos[0] != "exec" or not exec_value_ok(pos[1], c, shell_vars):
+        return None
+    return remote or None
+
+
+# One read-only statement. Allow-list: it must start like a query and carry no
+# write verb (DB_WRITE) and none of the extras below (DB_WRITE stays as it is).
+RO_SQL_START = re.compile(r"^(select|with|show|explain)\b", re.I)
+PSQL_META_RO = re.compile(r"^\\(?:d[A-Za-z+]{0,3}|l\+?)(?:\s+[\w.\"*?]+)?$")
+RO_SQL_EXTRAS = re.compile(
+    r"\binto\b|\bfor\s+(?:update|share|no\s+key\s+update|key\s+share)\b"
+    r"|\b(?:pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_read_file"
+    r"|pg_read_binary_file|pg_stat_file|pg_ls_\w+|pg_notify|pg_sleep|set_config|nextval|setval"
+    r"|dblink\w*|lo_\w+|copy|do|call|execute|lock|listen|notify|load_file|sleep|benchmark|get_lock"
+    r"|pg_stat_reset\w*|pg_switch_wal|pg_create_\w+|pg_drop_\w+|pg_promote|pg_replication_\w+"
+    r"|pg_advisory\w*|pg_backup\w*|pg_start_backup|pg_stop_backup|pg_wal_replay\w*|pg_import_\w+"
+    r"|pg_logical_\w+|txid_\w+|pg_file_\w+|brin_\w*summarize\w*|gin_clean_pending_list"
+    r"|pg_stat_statements_reset|pg_try_advisory\w*|pg_(?:clear|restore|set)_\w*stats"
+    r"|pg_authid|pg_shadow|pg_user_mappings?|authentication_string|global_priv|slave_master_info"
+    r"|(?:master|replica|slave)_\w*info|pg_subscription|subconninfo|user_mapping_options|srvoptions)\b"
+    r"|\bmysql\b\s*`?\s*\."
+    r"|\bset\s+(?:session\s+|local\s+)?(?:characteristics\s+as\s+)?transaction\s+read\s+write",
+    re.I)
+DB_RO = {
+    "psql": {"noval": "AtqxXwn", "val": "cdhpU",
+             "nolong": {"--no-align", "--tuples-only", "--quiet", "--expanded", "--no-psqlrc", "--no-password"},
+             "vallong": {"--command", "--dbname", "--host", "--port", "--username"},
+             "stmt": {"-c", "--command"}, "var": {"-U", "-d", "-h", "--username", "--dbname", "--host"}},
+    "mysql": {"noval": "NBstrE", "val": "euhPD",
+              "nolong": {"--batch", "--skip-column-names", "--silent", "--table", "--vertical", "--raw"},
+              "vallong": {"--execute", "--user", "--host", "--port", "--database"},
+              "stmt": {"-e", "--execute"}, "var": {"-u", "-h", "-D", "--user", "--host", "--database"}},
+}
+DB_RO["mariadb"] = DB_RO["mysql"]
+
+
+SQL_STRING = re.compile(r"'(?:[^']|'')*'")
+SQL_CALL = re.compile(r'(\.\s*)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z_0-9]*)\s*\(')
+SQL_PAREN_WORDS = {  # keywords that may sit in front of `(`
+    "in", "from", "and", "or", "not", "where", "select", "as", "on", "using", "exists", "any", "all", "some",
+    "over", "by", "values", "union", "intersect", "except", "join", "when", "then", "else", "case", "having",
+    "limit", "offset", "between", "like", "ilike", "is", "distinct", "filter", "group", "order", "lateral",
+    "array", "cast", "with", "partition",
+}
+SQL_PURE = {
+    "count", "sum", "min", "max", "avg", "coalesce", "nullif", "lower", "upper", "length", "now", "date_trunc",
+    "to_char", "extract", "round", "array_agg", "string_agg", "greatest", "least", "pg_size_pretty",
+    "pg_database_size", "pg_relation_size", "pg_total_relation_size", "version", "current_user", "current_date",
+    "date_part", "abs", "substring", "trim", "concat",
+}
+SQL_JSON_READ = re.compile(r"jsonb?_(?:array_length|array_elements|array_elements_text|each|each_text|"
+                           r"extract_path|extract_path_text|object_keys|typeof|pretty|path_query\w*|path_exists)")
+
+
+def sql_calls_ok(t):
+    """Function calls are an allow-list: every `name(` must be a keyword or a known
+    pure function; qualified (`s.f(`) and quoted (`"f"(`) calls never pass."""
+    if "$" in t or "`" in t or re.search(r"\banaly[sz]e\b|^explain\s*\(", t, re.I):
+        return False
+    body = SQL_STRING.sub("''", t).replace("''", "")
+    if "'" in body:
+        return False  # an unbalanced quote
+    for m in SQL_CALL.finditer(body):
+        dot, ident = m.groups()
+        n = ident.lower()
+        if dot or ident.startswith('"') or not (n in SQL_PAREN_WORDS or n in SQL_PURE or SQL_JSON_READ.fullmatch(n)):
+            return False
+    return True
+
+
+def read_only_sql(s):
+    """True for exactly one plain read statement (a query, or a psql \\d / \\l)."""
+    t = s.strip()
+    if t.endswith(";"):
+        t = t[:-1].rstrip()
+    if not t or ";" in t or "--" in t or "/*" in t or "\x00" in t:
+        return False
+    if t.startswith("\\"):
+        return bool(PSQL_META_RO.match(t))
+    if "\\" in t or not RO_SQL_START.match(t):
+        return False
+    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t)) and sql_calls_ok(t)
+
+
+def judge_db(name, words, allow_vars):
+    """psql/mysql/mariadb: one -c/-e read statement and connection options only."""
+    spec = DB_RO[name]
+    args = []
+    for j, (text, quoted) in enumerate(words[1:], 1):
+        if "$" in text:
+            if not (allow_vars and quoted and CONN_VAR.match(text) and words[j - 1][0] in spec["var"]):
+                return None
+            text = "VAR"  # a connection value taken from the pod's own environment
+        args.append(text)
+    r = opt_parse(args, spec["noval"], spec["val"], spec["nolong"], spec["vallong"])
+    if r is None:
+        return None
+    opts, pos = r
+    stmts = [v for o, v in opts if o in spec["stmt"]]
+    if len(stmts) != 1 or not read_only_sql(stmts[0]):
+        return None
+    if any(not CONN_PLAIN.match(v) for o, v in opts if o not in spec["stmt"] and v is not None):
+        return None
+    if any(not re.fullmatch(r"[\w.-]+", p) for p in pos):
+        return None
+    dbs = [v for o, v in opts if o in ("-D", "-d", "--database", "--dbname")] + pos
+    if any(d.lower() == "mysql" for d in dbs):
+        return None  # the `mysql` schema holds the credential tables
+    probe = shellparse.Simple()
+    probe.argv = [name] + args
+    if db_write(probe, "/"):
+        return None
+    return name + " read statement"
+
+
+AM_URL = re.compile(r"^http://(?:localhost|127\.0\.0\.1)(?::\d{1,5})?/?$")
+AM_VERBS = [("alert", "query"), ("silence", "query"), ("config", "show"), ("config", "routes", "show"),
+            ("check-config",), ("cluster", "show")]
+
+
+def judge_amtool(args):
+    r = opt_parse(args, "q", "o",
+                  {"--verbose", "--quiet", "--active", "--expired", "--inhibited", "--silenced", "--unprocessed"},
+                  {"--alertmanager.url", "--output", "--within", "--limit", "--author", "--receiver"})
+    if r is None:
+        return None
+    opts, pos = r
+    for o, v in opts:
+        ok = (AM_URL.match(v) if o == "--alertmanager.url" else
+              v in ("simple", "extended", "json") if o in ("-o", "--output") else
+              re.fullmatch(r"[\w.]+", v) if o == "--within" else
+              re.fullmatch(r"\d+", v) if o == "--limit" else
+              re.fullmatch(r"[\w.@ -]+", v) if o in ("--author", "--receiver") else True)
+        if not ok:
+            return None
+    for verb in AM_VERBS:
+        if tuple(pos[:len(verb)]) == verb:
+            rest = pos[len(verb):]
+            if rest and verb[1:] != ("query",):
+                return None
+            return "amtool " + " ".join(verb)
+    return None
+
+
+HTTP_URL = re.compile(
+    r"^https?://(?:localhost|127\.0\.0\.1|\[::1\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.svc(?:\.cluster\.local)?)"
+    r"(?::\d{1,5})?(?P<rest>[/?#].*)?$", re.I)
+HTTP_DENY_PATH = re.compile(r"/admin|/-/(?:reload|quit)|/shutdown|/_shutdown|/delete|/webhook|/actuator|/debug", re.I)
+
+
+def http_url_ok(u):
+    m = HTTP_URL.match(u)
+    if not m or re.search(r"[\x00-\x20\x7f\\]", u):
+        return False
+    rest = m.group("rest") or ""
+    return "%" not in re.split(r"[?#]", rest, maxsplit=1)[0] and not HTTP_DENY_PATH.search(rest)
+
+
+def judge_http(name, args):
+    """wget/curl: one GET of a local or in-cluster URL, body to stdout."""
+    if name == "wget":
+        r = opt_parse(args, "q", "O", {"--quiet"}, {"--output-document", "--timeout"})
+    else:
+        r = opt_parse(args, "sSf", "oXHm", {"--silent", "--show-error", "--fail"},
+                      {"--output", "--request", "--header", "--max-time", "--connect-timeout"})
+    if r is None:
+        return None
+    opts, pos = r
+    out = None
+    for o, v in opts:
+        if o in ("-O", "--output-document", "-o", "--output"):
+            if v not in ("-", "/dev/null"):
+                return None
+            out = v
+        elif o in ("-X", "--request"):
+            if v != "GET":
+                return None
+        elif o in ("-H", "--header"):
+            if "method" in v.lower() or not re.fullmatch(r"[\w-]+: ?[\w ./;,=*+()-]*", v):
+                return None
+        elif o in ("-m", "--max-time", "--connect-timeout", "--timeout"):
+            if not re.fullmatch(r"\d+", v):
+                return None
+    if name == "curl" and pos and re.search(r"[{}\[\]]", HTTP_URL.sub(lambda m: m.group("rest") or "", pos[0])):
+        return None  # curl globs `{a,b}` and `[1-3]` into several requests
+    if len(pos) != 1 or not http_url_ok(pos[0]) or (name == "wget" and out is None):
+        return None
+    return name + " GET"
+
+
+# Fixed inspection tools: no file contents, no environment, no side effects.
+FIXED_TOOLS = {"ls", "df", "du", "ps", "date", "hostname", "uname", "id", "whoami", "pwd", "uptime", "wc"}
+FIXED_ARG = re.compile(r"^[\w./:=+@%,*?~-]+$")
+
+
+def ps_safe(args):
+    """`ps` with a fixed argument shape. A BSD word with `e` (`ps e`, `ps ax e`,
+    `ps -A e`) prints every process's environment, so a word without a dash may not
+    hold e/E unless it is the value of -o/-p; dash words are plain clusters."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a in ("-o", "-p"):
+            if i >= len(args) or not re.fullmatch(r"[\w,=%]+", args[i]) or "environ" in args[i]:
+                return False
+            i += 1
+        elif a.startswith("-"):
+            if not re.fullmatch(r"-[A-Za-z]+", a):
+                return False
+        elif not re.fullmatch(r"[A-Za-df-z]+", a):
+            return False
+    return True
+
+
+# Per tool: clustered short flags, short flags with a numeric value, long flags
+# (bare, or `=<digits>` for those in the last set). Anything else is a finding.
+FIXED_OPTS = {
+    "ls": ("lahAd1trSFisknRLq", "", {"--all", "--almost-all", "--human-readable", "--recursive", "--reverse",
+                                     "--size", "--classify", "--directory", "--inode"}, ()),
+    "df": ("hkmPTiaHl", "", {"--human-readable", "--local", "--print-type", "--inodes", "--all"}, ()),
+    "du": ("hskmcaxL", "d", {"--human-readable", "--summarize", "--total", "--all", "--one-file-system"},
+           ("--max-depth",)),
+    "uname": ("asnrvmopi", "", {"--all", "--kernel-name", "--nodename", "--kernel-release", "--machine"}, ()),
+    "id": ("ugGnr", "", {"--user", "--group", "--groups", "--name", "--real"}, ()),
+    "pwd": ("LP", "", set(), ()),
+    "uptime": ("ps", "", {"--pretty", "--since"}, ()),
+    "wc": ("lwcmL", "", {"--lines", "--words", "--bytes", "--chars"}, ()),
+    "whoami": ("", "", set(), ()),
+}
+
+
+def fixed_opts_ok(name, args):
+    spec = FIXED_OPTS.get(name)
+    if spec is None:
+        return True
+    short, numval, longs, longnum = spec
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            return False
+        if a.startswith("--"):
+            n, eq, v = a.partition("=")
+            if not (n in longs and not eq) and not (n in longnum and re.fullmatch(r"\d+", v)):
+                return False
+        elif a.startswith("-") and len(a) > 1:
+            for k, ch in enumerate(a[1:], 1):
+                if ch in numval:
+                    v = a[k + 1:] or (args[i] if i < len(args) else "")
+                    if not re.fullmatch(r"\d+", v):
+                        return False
+                    i += 0 if a[k + 1:] else 1
+                    break
+                if ch not in short:
+                    return False
+    return True
+
+
+def judge_fixed(name, args):
+    if not fixed_opts_ok(name, args):
+        return None
+    for a in args:
+        if name == "date" and a.startswith("+") and re.fullmatch(r"\+[\w%:/ .-]*", a):
+            continue
+        if not FIXED_ARG.match(a) or "files0" in a:
+            return None
+        if POD_SECRET_PATH.search(a) or (SECRET_FILE.search(a) and not SECRET_FILE_SAFE.search(a)):
+            return None
+        if name == "date" and a not in ("-u", "--utc", "-R", "-I"):
+            return None  # `date -s` / `date MMDDhhmm` set the clock
+        if name == "hostname" and not re.fullmatch(r"-[fisdaAI]+", a):
+            return None  # a bare argument renames the host
+    if name == "ps" and not ps_safe(args):
+        return None
+    return name
+
+
+# Filters inside an `sh -c` script: only when fed by a pipe and with no file operand.
+FILTERS = {
+    "grep": {"noval": "oivEFcnwxqsHh", "val": "mABCe", "nolong": {"--only-matching", "--ignore-case",
+             "--invert-match", "--extended-regexp", "--count", "--line-number", "--fixed-strings"}},
+    "head": {"val": "nc", "digits": True}, "tail": {"val": "nc", "digits": True},
+    "sort": {"noval": "rnufbhV", "val": "kt"}, "cut": {"noval": "s", "val": "dfcb"},
+    "paste": {"noval": "s", "val": "d"}, "tr": {"noval": "dscC"},
+}
+
+
+def judge_filter(name, args):
+    spec = FILTERS[name]
+    r = opt_parse(args, spec.get("noval", ""), spec.get("val", ""), spec.get("nolong", ()), (),
+                  spec.get("digits", False))
+    if r is None:
+        return None
+    opts, pos = r
+    if name == "grep":
+        want = 0 if any(o == "-e" for o, _ in opts) else 1
+    elif name == "tr":
+        want = 1 if any(o == "-d" for o, _ in opts) else 2
+        if len(pos) not in (want, want + 1) or len(pos) < 1:
+            return None
+        return name
+    elif name == "paste":
+        return name if all(p == "-" for p in pos) else None
+    else:
+        want = 0
+    return name if len(pos) == want else None
+
+
+def judge_command(words, piped, allow_vars):
+    """Label of one in-pod simple command, or None. `words` is [(text, quoted)]."""
+    if not words:
+        return None
+    first = words[0][0]
+    m = POD_BIN.match(first)
+    name = m.group(1) if m else first
+    if not re.fullmatch(r"[A-Za-z][\w.-]*", name):
+        return None
+    if name in DB_RO:
+        return judge_db(name, words, allow_vars)
+    args = [t for t, _q in words[1:]]
+    if any("$" in a or "`" in a for a in args):
+        return None
+    if name == "amtool":
+        return judge_amtool(args)
+    if name in ("wget", "curl"):
+        return judge_http(name, args)
+    if name in FIXED_TOOLS:
+        return judge_fixed(name, args)
+    if name in FILTERS and piped and not m:
+        return judge_filter(name, args)
+    return None
+
+
+def judge_script(script):
+    """Labels of every command of an `sh -c` script made only of allowed commands
+    joined by | && || ; (or newlines), with no substitution, background, subshell,
+    heredoc or redirect other than 2>&1 and >/dev/null; else None."""
+    if "((" in script:
+        return None  # shellparse.lex skips `(( … ))` and `$(( … ))`, whose body can run $(…)
+    try:
+        toks = shellparse.lex(script)
+    except ValueError:
+        return None
+    labels, words, redirect, joiner = [], [], None, None
+    for t in toks:
+        if t[0] == "w":
+            w = t[1]
+            if w.subs or "`" in w.value or "$(" in w.value:
+                return None
+            if redirect is not None:
+                fd, op = redirect
+                redirect = None
+                if not ((op == ">" and fd in ("", "1", "2") and w.value == "/dev/null")
+                        or (op == ">&" and fd == "2" and w.value == "1")):
+                    return None
+            else:
+                words.append((w.value, w.quoted))
+        elif t[0] == "redir":
+            if redirect is not None or not words:
+                return None
+            redirect = (t[1], t[2])
+        else:
+            op = ";" if t[0] == "nl" else t[1]
+            if op not in ("|", "&&", "||", ";") or redirect is not None:
+                return None
+            if not words:
+                if t[0] == "nl" and (not labels or joiner in ("|", "&&", "||")):
+                    continue  # blank line, or a line continuing after `|` / `&&`
+                return None
+            label = judge_command(words, joiner == "|", True)
+            if label is None:
+                return None
+            labels.append(label)
+            words, joiner = [], op
+    if redirect is not None:
+        return None
+    if words:
+        label = judge_command(words, joiner == "|", True)
+        if label is None:
+            return None
+        labels.append(label)
+    elif joiner in ("|", "&&", "||"):
+        return None
+    return "; ".join(labels) or None
+
+
+KUBECTL_REDEFINED = re.compile(
+    r"\bfunction\s+(?:kubectl|k)\b|(?<![\w./-])(?:kubectl|k)\s*\(\s*\)|\balias\s+(?:-\w+\s+)*(?:kubectl|k)\b")
+
+
+def script_expands(script):
+    """True when an `sh -c` script has an unquoted `{`, `*`, `?` or `[` (brace or
+    pathname expansion changes argv after the words were judged)."""
+    q, i, n = None, 0, len(script)
+    while i < n:
+        ch = script[i]
+        if q == "'":
+            q = None if ch == "'" else q
+        elif ch == "\\":
+            i += 1
+        elif q == '"':
+            q = None if ch == '"' else q
+        elif ch in "'\"":
+            q = ch
+        elif ch in "*?[" or (ch == "{" and script[i - 1:i] != "$"):
+            return True
+        i += 1
+    return False
+
+
+def exec_read_only(c, shell_vars=None):
+    """A label such as "amtool alert query" when this `kubectl exec` provably runs
+    only read-only in-pod commands, else None (see Design in issue #23)."""
+    try:
+        if KUBECTL_REDEFINED.search(_EVAL_COMMAND):
+            return None  # the `kubectl` that runs may not be kubectl (general case: issue #64)
+        remote = exec_kube_shape(c, shell_vars or {})
+        if not remote or exec_leak(remote):
+            return None
+        while remote and os.path.basename(remote[0]) in MULTICALL:
+            remote = remote[1:]
+        if not remote:
+            return None
+        if remote[0] in ("sh", "bash") or os.path.basename(remote[0]) in shellparse.SHELLS:
+            if remote[0] in ("sh", "bash") and len(remote) == 3 and remote[1] == "-c":
+                return None if script_expands(remote[2]) else judge_script(remote[2])
+            return None
+        if any("$" in a or "`" in a for a in remote):
+            return None
+        return judge_command([(a, True) for a in remote], False, False)
+    except Exception:
+        return None
 
 
 def kubectl_verbosity(args):
@@ -2382,6 +2954,10 @@ def prod_reason(c, cfg, cwd, shell_vars, tf, line=None, upstream=()):
         if line.get("tunnel"):
             return kind, "kubectl " + verb + " after " + line["tunnel"]
         hit, why = kube_target(c, args, "--context", cfg, shell_vars, line)
+        if hit and verb == "exec":
+            ro = exec_read_only(c, shell_vars)
+            if ro:  # logged only: the observe log shows what the route lets through
+                return "exec-allowed", "read-only: " + ro
         return (kind, "kubectl " + verb + " in " + why) if hit else None
     if name == "helm":
         pos = shellparse.positional(args, {"-n", "--namespace", "--kube-context", "-f", "--values", "--set",
@@ -2830,9 +3406,10 @@ def sets_xtrace(c):
 
 
 def evaluate(command, cfg, cwd=None, tainted_files=None):
-    global _EVAL_CWD
+    global _EVAL_CWD, _EVAL_COMMAND
+    _EVAL_COMMAND = command
     """[(kind, reason)] for each offending simple command.
-    kind: self | secret | prod | prod-exec | terraform (logged only).
+    kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
     it deletes or overwrites with something else are dropped from it."""

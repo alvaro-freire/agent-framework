@@ -1,0 +1,294 @@
+"""prod-guard: the read-only `kubectl exec` allow route (issue #23).
+
+An allowed exec is no finding and is logged as `exec-allowed`; everything else
+keeps the `prod-exec` finding (denied once `exec_enforce_from` is past).
+"""
+
+import unittest
+
+from test_guards import PAST, HookCase
+
+K = "kubectl --context gke_x_prodcluster"
+AM = "amtool --alertmanager.url=http://localhost:9093"
+
+ALLOW = [
+    # observed hits (recs 42-45, 46, 147) and siblings
+    K + " -n monitoring exec alertmanager-0 -c alertmanager -- " + AM + " silence query 2>&1 | head -20",
+    K + " -n monitoring exec $P -c alertmanager -- " + AM
+    + " alert query alertname=KubeJobFailed -o extended 2>&1 | grep -o 'namespace=\"[^\"]*\"' | paste - -",
+    K + " -n monitoring exec $P -c alertmanager -- " + AM + " alert query -o extended",
+    "P=alertmanager-monitoring-kube-prometheus-alertmanager-0; " + K + " -n monitoring exec $P -c alertmanager -- "
+    + AM + " alert query -o extended 2>&1 | head",
+    K + " -n monitoring exec prometheus-0 -- wget -qO- http://localhost:9090/api/v1/alerts",
+    K + " -n monitoring exec prometheus-0 -- curl -s http://localhost:9090/api/v1/query?query=up",
+    K + " -n navidad exec navidad-db-abc -- sh -c 'psql -U \"${POSTGRES_USER:-navidad}\" "
+    "-d \"${POSTGRES_DB:-navidad}\" -At -c \"select first_name||'\"' '\"'||last_name, attends_lunch "
+    "from navidad.rsvp order by attends_lunch desc, first_name\"' 2>&1",
+    K + " exec db-0 -- psql -c \"select count(*) from t\"",
+    K + " exec db-0 -- mysql -e \"show tables\"",
+    K + " exec db-0 -- ls -l /app",
+    K + " -n a exec -c c pod -- df -h",
+    "kubectl -n a exec deploy/x --context gke_x_prodcluster -- date",
+    # more allowed forms
+    K + " exec db-0 -- psql -h db -U app -d app -At -c '\\dt'",
+    K + " exec pod -- amtool config routes show",
+    K + " exec pod -- sh -c 'amtool silence query; amtool alert query | head -5'",
+    K + " exec -t pod -- ls /tmp",
+    K + " exec pod -- curl -sS http://prom.monitoring.svc.cluster.local:9090/-/healthy",
+    # wrappers around kubectl
+    "export PATH=/opt/bin:$PATH; " + K + " -n a exec p -- uptime",
+    "timeout 20 " + K + " -n a exec p -- uptime",
+    "k --context gke_x_prodcluster -n a exec p -- uptime",
+]
+
+DENY = [
+    # observed writes and opaque scripts (recs 67, 142-145, 85-94, 139-143)
+    K + " -n n8n exec n8n-abc -- node -e 'fetch(\"https://api.hubapi.com/x\",{method:\"PATCH\",body:\"{}\"})'",
+    K + " -n cowtrol-api exec api-abc -- python -c 'from sqlalchemy import text\n"
+    "with engine.begin() as c: c.execute(text(\"update worker set phone=:p where id=1\"))'",
+    K + " exec -n budget deploy/budget -- node -e 'const s=postgres(process.env.DATABASE_URL);"
+    "(async()=>{await s`begin read only`;console.log(await s`select 1`)})()'",
+    K + " -n cowtrol-api exec api-abc -- python -c 'from sqlalchemy import text\n"
+    "with engine.connect() as c: print(list(c.execute(text(\"select id from worker\"))))'",
+    # amtool
+    K + " exec p -- amtool silence add alertname=X",
+    K + " exec p -- amtool silence expire abc",
+    K + " exec p -- amtool alert add x",
+    K + " exec p -- amtool silence import f.json",
+    K + " exec p -- amtool --alertmanager.url=http://am.example.com:9093 silence query",
+    K + " exec p -- amtool --alertmanager.url=http://localhost@evil.example.com silence query",
+    K + " exec p -- amtool config routes test a=b",
+    K + " exec p -- amtool",
+    K + " exec p -- amtool silence query --unknown",
+    # wget / curl
+    K + " exec p -- wget --post-data=x http://localhost:9090/",
+    K + " exec p -- wget -qO- http://external.example/",
+    K + " exec p -- wget -q http://localhost:9090/",
+    K + " exec p -- curl -X POST http://localhost:9090/-/reload",
+    K + " exec p -- curl -s -d x http://localhost/",
+    K + " exec p -- curl -s -o /tmp/x http://localhost/",
+    K + " exec p -- curl -sL http://localhost/",
+    K + " exec p -- curl -s http://localhost:9090/api/v1/admin/tsdb/delete_series",
+    K + " exec p -- curl -s http://localhost/-/%72eload",
+    K + " exec p -- curl -s -H 'X-HTTP-Method-Override: DELETE' http://localhost/x",
+    K + " exec p -- curl -s http://localhost@evil.example.com/",
+    K + " exec p -- wget -qO- \"http://localhost/$X\"",
+    # psql / mysql
+    K + " exec p -- psql -c \"delete from t\"",
+    K + " exec p -- psql -c \"select 1; drop table t\"",
+    K + " exec p -- psql -f /nonexistent.sql",
+    K + " exec p -- psql -c '\\i x.sql'",
+    K + " exec p -- psql -c '\\! id'",
+    K + " exec p -- psql -c \"select * into t2 from t\"",
+    K + " exec p -- psql -c \"select pg_terminate_backend(1)\"",
+    K + " exec p -- psql -c \"select nextval('s')\"",
+    K + " exec p -- psql -c \"select * from t for update\"",
+    K + " exec p -- psql -c \"with d as (delete from t returning *) select * from d\"",
+    K + " exec p -- psql -c \"set session characteristics as transaction read write; select 1\"",
+    K + " exec p -- psql -c \"select 1\" -c \"select 2\"",
+    K + " exec p -- psql -o /tmp/out -c \"select 1\"",
+    K + " exec p -- mysql -e \"update t set a=1\"",
+    K + " exec p -- psql",
+    K + " exec p -- psql < /tmp/x.sql",
+    K + " exec p -- psql -h \"$H\" -c \"select 1\"",
+    # stdin and shells
+    K + " exec -i db-0 -- psql -c \"select 1\"",
+    K + " exec -it pod -- sh",
+    K + " exec -ti pod -- ls",
+    K + " exec --stdin pod -- ls",
+    "cat q.sql | " + K + " exec -i db-0 -- psql",
+    "echo select | " + K + " exec p -- psql -c \"select 1\"",
+    K + " exec p -- psql <<< 'select 1'",
+    K + " exec pod -- sh -c 'ls > /tmp/x'",
+    K + " exec pod -- sh -c 'ls; rm -rf /x'",
+    K + " exec pod -- sh -c 'ls $(whoami)'",
+    K + " exec pod -- sh -c 'ls `whoami`'",
+    K + " exec pod -- sh -c 'echo $DB_PASSWORD'",
+    K + " exec pod -- sh -c 'ls &'",
+    K + " exec pod -- sh -c 'ls | tee /tmp/o'",
+    K + " exec pod -- sh -c 'psql -c \"select 1\" | tee /tmp/o'",
+    K + " exec pod -- sh -c 'ls | grep x /etc/passwd'",
+    K + " exec pod -- sh -c 'ls | grep -r x'",
+    K + " exec pod -- sh -c 'grep x f'",
+    K + " exec pod -- sh -c 'ls <<EOF\nx\nEOF'",
+    K + " exec pod -- sh -c '(ls)'",
+    K + " exec pod -- sh -c 'amtool silence query; amtool silence add x'",
+    K + " exec pod -- sh -c 'ls' extra",
+    K + " exec pod -- sh -lc 'ls'",
+    K + " exec pod -- bash",
+    K + " exec pod -- sh",
+    # shape, tools not in the list
+    K + " exec pod ls",
+    K + " exec pod -- cat /etc/hostname",
+    K + " exec pod -- grep x /etc/passwd",
+    K + " exec pod -- env",
+    K + " exec pod -- printenv",
+    K + " exec pod -- sed -i s/a/b/ f",
+    K + " exec pod -- ls $X",
+    K + " exec pod -- date -s 2020-01-01",
+    K + " exec pod -- hostname evil",
+    K + " exec pod -- ps e",
+    K + " exec pod -- ./amtool silence query",
+    K + " exec --as admin pod -- ls",
+    K + " exec pod pod2 -- ls",
+    "echo pod | xargs " + K + " exec -- ls",
+    # review round 1
+    K + " exec pod -- bash -c 'ls; (( $(rm -rf /) ))'",
+    K + " exec pod -- sh -c 'ls; (( a[$(id)] ))'",
+    K + " exec pod -- sh -c 'ls; [[ -f x ]]'",
+    K + " exec pod -- sh -c 'ls ${a:-$(id)}'",
+    K + " exec pod -- sh -c 'ls $((1+1))'",
+    K + " exec pod -- ps -A e",
+    K + " exec pod -- ps ax e",
+    K + " exec pod -- ps aux e",
+    K + " exec pod -- ps -e e",
+    K + " exec pod -- ps -o pid,cmd e",
+    "for P in 'a -- rm'; do " + K + " exec $P -- ls; done",
+    "read P; " + K + " exec $P -- ls",
+    "P=$(kubectl get pods -o name | head -1); " + K + " exec ${P#pod/} -- ls",
+    "for N in a; do " + K + " -n $N exec p -- ls; done",
+    K + " exec p -- psql -c \"select pg_file_write('/x','y',false)\"",
+    K + " exec p -- psql -c \"select brin_summarize_new_values('i')\"",
+    K + " exec p -- psql -c \"select gin_clean_pending_list('i')\"",
+    K + " exec p -- psql -c \"select pg_stat_statements_reset()\"",
+    K + " exec p -- psql -c \"select pg_try_advisory_lock(1)\"",
+    K + " exec p -- psql -c \"select pg_clear_relation_stats(1)\"",
+    K + " exec p -- psql -c \"select pg_restore_relation_stats('a')\"",
+    K + " exec p -- psql -c \"select rolpassword from pg_authid\"",
+    K + " exec p -- psql -c \"select * from pg_shadow\"",
+    K + " exec p -- psql -c \"select * from pg_user_mappings\"",
+    K + " exec p -- mysql -e \"select authentication_string from mysql.user\"",
+    K + " exec p -- mysql -e \"select * from mysql.user\"",
+    K + " exec p -- curl -s http://localhost:5678/webhook/abc",
+    K + " exec p -- curl -s http://localhost:5678/webhook-test/abc",
+    K + " exec p -- curl -s http://localhost:8080/actuator/env",
+    K + " exec p -- curl -s http://localhost:8080/_shutdown",
+    K + " exec p -- curl -s http://localhost:6060/debug/pprof/",
+    # review round 2
+    "P=a; mapfile -t X <<< \"$(echo b)\"; " + K + " exec $X -- ls",
+    "readarray -t P <<< \"a -- rm\"; " + K + " exec $P -- ls",
+    "printf -v P 'a -- rm'; " + K + " exec $P -- ls",
+    "source ./vars.sh; " + K + " exec $P -- ls",
+    ". ./vars.sh; " + K + " exec $P -- ls",
+    "eval 'P=\"a -- rm\"'; " + K + " exec $P -- ls",
+    "declare P='a -- rm'; " + K + " exec $P -- ls",
+    "getopts a P; " + K + " exec $P -- ls",
+    K + " exec $_ -- ls",
+    K + " exec $PWD -- ls",
+    K + " exec $OLDPWD -- ls",
+    K + " exec $1 -- ls",
+    K + " exec $@ -- ls",
+    K + " exec $* -- ls",
+    K + " -n $_ exec p -- ls",
+    K + " exec p -- psql -c \"select sys_exec('id')\"",
+    K + " exec p -- psql -c \"select release_lock('x')\"",
+    K + " exec p -- mysql -e \"select sleep(5)\"",
+    K + " exec p -- psql -c \"select pg_sync_replication_slots()\"",
+    K + " exec p -- psql -c \"select my_fn(1)\"",
+    K + " exec p -- psql -c \"select public.count(*) from t\"",
+    K + " exec p -- psql -c 'select \"count\"(*) from t'",
+    K + " exec p -- psql -c \"select count (*) from t where x in (select f(1))\"",
+    K + " exec p -- psql -c \"explain analyze select 1\"",
+    K + " exec p -- psql -c \"explain (analyze) select 1\"",
+    K + " exec p -- mysql -D mysql -e \"show tables\"",
+    K + " exec p -- mysql --database=mysql -e \"show tables\"",
+    K + " exec p -- mysql mysql -e \"show tables\"",
+    K + " exec p -- mysql -e \"select user from mysql.user\"",
+    K + " exec p -- mysql -e 'select user from `mysql` . user'",
+    K + " exec p -- mysql -e \"select * from mysql.global_priv\"",
+    K + " exec p -- mysql -e \"select * from mysql.slave_master_info\"",
+    K + " exec p -- psql -c \"select * from pg_subscription\"",
+    K + " exec p -- psql -c \"select subconninfo from pg_subscription\"",
+    K + " exec p -- psql -c \"select * from information_schema.user_mapping_options\"",
+    K + " exec p -- psql -c \"select srvoptions from pg_foreign_server\"",
+    K + " exec p -- sh -c 'psql -U \"$POSTGRES_PASSWORD\" -c \"select 1\"'",
+    K + " exec p -- sh -c 'psql -h \"${DB_SECRET:-x}\" -c \"select 1\"'",
+    K + " exec p -- sh -c 'psql -U \"$HOME\" -c \"select 1\"'",
+    K + " exec p -- sh -c 'psql -U \"$API_TOKEN\" -c \"select 1\"'",
+    # review round 1 (fix round 1)
+    ": ${P:='pod -- rm -rf /tmp/x'}; " + K + " exec $P -- ls",
+    "true ${P=pod -- rm -rf /tmp/x}; " + K + " exec $P -- ls",
+    "echo ${P:='pod -- rm -rf /tmp/x'} >/dev/null; " + K + " -n monitoring exec $P -- " + AM + " silence query",
+    "X=${P:=a}; " + K + " exec $P -- ls",
+    "cd ${P:=x}; " + K + " exec $P -- ls",
+    "function kubectl { command kubectl \"${@/ls/rm}\"; }; " + K + " exec p -- ls -x",
+    "kubectl(){ command kubectl \"$@\" -i; }; " + K + " exec p -- ls",
+    "shopt -s expand_aliases; alias kubectl='kubectl -i'; " + K + " exec p -- ls",
+    "function k { command kubectl \"${@/ls/rm}\"; }; k --context gke_x_prodcluster exec p -- ls -x",
+    "k(){ command kubectl \"$@\" -i; }; k --context gke_x_prodcluster exec p -- ls",
+    "shopt -s expand_aliases; alias k='kubectl -i'; k --context gke_x_prodcluster exec p -- ls",
+    K + " exec p -- bash -c 'ls | grep {pattern,fixture.txt}'",
+    K + " exec p -- bash -c 'ls | grep {a..c}'",
+    K + " exec p -- sh -c 'ls /tm?'",
+    K + " exec p -- sh -c 'ls /tmp/*'",
+    K + " exec p -- sh -c 'ls /tmp/[a-z]'",
+    K + " exec p -- sh -c 'ls | grep \"x\"{a,b}'",
+    K + " exec p -- curl -s 'http://localhost/{a,b}'",
+    K + " exec p -- curl -s 'http://localhost/[1-3]'",
+    K + " exec p -- curl -s 'http://localhost/x?a=[1-3]'",
+    K + " exec p -- ls --unknown",
+    K + " exec p -- du --exclude-from=fixture.txt",
+    K + " exec p -- du --files0-from=fixture.txt",
+    K + " exec p -- ls -Z",
+    K + " exec p -- wc --files0-from=f",
+    K + " exec p -- df --unknown",
+    # two execs: one bad one poisons the line
+    K + " exec pod -- ls && " + K + " exec pod -- amtool silence add x",
+]
+
+
+class ProdExecReadOnly(HookCase):
+    hook = "prod-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = {"enforce_from": PAST, "exec_enforce_from": PAST, "prod_patterns": ["^gke_x_prodcluster$"]}
+        self.write_config({"prod_guard": self.cfg})
+
+    def test_allowed_execs_are_no_finding_and_logged(self):
+        for cmd in ALLOW:
+            before = len(self.observed())
+            self.assertIsNone(self.bash(cmd), cmd)
+            new = self.observed()[before:]
+            self.assertTrue(new, cmd)
+            self.assertEqual({r["kind"] for r in new}, {"exec-allowed"}, cmd)
+            self.assertEqual({r["would"] for r in new}, {"log"}, cmd)
+
+    def test_other_execs_stay_a_prod_exec_finding(self):
+        for cmd in DENY:
+            before = len(self.observed())
+            out = self.bash(cmd)
+            self.assertIsNotNone(out, cmd)
+            self.assertEqual(out["permissionDecision"], "deny", cmd)
+            kinds = {r["kind"] for r in self.observed()[before:]}
+            # `env` / `printenv` are owned by the secret rule, the rest are prod-exec
+            self.assertTrue(kinds & {"prod-exec", "secret"}, cmd)
+            if "&&" not in cmd:  # in the two-exec line the first exec is allowed
+                self.assertNotIn("exec-allowed", kinds, cmd)
+            if "env" not in cmd:
+                self.assertIn("prod-exec", kinds, cmd)
+
+    def test_secret_rule_wins(self):
+        cmd = K + " exec pod -- cat /var/run/secrets/kubernetes.io/serviceaccount/token"
+        out = self.bash(cmd)
+        self.assertEqual(out["permissionDecision"], "deny")
+        kinds = {r["kind"] for r in self.observed()}
+        self.assertIn("secret", kinds)
+        self.assertNotIn("exec-allowed", kinds)
+
+    def test_observe_mode_logs_what_it_would_deny(self):
+        self.write_config({"prod_guard": {k: v for k, v in self.cfg.items() if k != "exec_enforce_from"}})
+        self.assertIsNone(self.bash(K + " exec p -- amtool silence add x"))
+        self.assertEqual(self.observed()[-1]["kind"], "prod-exec")
+        self.assertEqual(self.observed()[-1]["would"], "deny")
+        self.assertIsNone(self.bash(K + " exec p -- amtool silence query"))
+        self.assertEqual(self.observed()[-1]["kind"], "exec-allowed")
+
+    def test_dry_run_and_non_prod_unchanged(self):
+        cmd = K + " exec p -- amtool silence add x"
+        self.assertIsNone(self.bash(cmd + " --dry-run=client"))
+        self.assertIsNone(self.bash("kubectl --context dev-cluster exec p -- amtool silence add x"))
+
+
+if __name__ == "__main__":
+    unittest.main()
