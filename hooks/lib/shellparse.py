@@ -608,8 +608,39 @@ def _unwrap(c, depth, vars_, bodies):
             return [c]
         if name == "eval":
             return _from_script(c, " ".join(c.argv[1:]), "eval", depth, vars_, bodies)
+        if name == "trap":
+            script = _trap_script(c.argv)
+            if script is not None:
+                return _from_script(c, script, "trap", depth, vars_, bodies)
+            return [c]
         return [c]
     return [c]
+
+
+def _trap_script(argv):
+    """Handler string when `trap` sets one, or None when it only lists/removes traps."""
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if a in ("-p", "-l"):
+            return None
+        if re.fullmatch(r"-[a-zA-Z]+", a):
+            if "p" in a[1:] or "l" in a[1:]:
+                return None
+            i += 1
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        break
+    args = args[i:]
+    if not args or args[0] == "-":
+        return None
+    return args[0]
 
 
 def _dash_c(argv):
