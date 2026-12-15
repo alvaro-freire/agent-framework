@@ -642,6 +642,40 @@ class ProdExecReadOnly(HookCase):
     def test_20k_doubled_quotes_quoted_call_denied_under_one_second(self):
         self._timed_deny(K + " exec p -- psql -c 'select 1 as \"p" + self.QQ + "\", \"f\"(1)'")
 
+    # PR #78 round 6: hard cap on the SQL text the DB route analyses (quadratic call scan)
+    A12K = "a" * 12000
+
+    def test_12k_identifier_after_quoted_paren_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- psql -c 'select 1 as \"f(\", " + self.A12K + " from t'")
+
+    def test_12k_identifier_after_quoted_paren_sh_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- sh -c 'psql -c \"select 1 as \\\"f(\\\", " + self.A12K
+                         + " from t\"'")
+
+    def test_12k_identifier_mysql_and_bash_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- mysql -e 'select 1, " + self.A12K + " from t'")
+        self._timed_deny(K + " exec p -- bash -c 'mariadb -e \"select 1, " + self.A12K + " from t\"'")
+
+    def test_too_long_sql_reason_is_clear(self):
+        out = self.bash(K + " exec p -- psql -c 'select 1 as \"f(\", " + self.A12K + " from t'")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("SQL text too long to analyse safely", out["permissionDecisionReason"])
+
+    def test_sql_over_total_cap_denied_word_cap_alone_denied(self):
+        many = ", ".join("c%d" % i for i in range(800))  # ~5.5k chars, short words
+        self._timed_deny(K + " exec p -- psql -c 'select " + many + " from t'")
+        self._timed_deny(K + " exec p -- psql -c 'select " + "b" * 1001 + " from t'")
+
+    def test_just_under_cap_read_query_still_allowed(self):
+        cols = ", ".join("col_%04d" % i for i in range(380))  # ~3.8k chars, 8-char words
+        cmd = K + " exec p -- psql -c 'select " + cols + ", count(*) from t where x in (1, 2)'"
+        self.assertLess(len(cmd.split("-c ", 1)[1]), 4000)
+        self.assertIsNone(self.bash(cmd))
+        self.assertIsNone(self.bash(K + " exec p -- psql -c 'select " + "b" * 1000 + " from t'"))
+        # and judged as before: a write or a credential table just under the cap still denies
+        self.assertEqual(self.bash(K + " exec p -- psql -c 'select " + cols + " from pg_authid'")
+                         ["permissionDecision"], "deny")
+
     def test_path_export_has_no_redos(self):
         cmd = ("export PATH=/opt/homebrew/opt/postgresql/bin:$HOME/bin; "
                + K + " exec p -- ls")

@@ -1934,9 +1934,35 @@ def read_only_sql(s, db="psql"):
     return sql_calls_ok(t, mysql=mysql)
 
 
+# Hard cap on the text the DB route analyses (PR #78 round 6). The SQL scans
+# below (and main's, in judge_db_main) are regex-based and some are quadratic
+# on long runs (issue #75); a hook that runs past its 5 s timeout lets the
+# command through. Above the cap the DB route denies before any scan. Checked
+# on every argument of the client (the statement is one of them), so it holds
+# for direct exec and for `sh -c` / `bash -c` scripts alike. Real read queries
+# typed in a session are far below both limits; just under them the worst
+# inputs we found (runs of `""`, long identifiers after `"f("`) judge in about
+# 0.3 s, most of it in judge_db_main, against 6 s and more without the cap.
+SQL_MAX_CHARS = 4000   # total characters across the client's arguments
+SQL_MAX_WORD = 1000    # longest whitespace-free run in any argument
+SQL_TOO_LONG = ("SQL text too long to analyse safely (over %d characters, or a word over %d); "
+                "split the query or use the read-only wrapper" % (SQL_MAX_CHARS, SQL_MAX_WORD))
+_SQL_TOO_LONG_HIT = [False]  # set by judge_db, read by the prod-exec finding
+
+
+def sql_text_too_long(texts):
+    """True when the DB client's arguments exceed SQL_MAX_CHARS / SQL_MAX_WORD (linear)."""
+    if sum(len(t) for t in texts) > SQL_MAX_CHARS:
+        return True
+    return any(len(w) > SQL_MAX_WORD for t in texts for w in t.split())
+
+
 def judge_db(name, words, allow_vars):
     """psql/mysql/mariadb: one -c/-e read statement and connection options only."""
     spec = DB_RO[name]
+    if sql_text_too_long([t for t, _q in words[1:]]):
+        _SQL_TOO_LONG_HIT[0] = True
+        return None  # before opt_parse, the SQL scans and judge_db_main
     args = []
     db_defaults = []
     for j, (text, quoted) in enumerate(words[1:], 1):
@@ -2901,6 +2927,7 @@ def script_expands(script):
 def exec_read_only(c, shell_vars=None):
     """A label such as "amtool alert query" when this `kubectl exec` provably runs
     only read-only in-pod commands, else None (see Design in issue #23)."""
+    _SQL_TOO_LONG_HIT[0] = False
     try:
         if not _OUTER_LINE_OK:
             return None  # the `kubectl` that runs may not be kubectl (general case: issue #64)
@@ -3797,6 +3824,8 @@ def prod_reason(c, cfg, cwd, shell_vars, tf, line=None, upstream=()):
             ro = exec_read_only(c, shell_vars)
             if ro:  # logged only: the observe log shows what the route lets through
                 return "exec-allowed", "read-only: " + ro
+            if _SQL_TOO_LONG_HIT[0]:
+                return kind, "kubectl exec in " + why + ": " + SQL_TOO_LONG
         return (kind, "kubectl " + verb + " in " + why) if hit else None
     if name == "helm":
         pos = shellparse.positional(args, {"-n", "--namespace", "--kube-context", "-f", "--values", "--set",
