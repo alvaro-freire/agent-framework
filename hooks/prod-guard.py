@@ -1891,6 +1891,21 @@ def sql_calls_ok(t, mysql=False):
     return True
 
 
+def sql_calls_ok_main(t):
+    """origin/main call scanner (dual-gate: must agree with sql_calls_ok)."""
+    if "$" in t or "`" in t or re.search(r"\banaly[sz]e\b|^explain\s*\(", t, re.I):
+        return False
+    body = SQL_STRING.sub("''", t).replace("''", "")
+    if "'" in body:
+        return False
+    for m in SQL_CALL.finditer(body):
+        dot, ident = m.groups()
+        n = ident.lower()
+        if dot or ident.startswith('"') or not (n in SQL_PAREN_WORDS or n in SQL_PURE or SQL_JSON_READ.fullmatch(n)):
+            return False
+    return True
+
+
 def read_only_sql(s, db="psql"):
     """True for exactly one plain read statement (a query, or a psql \\d / \\l)."""
     mysql = db in ("mysql", "mariadb")
@@ -1899,11 +1914,16 @@ def read_only_sql(s, db="psql"):
         t = t[:-1].rstrip()
     if not t or ";" in t or "--" in t or "/*" in t or "\x00" in t:
         return False
+    if mysql and ("#" in t or "\n" in t or "\r" in t):
+        return False
+    if db == "psql" and (re.search(r"U&\s*[\"']", t, re.I) or re.search(r"\bUESCAPE\b", t, re.I)):
+        return False
     if t.startswith("\\"):
         return bool(PSQL_META_RO.match(t))
     if "\\" in t or not RO_SQL_START.match(t):
         return False
-    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t)) and sql_calls_ok(t, mysql=mysql)
+    ok_calls = sql_calls_ok(t, mysql=mysql) and sql_calls_ok_main(t)
+    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t)) and ok_calls
 
 
 def judge_db(name, words, allow_vars):

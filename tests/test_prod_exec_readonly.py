@@ -270,6 +270,24 @@ DENY = [
     K + " exec p -- ls -Z",
     K + " exec p -- wc --files0-from=f",
     K + " exec p -- df --unknown",
+    # PR #78 round 2: SQL tokenizer gaps (issue #43)
+    K + " exec p -- psql -c 'select 1 as \"f()\"'",
+    K + " exec p -- psql -c 'select 1 #\", int4pl(1,2), 2 #'",
+    K + " exec p -- mysql -e \"select 1 #'"
+    "\n, release_all_locks(), uuid() #'\"",
+    K + " exec p -- mariadb -e \"select 1 #'"
+    "\n, release_all_locks(), uuid() #'\"",
+    K + " exec p -- mysql -e \"select sys_exec(0x6964)\"",
+    K + " exec p -- mysql -e \"select * from mysql #c"
+    "\n.user\"",
+    K + " exec p -- psql -c \"select rolname, rolpassword from pg_catalog.U&\\\"pg_sh!0061dow\\\" UESCAPE '!'\"",
+    K + " exec p -- psql -c \"select * from U&\\\"pg_auth!0069d\\\" UESCAPE '!'\"",
+    K + " exec p -- sh -c 'psql -c \"select * from U&\\\"pg_auth!0069d\\\" UESCAPE '\\''!'\\''\"'",
+    K + " exec p -- sh -c 'mysql -e \"select sys_exec(0x6964)\"'",
+    K + " exec p -- sh -c 'mysql -e \"select 1 #x"
+    "\nfrom t\"'",
+    K + " exec p -- sh -c 'mariadb -e \"select * from mysql #c"
+    "\n.user\"'",
     # review round 2 (fix round 2): whole-line gate
     "shopt -s expand_aliases\nalias other=true kubectl='echo'\n" + K + " exec p -- ls",
     "shopt -s expand_aliases\nalias 'k=echo'\nk --context gke_x_prodcluster exec p -- ls",
