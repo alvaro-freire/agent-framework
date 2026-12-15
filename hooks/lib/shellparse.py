@@ -22,6 +22,7 @@ must treat what it can't follow (an unknown `$VAR`, a script file) as unknown.
 import functools
 import os
 import re
+import time
 
 HOME = os.path.expanduser("~")
 
@@ -69,10 +70,37 @@ TRAP_MAX_CWDS = 16
 # names a handful of variables (`rc=$?; rm -rf "$tmp" "$log"; kill $pid; exit
 # $rc`: 4). The caps leave ~30x headroom over a long inline cleanup (~1 KB,
 # ~10 names) and keep the worst case of the variable pass a few milliseconds.
-TRAP_MAX_BODY_CHARS = 32 * 1024   # one body, as written or as filled in
+# Round 4: sizes are UTF-8 bytes (a 17,000-character body of `€` is 51 KB).
+TRAP_MAX_BODY_BYTES = 32 * 1024   # one body, as written or as filled in ($X expanded)
 TRAP_MAX_BODY_NAMES = 64          # distinct $names in one body
-TRAP_MAX_LINE_CHARS = 64 * 1024   # all distinct bodies of one line, nested ones included
+TRAP_MAX_LINE_BYTES = 64 * 1024   # all distinct bodies of one line, nested ones included
 TRAP_MAX_LINE_NAMES = 256         # distinct $names summed over those bodies
+# Round 4: command caps, checked once a body is parsed and before any hook
+# judges it. A real cleanup body runs 1-5 commands (`rm -f "$tmp"; kill $pid`);
+# 32 per body is ~6x that. Judging one command costs ~1-15 ms in prod-guard on a
+# loaded host (more with many redirects or a long body), so 128 judged commands
+# per line (each body command x each directory it is judged from) bounds the
+# judgement at well under a second even before the deadline below stops it.
+TRAP_MAX_BODY_COMMANDS = 32
+TRAP_MAX_LINE_COMMANDS = 128      # commands in all bodies of a line, before the directories
+TRAP_MAX_JUDGED_COMMANDS = 128    # body commands x directories, in trap_plan
+TRAP_MAX_SPAWNS = 16              # judged commands that may start a subprocess (git push, gh pr merge, kubectl)
+
+
+class TrapTimeout(Exception):
+    """Round 4: the trap work of a hook ran past its deadline (fail closed)."""
+
+
+def trap_time_check(deadline):
+    """Raise TrapTimeout once `deadline` (time.monotonic() value) has passed."""
+    if deadline is not None and time.monotonic() > deadline:
+        raise TrapTimeout("trap bodies: over the time budget")
+
+
+def utf8_len(text):
+    """Round 4: the size of `text` in UTF-8 bytes. A lone surrogate raises
+    UnicodeEncodeError: the trap path fails closed on it (round 2)."""
+    return len(text.encode("utf-8"))
 # Text outside single quotes that the shell fills in when the trap is set:
 # an unresolved $X, ${…}, $1, $@, $(…) or `…`. The body is then unknown.
 SET_TIME_DYNAMIC = re.compile(r"\$[A-Za-z_{0-9@*(]|`")
@@ -100,6 +128,9 @@ WRITE_FORMS = tuple(re.compile(p) for p in (
     r"\$\{([A-Za-z_][A-Za-z0-9_]*):?="))
 # A name the line makes an array: `A=(…)`, `A+=(…)`, `A[0]=…`.
 ARRAY_FORMS = re.compile(r"(?<![\w$\{!#/.\-])([A-Za-z_][A-Za-z0-9_]*)(?=\[|\+?=\()")
+# Round 4: `declare -n`, `local -gn`, `typeset -rn`…: a nameref writes another variable.
+NAMEREF_DECLARERS = {"declare", "typeset", "local", "readonly"}
+NAMEREF_FLAG = re.compile(r"-[A-Za-z]*n[A-Za-z]*")
 # Commands that assign the variables their arguments name.
 ASSIGNERS = {"read", "mapfile", "readarray", "getopts", "printf", "declare", "typeset", "local",
              "export", "readonly", "unset", "let", "select", "for", "wait"}
@@ -149,6 +180,7 @@ class Simple:
         self.trap_vars = None      # the variables the body names, when the trap is set
         self.trap_bare_dyn = False  # an operand with unquoted $, `, braces or a glob
         self.trap_over = None      # round 3: the body is over a hard cap (why)
+        self.nameref = False       # round 4: `declare -n R=F` (its argv is dropped)
 
     @property
     def name(self):
@@ -567,6 +599,9 @@ def walk(command, depth=0, vars_=None, bodies=None):
         if rest and rest[0].value in ("export", "declare", "typeset", "local", "readonly") and all(
             ASSIGN.match(w.value) or w.value.startswith("-") for w in rest[1:]
         ) and any(ASSIGN.match(w.value) for w in rest[1:]):
+            # round 4 (#70): `declare -n R=F` keeps no argv; remember the nameref
+            c.nameref = rest[0].value in NAMEREF_DECLARERS and any(
+                NAMEREF_FLAG.fullmatch(w.value) for w in rest[1:])
             for w in rest[1:]:
                 m = ASSIGN.match(w.value)
                 if m:
@@ -577,13 +612,10 @@ def walk(command, depth=0, vars_=None, bodies=None):
             subs.extend((s, "assign" if ASSIGN.match(w.value) else "arg") for s in w.subs)
         c.argv = [_expand(w.value, vars_) for w in rest]
         if "trap" in c.argv:  # #70: only a trap needs this (also `$T` with T=trap)
-            c.trap_bare_dyn = any(BARE_DYNAMIC.search(w.bare) for w in rest)
-            for w, a in zip(rest, c.argv):
-                if w.subs or w.ansi or SET_TIME_DYNAMIC.search(_expand(w.live, vars_)) \
-                        or c.trap_raw.setdefault(a, w.value) != w.value:
-                    c.dynamic_args.add(a)
-                if a == "" and not w.quoted:
-                    c.trap_empty = True  # `X=; trap $X 'body' EXIT`: the shell drops it
+            try:
+                _classify_trap(c, rest, vars_)
+            except Exception:  # round 4: part of the fail-closed trap path
+                c.trap_bare_dyn = c.trap_dynamic = True
         for op, fd, target in redirs:
             if op in ("<<", "<<-"):
                 c.redirects.append((op, fd, target.value))
@@ -703,6 +735,20 @@ def _unwrap(c, depth, vars_, bodies):
     return [c]
 
 
+def _classify_trap(c, rest, vars_):
+    """#70: which `trap` operands the shell changes when the trap is set
+    (`$X`, `$(…)`, `$'…'`, unquoted globs or braces). Round 4: any error here
+    marks the trap dynamic (walk), so the line keeps its own verdicts and the
+    trap denies."""
+    c.trap_bare_dyn = any(BARE_DYNAMIC.search(w.bare) for w in rest)
+    for w, a in zip(rest, c.argv):
+        if w.subs or w.ansi or SET_TIME_DYNAMIC.search(_expand(w.live, vars_)) \
+                or c.trap_raw.setdefault(a, w.value) != w.value:
+            c.dynamic_args.add(a)
+        if a == "" and not w.quoted:
+            c.trap_empty = True  # `X=; trap $X 'body' EXIT`: the shell drops it
+
+
 def _set_trap(c, vars_):
     if c.trap_bare_dyn:
         # round 2: `trap 'cat .env'${IFS}EXIT`, `trap $X …`: fail closed
@@ -724,33 +770,49 @@ def _set_trap(c, vars_):
         _named_vars(raw, vars_), **_named_vars(action, vars_))
 
 
-_TRAP_BUDGET = {"chars": 0, "names": 0, "seen": set()}
+_TRAP_BUDGET = {"bytes": 0, "names": 0, "seen": set(), "over": None}
 
 
 def _trap_budget_reset():
-    _TRAP_BUDGET.update(chars=0, names=0, seen=set())
+    _TRAP_BUDGET.update(bytes=0, names=0, seen=set(), over=None)
 
 
 def _trap_cap(*texts):
     """Round 3: why the trap body `texts` (as written, as filled in) is over a
-    hard cap, or None. Checked on lengths first, then on one cached scan of
-    the names; the line's budget counts each distinct body once."""
+    hard cap, or None. Checked on sizes first, then on one cached scan of
+    the names; the line's budget counts each distinct body once.
+    Round 4: sizes in UTF-8 bytes; a body is marked seen only once it passed
+    every cap, and once any cap fails, every later trap of the line fails too
+    (the failure is remembered until the next top-level walk)."""
+    if _TRAP_BUDGET["over"]:
+        return _TRAP_BUDGET["over"]
+    why = _trap_cap_check(texts)
+    if why:
+        _TRAP_BUDGET["over"] = why
+    return why
+
+
+def _trap_cap_check(texts):
+    sizes = {}
     for t in texts:
-        if len(t) > TRAP_MAX_BODY_CHARS:
-            return "body over %d characters" % TRAP_MAX_BODY_CHARS
-    for t in dict.fromkeys(texts):
+        if len(t) > TRAP_MAX_BODY_BYTES:  # bytes >= characters: no encoding needed
+            return "body over %d bytes" % TRAP_MAX_BODY_BYTES
+        sizes[t] = utf8_len(t)
+        if sizes[t] > TRAP_MAX_BODY_BYTES:
+            return "body over %d bytes" % TRAP_MAX_BODY_BYTES
+    for t in sizes:
         if t in _TRAP_BUDGET["seen"]:
             continue
-        _TRAP_BUDGET["chars"] += len(t)
-        if _TRAP_BUDGET["chars"] > TRAP_MAX_LINE_CHARS:
-            return "trap bodies of the line over %d characters" % TRAP_MAX_LINE_CHARS
-        _TRAP_BUDGET["seen"].add(t)
+        _TRAP_BUDGET["bytes"] += sizes[t]
+        if _TRAP_BUDGET["bytes"] > TRAP_MAX_LINE_BYTES:
+            return "trap bodies of the line over %d bytes" % TRAP_MAX_LINE_BYTES
         names = len(_body_scan(t)[0])
         if names > TRAP_MAX_BODY_NAMES:
             return "body names over %d variables" % TRAP_MAX_BODY_NAMES
         _TRAP_BUDGET["names"] += names
         if _TRAP_BUDGET["names"] > TRAP_MAX_LINE_NAMES:
             return "trap bodies of the line name over %d variables" % TRAP_MAX_LINE_NAMES
+        _TRAP_BUDGET["seen"].add(t)
     return None
 
 
@@ -875,9 +937,11 @@ class _Late:
     def __init__(self, cmds, command):
         self.counts, self.last, self.last_dynamic = {}, {}, -1
         self.moves = False  # a `cd`: PWD, OLDPWD, DIRSTACK change
+        self.nameref = False
         self.arrays = set(m.group(1) for m in ARRAY_FORMS.finditer(command))
         for k, c in enumerate(cmds):
             names = set(c.assigns)
+            self.nameref = self.nameref or c.nameref
             for n in c.assigns:
                 self.counts[n] = self.counts.get(n, 0) + 1
             if c.argv:
@@ -886,6 +950,13 @@ class _Late:
                     self.moves = True
                 if "$" in c.argv[0] or "`" in c.argv[0] or name in ("source", ".", "eval"):
                     self.last_dynamic = k  # may assign any variable
+                elif name == "printf" and any(a.startswith("-v") for a in c.argv[1:]):
+                    self.last_dynamic = k  # round 4: `printf -vF`, `printf -v'F'`: any name
+                elif name in NAMEREF_DECLARERS and any(NAMEREF_FLAG.fullmatch(a) for a in c.argv[1:]):
+                    # Round 4: `declare -n R="F"` (also -gn, `local -n`, a target
+                    # from ${arr[0]}): later writes to R write F, wherever the
+                    # nameref is on the line. Any variable may change after any trap.
+                    self.nameref = True
                 elif name in ASSIGNERS:
                     names.update(("REPLY", "MAPFILE", "OPTARG", "OPTIND"))
                     array = name in ("mapfile", "readarray") or any(
@@ -900,6 +971,8 @@ class _Late:
                                 self.arrays.add(m.group(0))
             for n in names:
                 self.last[n] = k
+        if self.nameref:
+            self.last_dynamic = len(cmds)  # after every trap of the line
         # Round 3: where each name is last written in the text, one pass. Only
         # write forms count (WRITE_FORMS); `echo tmp` does not write tmp.
         self.pos = {}
@@ -923,7 +996,7 @@ class _Late:
                 or self.last_written(name) >= end)
 
 
-def trap_bodies(cmds, command=""):
+def trap_bodies(cmds, command="", deadline=None):
     """#70: the bodies of the `trap` commands in `cmds`, each as its OWN command
     list, never spliced into `cmds`: [(body text, commands)], plus the texts
     that cannot be checked (dynamic, unparsable, nested too deep, over the
@@ -941,7 +1014,11 @@ def trap_bodies(cmds, command=""):
 
     Round 3: a body over a hard cap (TRAP_MAX_BODY_*/TRAP_MAX_LINE_*, checked
     when the trap is set, before any variable work) fails closed at once, and
-    so does every other trap of the line: nothing more is analysed."""
+    so does every other trap of the line: nothing more is analysed.
+
+    Round 4: `deadline` (a time.monotonic() value, from the hook's start) is
+    checked before each body; past it, or over TRAP_MAX_BODY_COMMANDS in one
+    body or TRAP_MAX_LINE_COMMANDS in all of them, the line fails closed."""
     bodies, bad = [], []
     if not any(c.trap_dynamic or c.trap_body is not None or c.trap_over for c in cmds):
         return bodies, bad
@@ -961,11 +1038,14 @@ def trap_bodies(cmds, command=""):
                 ends[id(c)], cursor = first, -1  # round 3: no more searching (linear)
             else:
                 cursor = ends[id(c)] = p + len(c.trap_raw_body)
-    queue, seen, size = list(cmds), set(), 0
+    queue, seen, size, ncmds = list(cmds), set(), 0, 0
     k = 0
     while k < len(queue):
         c = queue[k]
         k += 1
+        if deadline is not None and time.monotonic() > deadline:
+            bad.append("trap bodies: over the time budget")
+            return bodies, bad
         if c.trap_over:  # a nested body over a cap: stop here
             bad.append("trap body over the size cap: " + c.trap_over)
             return bodies, bad
@@ -993,12 +1073,17 @@ def trap_bodies(cmds, command=""):
                 continue  # the same body again: judged once
             seen.add(key)
             try:
-                size += len(text.encode("utf-8"))
+                size += utf8_len(text)
                 if len(seen) > TRAP_MAX_BODIES or size > TRAP_MAX_BYTES:
                     bad.append("too many or too large trap bodies")
                     return bodies, bad
                 inner = walk(text, c.depth + 1, dict(c.trap_vars))
                 inner = inner + feed_shell_from_echo(inner, c.depth + 1, bad)
+                ncmds += len(inner)
+                if len(inner) > TRAP_MAX_BODY_COMMANDS or ncmds > TRAP_MAX_LINE_COMMANDS:
+                    bad.append("trap bodies: over %d commands in a body or %d on the line"
+                               % (TRAP_MAX_BODY_COMMANDS, TRAP_MAX_LINE_COMMANDS))
+                    return bodies, bad  # round 4: nothing more is judged
                 if any(x.argv and (UNRESOLVED.search(x.argv[0]) or (
                         x.name in ("source", ".") and any(UNRESOLVED.search(a) for a in x.argv[1:])))
                         for x in inner):
@@ -1012,14 +1097,14 @@ def trap_bodies(cmds, command=""):
     return bodies, bad
 
 
-def all_commands_isolated(command):
+def all_commands_isolated(command, deadline=None):
     """(cmds, piped_unparsable, trap_bodies, trap_unparsable): all_commands_partial
     plus the trap bodies, each a separate command list (see trap_bodies). Any
     error in the trap pass fails closed on the traps alone: the line's own
     commands are still returned."""
     cmds, bad = all_commands_partial(command)
     try:
-        bodies, trap_bad = trap_bodies(cmds, command)
+        bodies, trap_bad = trap_bodies(cmds, command, deadline)
     except Exception:
         bodies, trap_bad = [], ["unparsable-trap"]
     return cmds, bad, bodies, trap_bad
@@ -1054,6 +1139,9 @@ def trap_plan(cmds, bodies, cwd):
         if len(cwds) > TRAP_MAX_CWDS:
             return None
     if len(bodies) * len(cwds) > TRAP_MAX_JUDGEMENTS:
+        return None
+    # Round 4: every body command is judged once per directory.
+    if sum(len(b) for _t, b in bodies) * len(cwds) > TRAP_MAX_JUDGED_COMMANDS:
         return None
     return [(t, b, at) for t, b in bodies for at in cwds]
 

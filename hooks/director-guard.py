@@ -73,6 +73,24 @@ import re
 import sys
 import time
 
+HOOK_START = time.monotonic()  # #70 round 4: the trap deadline counts from here
+_STARTS = [HOOK_START]
+_RUN = {"start": None}  # set by main() for its run
+# Round 4: trap work stops this many seconds after the hook started and the
+# line is not free / is reported (see guard-git TRAP_DEADLINE for the value).
+TRAP_DEADLINE = 1.0
+
+
+def hook_start():
+    """When this run started: module load for the first run of the process
+    (a real hook run), the call itself for later in-process runs (tests)."""
+    return _STARTS.pop() if _STARTS else time.monotonic()
+
+
+def trap_deadline():
+    start = _RUN["start"]
+    return (time.monotonic() if start is None else start) + TRAP_DEADLINE
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
     import shellparse
@@ -477,8 +495,9 @@ def free_bash(command, cwd=None):
     if shellparse is None:
         return False
     cwd = cwd or "/"
+    deadline = trap_deadline()
     try:
-        cmds, piped_bad, bodies, trap_bad = shellparse.all_commands_isolated(command)
+        cmds, piped_bad, bodies, trap_bad = shellparse.all_commands_isolated(command, deadline)
     except ValueError:
         return False
     if piped_bad or trap_bad:
@@ -486,17 +505,19 @@ def free_bash(command, cwd=None):
     if not free_line(cmds, cwd):
         return False
     # #70: each trap body is its own line, from every directory the line may
-    # `cd` to. Unknown directories, over budget or any error: not free.
+    # `cd` to. Unknown directories, over budget, past the deadline (round 4:
+    # checked before each command) or any error: not free.
     try:
         plan = shellparse.trap_plan(cmds, bodies, cwd)
-        return plan is not None and all(free_line(b, at) for _t, b, at in plan)
+        return plan is not None and all(free_line(b, at, deadline) for _t, b, at in plan)
     except Exception:
         return False
 
 
-def free_line(cmds, cwd):
+def free_line(cmds, cwd, deadline=None):
     moved = False  # a cd or an assignment earlier in the line
     for c in cmds:
+        shellparse.trap_time_check(deadline)
         if c.argv and c.name == "cd":
             cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
             moved = True
@@ -600,9 +621,10 @@ def direct_work(tool, inp, cwd=None):
                 found.append(("non-pm-launch", b[:200]))
     cmd = inp.get("command")
     if isinstance(cmd, str) and shellparse is not None:
+        deadline = trap_deadline()
         try:
             # keeps commands parsed before a bad `echo … | sh`
-            cmds, _, bodies, trap_bad = shellparse.all_commands_isolated(cmd)
+            cmds, _, bodies, trap_bad = shellparse.all_commands_isolated(cmd, deadline)
         except ValueError:
             cmds, bodies, trap_bad = [], [], []
         except Exception:  # #70 round 2: a crash is a finding, never a pass
@@ -615,7 +637,11 @@ def direct_work(tool, inp, cwd=None):
                     found.append(("unparsable-trap", "trap: directories unknown or over budget"))
             except Exception:
                 found.append(("unparsable-trap", "trap: error while planning the bodies"))
-        for c in cmds + [x for _t, b in bodies for x in b]:  # each body judged alone
+        body_cmds = [x for _t, b in bodies for x in b]
+        for i, c in enumerate(cmds + body_cmds):  # each body judged alone
+            if i >= len(cmds) and time.monotonic() > deadline:  # round 4: per body command
+                found.append(("unparsable-trap", "trap bodies: over the time budget"))
+                break
             if not c.argv:
                 continue
             kind = None
@@ -784,6 +810,14 @@ def count_own(data, cfg, st, sid, tool, inp, enforced):
 
 
 def main():
+    _RUN["start"] = hook_start()
+    try:
+        _main()
+    finally:
+        _RUN["start"] = None
+
+
+def _main():
     try:
         data = json.load(sys.stdin)
         if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):

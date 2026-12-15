@@ -106,11 +106,9 @@ class PerfTrap(unittest.TestCase):
         lines = self.lines()
         for name, line in lines.items():
             _c, _b, bodies, bad = self.timed(shellparse.all_commands_isolated, line)
-            if name == "big_body":
-                self.assertEqual(bad, [])
-                self.assertEqual(len(bodies[0][1]), 3000)
-            else:
-                self.assertTrue(bad, name)  # over the body budget or depth cap: fail closed
+            # over the body budget, the depth cap or (round 4, big_body) the
+            # command cap of shellparse.TRAP_MAX_BODY_COMMANDS: fail closed
+            self.assertTrue(bad, name)
 
     def test_hooks_bounded(self):
         base = tg.R3Base("run")
@@ -121,7 +119,7 @@ class PerfTrap(unittest.TestCase):
                     t = time.time()
                     out = base.sh(line, hook=hook)
                     self.assertLess(time.time() - t, 3.0, (name, hook))
-                    if hook != "director-guard.py" and name != "big_body":
+                    if hook != "director-guard.py":
                         base.assertDeny(out, (name, hook))
         finally:
             base.tearDown()
@@ -690,6 +688,220 @@ class Round3(tg.R3Base):
             self.assertEqual(dg.direct_work("Bash", {"command": line}), [], line)
 
 
+# Round 4 repros: bodies of commands that start a subprocess, or many heavy ones.
+SPAWN_GG = ["git add -A; trap '" + "gh pr merge; " * 1000 + "' EXIT",
+            "git add -A; trap '" + "".join("git -C d%d push; " % i for i in range(1700)) + "' EXIT"]
+SPAWN_PG = ["cat .env; trap '" + "kubectl delete po x; " * 200 + "' EXIT"]
+HEAVY = "trap '" + (">".join("abcdefghijklmnopqrst") + ";") * 800 + "' EXIT"  # 32 KB, 800 x 19 redirects
+EVAL_BIG = "cat .env; X='" + "rm a; " * 5400 + "'; trap 'eval \"$X\"' EXIT"  # 5,400 commands through $X (32 KB)
+LATE_DYNAMIC = ["F=x; trap 'cat $F' EXIT; printf -vF .env", "F=x; trap 'cat $F' EXIT; printf -v'F' .env",
+                "F=x; trap 'cat $F' EXIT; printf -v\"F\" .env", "F=x; trap 'cat $F' EXIT; declare -n R=\"F\"; R=.env",
+                "F=x; trap 'cat $F' EXIT; declare -n R=\\F; R=.env",
+                "F=x; trap 'cat $F' EXIT; arr=(F); declare -n R=${arr[0]}; R=.env",
+                "declare -gn R=F; F=x; trap 'cat $F' EXIT; R=.env", "F=x; trap 'cat $F' EXIT; local -rn R=F; R=.env"]
+# `F=x; trap 'rm -rf $F' EXIT; printf -vF <home>/.claude/hooks`, built at run time
+SELF_LATE = "F=x; trap '%s $F' EXIT; printf -vF %s"
+SPAWN_KNOBS = ("TRAP_MAX_BODY_COMMANDS", "TRAP_MAX_LINE_COMMANDS", "TRAP_MAX_JUDGED_COMMANDS", "TRAP_MAX_SPAWNS")
+
+
+class _Raise:
+    """A regex stand-in whose search raises (fault injection)."""
+
+    def search(self, *_a):
+        raise KeyError("fault")
+
+
+def _slow(fn):
+    return lambda *a: time.sleep(0.01) or fn(*a)
+
+
+class Round4(tg.R3Base):
+    """PR #79 review round 3 findings: a deadline from the hook's start checked
+    per command, command and subprocess caps, the whole trap path fail closed,
+    UTF-8 byte caps, a remembered cap failure, `printf -vF` and namerefs."""
+
+    SLOW = 1.0
+    director_deny = Round3.director_deny
+
+    def repo(self):
+        repo = os.path.join(self.dir, "repo")
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", "git@github.com:o/client.git"], check=True)
+        return repo
+
+    def timed_sh(self, line, hook, cwd):
+        t = time.time()
+        out = self.sh(line, cwd=cwd, hook=hook)
+        return out, time.time() - t
+
+    def decision_cost(self, line, hook, cwd):
+        """The hook decides (deny) and the decision costs < 1 s above its own
+        start-up on this machine now (a trivial line)."""
+        base = min(self.timed_sh("true", hook, cwd)[1] for _ in range(2))
+        out, took = self.timed_sh(line, hook, cwd)
+        self.assertDeny(out, (hook, line[:40]))  # a decision, never a timeout
+        self.assertLess(took - base, self.SLOW, (hook, line[:40], took, base))
+
+    def test_r4_1_spawning_bodies_decided_fast(self):
+        repo = self.repo()
+        for line in SPAWN_GG:  # were 7.6-17 s, main 0.05-0.1 s
+            self.decision_cost(line, "guard-git.py", repo)
+        for line in SPAWN_PG:  # was 7.6-19 s with KUBECONFIG pointing to a missing file
+            self.decision_cost(line, "prod-guard.py", repo)
+        base = self.director_deny("true")[1]
+        for line in SPAWN_GG + SPAWN_PG:
+            out, took = self.director_deny(line)
+            self.assertDeny(out, line[:40])
+            self.assertLess(took - base, self.SLOW, (line[:40], took, base))
+
+    def test_r4_1_spawn_cap_and_caches(self):
+        gg, pg = tg.load_hook("guard-git"), tg.load_hook("prod-guard")
+        n = shellparse.TRAP_MAX_SPAWNS
+        merges = "trap '" + "gh pr merge 1 -R o/tools; " * n + "' EXIT"
+        self.assertEqual(gg.evaluate(merges, self.dir)[0], "ask")  # judged (tools: not internal in-process)
+        self.assertEqual(gg.evaluate(merges.replace("' EXIT", "gh pr merge 1 -R o/tools' EXIT"), self.dir),
+                         ("deny", gg.UNPARSABLE_TRAP_MSG))
+        kube = "trap '" + "kubectl get po; " * n + "' EXIT"
+        self.assertEqual(pg.evaluate(kube, {}, self.dir), [])
+        self.assertIn("trap", [k for k, _r in pg.evaluate(kube.replace("' EXIT", "kubectl get po' EXIT"),
+                                                          {}, self.dir)])
+        # one subprocess per cwd and run (guard-git), one per run (prod-guard)
+        calls = []
+        orig_o, orig_k = gg._origin_repo, pg._kube_current_context
+        gg._origin_repo = lambda cwd: calls.append(cwd) or orig_o(cwd)
+        pg._kube_current_context = lambda: calls.append("kube") or orig_k()
+        try:
+            gg.evaluate("trap '" + "gh pr merge 1; " * n + "' EXIT", self.dir)
+            pg.evaluate("trap '" + "kubectl delete po x; " * n + "' EXIT; kubectl delete po y", {}, self.dir)
+        finally:
+            gg._origin_repo, pg._kube_current_context = orig_o, orig_k
+        self.assertEqual(calls, [self.dir, "kube"])
+
+    def test_r4_1_deadline_from_hook_start(self):
+        gg, pg, dg = tg.load_hook("guard-git"), tg.load_hook("prod-guard"), tg.load_hook("director-guard")
+        line = "trap 'ls' EXIT"
+        late = time.monotonic() - gg.TRAP_DEADLINE - 0.01  # the hook started a deadline ago
+        self.assertIsNone(gg.evaluate(line, self.dir))
+        self.assertEqual(gg.evaluate(line, self.dir, late), ("deny", gg.UNPARSABLE_TRAP_MSG))
+        self.assertEqual(pg.evaluate(line, {}, self.dir), [])
+        self.assertIn("trap", [k for k, _r in pg.evaluate(line, {}, self.dir, None, late)])
+        self.assertEqual(dg.direct_work("Bash", {"command": line}), [])
+        dg._RUN["start"] = late
+        try:
+            self.assertFalse(dg.free_bash(line, self.dir))
+            self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})])
+        finally:
+            dg._RUN["start"] = None
+        for name in ("guard-git", "prod-guard", "director-guard"):
+            fresh = tg.load_hook(name)  # the first run of a process counts from module load
+            self.assertEqual(fresh.hook_start(), fresh.HOOK_START, name)
+            self.assertGreater(fresh.hook_start(), fresh.HOOK_START, name)  # later in-process runs: now
+
+    def test_r4_1_deadline_per_command(self):
+        """One body of 300 slow commands (caps lifted) stops at the deadline,
+        not after the whole body: 300 x 10 ms = 3 s without the check."""
+        gg, pg, dg = tg.load_hook("guard-git"), tg.load_hook("prod-guard"), tg.load_hook("director-guard")
+        body = "trap '" + "git push; " * 300 + "' EXIT"
+        saved = {k: getattr(shellparse, k) for k in SPAWN_KNOBS}
+        orig = gg.check_segment, pg.sets_xtrace, dg.gh_kind
+        try:
+            for k in saved:
+                setattr(shellparse, k, 10 ** 6)
+            gg.check_segment, pg.sets_xtrace, dg.gh_kind = (_slow(f) for f in orig)
+            t = time.time()
+            soon = time.monotonic() - gg.TRAP_DEADLINE + 0.2  # 0.2 s left
+            self.assertEqual(gg.evaluate(body, self.dir, soon), ("deny", gg.UNPARSABLE_TRAP_MSG))
+            self.assertLess(time.time() - t, 1.0)
+            t = time.time()
+            soon = time.monotonic() - pg.TRAP_DEADLINE + 0.2
+            self.assertIn("trap", [k for k, _r in pg.evaluate(body, {}, self.dir, None, soon)])
+            self.assertLess(time.time() - t, 1.0)
+            t = time.time()
+            dg._RUN["start"] = time.monotonic() - dg.TRAP_DEADLINE + 0.2
+            found = dg.direct_work("Bash", {"command": body.replace("git push", "gh pr view")})
+            self.assertIn(("unparsable-trap", "trap bodies: over the time budget"), found)
+            self.assertLess(time.time() - t, 1.0)
+        finally:
+            gg.check_segment, pg.sets_xtrace, dg.gh_kind = orig
+            dg._RUN["start"] = None
+            for k, v in saved.items():
+                setattr(shellparse, k, v)
+
+    def test_r4_2_command_caps(self):
+        n = 32  # shellparse.TRAP_MAX_BODY_COMMANDS
+        ok = "trap '" + "rm -f x; " * n + "' EXIT"
+        self.assertEqual(bodies_of(ok)[1], [])
+        for line in ("trap '" + "rm -f x; " * (n + 1) + "' EXIT", HEAVY, EVAL_BIG,
+                     "; ".join("trap '%s' S%d" % ("rm -f y%d; " % i * n, i) for i in range(5))):
+            self.assertTrue(bodies_of(line)[1], line[:40])
+        cmds, _b, bodies, bad = shellparse.all_commands_isolated("cd /a; cd /b; cd /c; cd /d; " + ok)
+        self.assertEqual(bad, [])
+        self.assertIsNone(shellparse.trap_plan(cmds, bodies, "/x"))  # 32 commands x 5 directories
+        repo = self.repo()
+        for hook in ("prod-guard.py", "guard-git.py"):  # prod-guard took 4.6 s / 3.4 s more than main
+            for line in (HEAVY, EVAL_BIG):
+                self.decision_cost(line, hook, repo)
+
+    def test_r4_3_classification_faults_fail_closed(self):
+        gg, dg, pg = tg.load_hook("guard-git"), tg.load_hook("director-guard"), tg.load_hook("prod-guard")
+
+        def boom(*_a, **_k):
+            raise KeyError("fault")
+
+        for name, fault in (("_classify_trap", boom), ("BARE_DYNAMIC", _Raise()), ("SET_TIME_DYNAMIC", _Raise())):
+            orig = getattr(shellparse, name)
+            try:
+                setattr(shellparse, name, fault)
+                line = "git status; trap 'ls' EXIT"
+                cmds, _b, bodies, bad = shellparse.all_commands_isolated(line)
+                self.assertEqual(([c.argv[0] for c in cmds], bodies), (["git", "trap"], []), name)
+                self.assertTrue(bad, name)
+                v = gg.evaluate("git add -A; trap 'ls' EXIT", "/a")
+                self.assertEqual(v[0], "deny", name)
+                self.assertIn("git add", v[1], name)  # the outer verdict is kept
+                self.assertEqual(gg.evaluate(line, "/a"), ("deny", gg.UNPARSABLE_TRAP_MSG), name)
+                self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})], name)
+                self.assertFalse(dg.free_bash(line, "/a"), name)
+                kinds = [k for k, _r in pg.evaluate("cat .env; trap 'ls' EXIT", {}, self.dir)]
+                self.assertEqual(sorted(kinds), ["secret", "trap"], name)
+            finally:
+                setattr(shellparse, name, orig)
+
+    def test_r4_4_byte_caps(self):
+        cap = shellparse.TRAP_MAX_BODY_BYTES
+        over = "trap 'echo %s' EXIT" % ("é" * (cap // 2 - 2))  # < 32 K characters, > 32 KB
+        under = "trap 'echo %s' EXIT" % ("é" * (cap // 2 - 4))
+        self.assertLess(len(over), cap)
+        self.assertTrue(bodies_of(over)[1])
+        self.assertEqual(bodies_of(under)[1], [])
+        line_over = "; ".join("trap 'echo %s' S%d" % (chr(0x4e00 + i) * 9000, i) for i in range(3))  # 3 x 27 KB
+        self.assertLess(len(line_over), shellparse.TRAP_MAX_LINE_BYTES)
+        self.assertTrue(bodies_of(line_over)[1])
+        self.denied([over, line_over])
+
+    def test_r4_5_cap_failure_remembered(self):
+        many = "trap 'echo " + " ".join("$v%d" % i for i in range(shellparse.TRAP_MAX_BODY_NAMES + 6)) + "' "
+        line = many + "EXIT; " + many + "INT; trap 'ls' TERM"
+        calls = []
+        orig = shellparse._named_vars
+        shellparse._named_vars = lambda *a: calls.append(1) or orig(*a)
+        try:
+            _c, _b, bodies, bad = shellparse.all_commands_isolated(line)
+        finally:
+            shellparse._named_vars = orig
+        self.assertEqual((bodies, calls), ([], []))
+        self.assertTrue(bad and "size cap" in bad[0])
+
+    def test_r4_6_printf_v_and_namerefs(self):
+        for line in LATE_DYNAMIC:
+            self.assertTrue(bodies_of(line)[1], line)
+        self.denied(LATE_DYNAMIC)
+        self.denied([SELF_LATE % ("rm -rf", os.path.join(self.dir, ".claude", "hooks"))])
+        self.allowed(["F=x; trap 'cat $F' EXIT; declare -r G=1",
+                      "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; printf hi"])
+
+
 DRIVER = r"""
 import io, json, sys
 from importlib import util
@@ -726,10 +938,12 @@ class NeverLooserThanMain(tph.MainDenyTable):
               "trap 'cd {HOME}/.claude' INT; trap 'rm -rf hooks' EXIT"] + LATE + BARE
     # Round 3 repros: all deny on this branch (prod-guard).
     ROUND3 = [BIG_NAMES, "cat .env; " + BIG_NAMES, LATE_144K] + ITEM_A + ITEM_B
+    # Round 4 repros (prod-guard denies).
+    ROUND4 = SPAWN_PG + [EVAL_BIG] + LATE_DYNAMIC
 
     def test_main_denies_with_traps(self):
         with open(os.path.join(HERE, "main_deny_cases.json")) as f:
-            cases = [c.replace("{HOME}", self.dir) for c in json.load(f) + self.ROUND1 + self.ROUND2 + self.ROUND3]
+            cases = [c.replace("{HOME}", self.dir) for c in json.load(f) + self.ROUND1 + self.ROUND2 + self.ROUND3 + self.ROUND4]
         wrapped = ["trap 'true' EXIT\n%s\ntrap - EXIT" % c for c in cases]
         path = os.path.join(self.dir, "cases.json")
         with open(path, "w") as f:
@@ -746,7 +960,7 @@ class NeverLooserThanMain(tph.MainDenyTable):
         res = json.loads(r.stdout.strip().splitlines()[-1])
         looser = [c for c, w in zip(cases, wrapped) if res["plain:" + c] and not res["wrapped:" + w]]
         self.assertEqual(looser, [])
-        self.assertEqual([c for c in self.ROUND1 + self.ROUND2 + self.ROUND3 if not res["plain:" + c.replace("{HOME}", self.dir)]],
+        self.assertEqual([c for c in self.ROUND1 + self.ROUND2 + self.ROUND3 + self.ROUND4 if not res["plain:" + c.replace("{HOME}", self.dir)]],
                          [])
         self.assertGreater(sum(res["plain:" + c] for c in cases), 300)
 

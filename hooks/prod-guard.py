@@ -133,6 +133,16 @@ import subprocess
 import sys
 import time
 
+HOOK_START = time.monotonic()  # #70 round 4: the trap deadline counts from here
+_STARTS = [HOOK_START]
+
+
+def hook_start():
+    """When this run started: module load for the first run of the process
+    (a real hook run), the call itself for later in-process runs (tests)."""
+    return _STARTS.pop() if _STARTS else time.monotonic()
+
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
     import shellparse
@@ -3146,7 +3156,17 @@ def grep_names_only(args):
 # ---------------------------------------------------------------- prod
 
 
+_KUBE_CTX = {}  # KUBECONFIG -> current context, for one evaluate() run (#70 round 4)
+
+
 def kube_current_context():
+    key = os.environ.get("KUBECONFIG")
+    if key not in _KUBE_CTX:
+        _KUBE_CTX[key] = _kube_current_context()
+    return _KUBE_CTX[key]
+
+
+def _kube_current_context():
     try:
         out = subprocess.run(  # noqa: S603,S607 — fixed argv
             ["kubectl", "config", "current-context"],
@@ -4029,10 +4049,22 @@ def sets_xtrace(c):
         a == "-o" and args[i + 1 : i + 2] == ["xtrace"] for i, a in enumerate(args))
 
 
-TRAP_DEADLINE = 2.0  # seconds for all trap bodies of one line (#70)
+# #70 round 4: trap work stops this many seconds after the hook started (not
+# after the trap pass started) and becomes an enforced `trap` finding. Claude
+# Code kills a hook at 5 s; a real trap body is judged in milliseconds, and the
+# line's own commands, the taint store and the interpreter start-up (0.2-0.4 s,
+# more on a loaded host) need the rest. With the command caps
+# (shellparse.TRAP_MAX_*_COMMANDS, TRAP_MAX_SPAWNS) the deadline is a backstop.
+TRAP_DEADLINE = 1.0
 
 
-def evaluate(command, cfg, cwd=None, tainted_files=None):
+def may_spawn(argv):
+    """Round 4: judging this command may start a subprocess (kubectl/helm read
+    the current context; cached once per run, still capped)."""
+    return os.path.basename(argv[0]) in ("kubectl", "helm")
+
+
+def evaluate(command, cfg, cwd=None, tainted_files=None, start=None):
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
@@ -4041,9 +4073,13 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     #70: each `trap` body is judged as its own line on throwaway state; only
     its findings are kept. Round 3: a body that cannot be checked (or any error
     in the trap pass) is a `trap` finding, always enforced; the line's own
-    commands are still judged (no slow coarse fallback)."""
+    commands are still judged (no slow coarse fallback).
+    Round 4: `start` is when the hook started; the trap deadline counts from
+    it and is checked before each body command."""
     global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
-    cmds, piped_bad, bodies, trap_bad = shellparse.all_commands_isolated(command)
+    deadline = (time.monotonic() if start is None else start) + TRAP_DEADLINE
+    _KUBE_CTX.clear()
+    cmds, piped_bad, bodies, trap_bad = shellparse.all_commands_isolated(command, deadline)
     if piped_bad:
         raise shellparse.ParseError("unparsable text piped to a shell")  # fail closed
     if tainted_files is None:
@@ -4063,12 +4099,13 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
             plan = shellparse.trap_plan(cmds, bodies, cwd or "/")
             if plan is None:
                 raise shellparse.ParseError("trap body: directories unknown or over budget")
-            deadline = time.monotonic() + TRAP_DEADLINE
+            if sum(1 for _t, body, _at in plan for c in body if c.argv and may_spawn(c.argv)) \
+                    > shellparse.TRAP_MAX_SPAWNS:
+                raise shellparse.ParseError("trap bodies: over %d kubectl/helm commands" % shellparse.TRAP_MAX_SPAWNS)
             for text, body, at in plan:
-                if time.monotonic() > deadline:
-                    raise shellparse.ParseError("trap bodies: over the time budget")
+                shellparse.trap_time_check(deadline)
                 snapshot = Taint(before + list(tainted_files))
-                for kind, reason in evaluate_line(text, body, cfg, at, snapshot):
+                for kind, reason in evaluate_line(text, body, cfg, at, snapshot, deadline):
                     found.append((kind, "trap body: " + reason))
         except Exception as exc:  # any error in the trap pass: fail closed, enforced finding
             found.append(("trap", "trap body cannot be checked: " + repr(exc)[:120]))
@@ -4077,8 +4114,9 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     return found
 
 
-def evaluate_line(command, cmds, cfg, cwd, tainted_files):
-    """evaluate() for one line already parsed into `cmds`."""
+def evaluate_line(command, cmds, cfg, cwd, tainted_files, deadline=None):
+    """evaluate() for one line already parsed into `cmds`. Round 4: with a
+    `deadline` (a trap body), checked before each command (TrapTimeout)."""
     global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
     _EVAL_COMMAND = command
     _OUTER_LINE_OK = outer_line_ok(command)
@@ -4104,6 +4142,7 @@ def evaluate_line(command, cmds, cfg, cwd, tainted_files):
         for p in c.pipe_next:
             upstream.setdefault(id(p), []).append(c)
     for c in cmds:
+        shellparse.trap_time_check(deadline)
         if not c.argv:
             shell_vars.update(c.assigns)
             for _fd, t in c.out_targets():
@@ -4405,6 +4444,7 @@ def deny(reason):
 
 
 def main():
+    start = hook_start()
     try:
         data = json.load(sys.stdin)
     except Exception:
@@ -4440,7 +4480,7 @@ def main():
             raise RuntimeError("shellparse unavailable")
         prune_tainted()
         tainted = load_tainted(session)
-        findings = evaluate(command, cfg, data.get("cwd"), tainted)
+        findings = evaluate(command, cfg, data.get("cwd"), tainted, start)
         if tainted.changed:
             save_tainted(session, tainted)
     except Exception as exc:
