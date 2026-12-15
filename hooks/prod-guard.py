@@ -2698,13 +2698,18 @@ def exec_read_only(c, shell_vars=None):
             remote = remote[1:]
         if not remote or os.path.basename(remote[0]) in MULTICALL:
             return None
+        label = None
         if remote[0] in ("sh", "bash") or os.path.basename(remote[0]) in shellparse.SHELLS:
             if remote[0] in ("sh", "bash") and len(remote) == 3 and remote[1] == "-c":
-                return None if script_expands(remote[2]) else judge_script(remote[2])
+                if script_expands(remote[2]):
+                    return None
+                label = judge_script(remote[2])
+            else:
+                return None
+        elif any("$" in a or "`" in a for a in remote):
             return None
-        if any("$" in a or "`" in a for a in remote):
-            return None
-        label = judge_command([(a, True) for a in remote], False, False)
+        else:
+            label = judge_command([(a, True) for a in remote], False, False)
         if label is None or main_exec_read_only(c, shell_vars) is None:
             return None
         return label

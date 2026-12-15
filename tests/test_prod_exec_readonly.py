@@ -433,7 +433,24 @@ DENY = [
     K + " exec p -- ps -eo pid,args",
     K + " exec p -- ps -o pid= -p1",
     K + " exec p -- ps -fp 1",
+  # regression guard only: plain $P/${P} rows above cover binder scan for unresolved pod
     "P=$(kubectl get pods -o name | head -1); " + K + " exec $P -- curl http://localhost/a?mapfile",
+    # round 7: head must not allow via sh/bash -c what main denies on direct exec
+    K + " exec p -- sh -c 'ps -eo pid,comm'",
+    K + " exec p -- sh -c 'ps -u peter'",
+    K + " exec p -- sh -c 'ps -o pid= -p1'",
+    K + " exec p -- bash -c 'ps -fp 1'",
+    K + " exec p -- busybox sh -c 'ps -eo pid,comm'",
+    K + " exec p -- busybox sh -c 'ps -u peter'",
+    K + " exec p -- sh -c 'ls;ps -eo pid,comm'",
+    K + " exec p -- sh -c 'ps -ewwo pid,args'",
+    K + " exec p -- sh -c 'ls' | grep \"k()\"",
+    K + " exec $P -- sh -c 'ls' | grep '${P:=x}'",
+    K + " exec $P -- sh -c 'ls' | grep 'function kubectl'",
+    K + " exec p -- sh -c 'ls' | grep 'alias kubectl'",
+    # head-only stricter than main (no fail-without on main baseline)
+    K + " exec p -- sh -c 'ps -oenviron'",
+    K + " exec p -- sh -c 'ls # ; rm -rf /'",
 ]
 
 
