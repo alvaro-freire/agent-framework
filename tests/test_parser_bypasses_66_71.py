@@ -1029,5 +1029,165 @@ class RoundSixDirectorGuard(unittest.TestCase):
         self.assertTrue(self.dg.free_bash("export X==git; $X status"))
 
 
+# Round 7. `{}` is the hidden command.
+# A `#` starting a word inside `((…))`: bash 3.2 and zsh may read `$(( #x))` as
+# `$( ( #x…`, a subshell whose comment hides the `<<E`, and run the next line.
+R7_HASH = [
+    "echo $(( #$[))<<'E'\n{};))",
+    "echo $(( #x)) <<E\n{}\n))",
+    "cat $(( #x)) <<E\n{}\n))",
+    "echo $(( 1 #x)) <<E\n{}\n))",
+    "x=$(( #$[\r))<<'E'\n{};))",
+    "(( #$[))<<'E'\n{};))",
+    "(( #x)) <<E\n{}\n))",
+    "(( 1 #x)) <<E\n{}\n))",
+]
+# A join at `))`: lex reads arithmetic, bash 5 and zsh run the command.
+R7_JOIN = ["(({})\\\n)", "echo $(({})\\\n)"]
+# zsh looks for `))` without regard to quotes or backslashes.
+R7_QUOTE = ["(({}; echo ')'))", "echo $(({}; echo \")\"))", "(({}; echo \\( ))"]
+R7_SHAPES = R7_HASH + R7_JOIN + R7_QUOTE
+R7_ARITH_OK = ["(( i++ ))", "echo $((1+2))", "echo $(( (1+2)*3 ))", "for ((i=0;i<3;i++)); do echo; done",
+               "echo $((16#ff))", "echo $(( ${#x} + $# ))", "x=$((2*(3+4)))", "(( a )) # c"]
+# Hook timeout shapes: many rescans of deeply nested `((` (a 4 KB line and 120
+# heredocs; 70 substitutions), each lex / `_in_quotes` call once had its own budget.
+R7_SLOW = [
+    "(" * 700 + " ls " + ") " * 700 + "\n" + "cat <<E\nx\nE\n" * 120,
+    " ".join("$( %s)" % ("(" * 700 + " ls " + ") " * 700) for _ in range(70)),
+]
+R7_SHELLS = [("bash", "/opt/homebrew/bin/bash"), ("bash", "/usr/local/bin/bash"), ("bash3.2", "/bin/bash"),
+             ("zsh", "/bin/zsh")]
+
+
+class RoundSevenParser(unittest.TestCase):
+    def test_hash_in_arithmetic_fails_closed(self):  # mutation: `_arith_end` `#` check
+        for shape in R7_HASH:
+            with self.assertRaises(sp.ParseDisagreement, msg=repr(shape)):
+                sp.walk(shape.format("cat .env"))
+        for cmd in ("echo $(( #x))", "(( 1 #x))", "echo $((1+(#x)))"):  # no heredoc: the `_arith_end` check alone
+            with self.assertRaises(sp.ParseDisagreement, msg=repr(cmd)):
+                sp.walk(cmd)
+        for cmd in R7_ARITH_OK:
+            sp.walk(cmd)
+
+    def test_heredoc_cut_in_a_scanner_comment_fails_closed(self):  # mutation: cut_heredocs `scom` check
+        saved = sp._ARITH_TOKEN_START
+        sp._ARITH_TOKEN_START = ""  # the `#` check in `_arith_end` off: the cut check alone
+        try:
+            for shape in R7_HASH[1:4]:
+                with self.assertRaises(sp.ParseDisagreement, msg=repr(shape)):
+                    sp.cut_heredocs(shape.format("cat .env"))
+        finally:
+            sp._ARITH_TOKEN_START = saved
+        self.assertEqual(names("echo hi # see <<EOF\nls"), ["echo", "ls"])
+        self.assertEqual(names("cat <<EOF # c\nhi\nEOF"), ["cat"])
+
+    def test_join_at_close_parens_fails_closed(self):  # mutation: `"))"` join check
+        for shape in R7_JOIN:
+            with self.assertRaises(sp.ParseDisagreement, msg=repr(shape)):
+                sp.walk(shape.format("cat .env"))
+        self.assertEqual(names("( ( ls ) \\\n)"), ["ls"])
+
+    def test_quote_in_arithmetic_fails_closed(self):  # mutation: `_arith_end` quote/backslash check
+        for shape in R7_QUOTE:
+            with self.assertRaises(sp.ParseDisagreement, msg=repr(shape)):
+                sp.walk(shape.format("cat .env"))
+        self.assertEqual(names("echo $(( (1+2)*3 ))"), ["echo"])
+        self.assertEqual(names("echo \"$((1+2))\" '))'"), ["echo"])
+
+    def test_budget_is_shared_by_the_whole_parse(self):  # mutation: per-call budget
+        import time
+        for cmd in R7_SLOW:
+            t = time.time()
+            with self.assertRaises(sp.ParseError):
+                sp.all_commands(cmd)
+            self.assertLess(time.time() - t, 1.0)
+        self.assertIsNone(sp._BUDGET)  # reset after each parse
+        self.assertEqual(names("(" * 300 + " ls " + ") " * 300), ["ls"])
+
+
+class RoundSevenDifferential(unittest.TestCase):
+    def test_some_shell_runs_each_hidden_line(self):
+        shells = [(n, p) for n, p in R7_SHELLS if os.path.exists(p)]
+        if not shells:
+            self.skipTest("no shells")
+        for shape in R7_SHAPES:
+            if shape.startswith(("cat ", "x=", "(( #x", "(( 1 #")):
+                continue  # deny rows that no shell here runs; kept for safety
+            ran = []
+            for name, path in shells:
+                out = subprocess.run([path, "-c", "hid(){ echo RAN-HID; }; E(){ :; }\n" + shape.format("hid")],
+                                     capture_output=True, text=True, timeout=10).stdout
+                if "RAN-HID" in out:
+                    ran.append(name)
+            self.assertTrue(ran, repr(shape))
+
+
+class RoundSevenProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+    def test_hidden_commands_deny(self):
+        for shape in R7_SHAPES:
+            for hidden in ("cat .env", "kubectl get secret db -o yaml"):
+                cmd = shape.format(hidden)
+                self.assertDeny(self.sh(cmd), repr(cmd))
+
+    def test_arithmetic_stays_allowed(self):
+        for cmd in R7_ARITH_OK:
+            self.assertNoDeny(self.sh(cmd), repr(cmd))
+
+
+class RoundSevenGuardGit(R2Base):
+    hook = "guard-git.py"
+
+    def test_hidden_git_is_blocked(self):
+        for shape in R7_SHAPES:
+            cmd = shape.format("git add -A")
+            self.assertDeny(self.sh(cmd), repr(cmd))
+
+    def test_arithmetic_stays_allowed(self):
+        for cmd in R7_ARITH_OK:
+            self.assertNoDeny(self.sh(cmd), repr(cmd))
+
+
+class RoundSevenDirectorGuard(R2Base):
+    hook = "director-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.write_config({"director_guard": {"enforce_from": PAST, "budget": 0}})
+        self.run_hook({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "/direct x"})
+
+    def test_hidden_commands_are_own_work(self):
+        for shape in R7_SHAPES:
+            for hidden in ("git add -A", "gh pr merge 1 --admin"):
+                cmd = shape.format(hidden)
+                self.assertDeny(self.sh(cmd), repr(cmd))
+
+
+class RoundSevenTiming(R2Base):
+    """The decision on the slow shapes costs < 1 s above the hook's own start-up."""
+
+    def _cost(self, hook, cmd, director=False):
+        import time
+        if director:
+            self.write_config({"director_guard": {"enforce_from": PAST, "budget": 0}})
+            self.run_hook({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "/direct x"},
+                          hook)
+        t = time.time()
+        self.sh("true", hook=hook)
+        base = time.time() - t
+        t = time.time()
+        out = self.sh(cmd, hook=hook)
+        return time.time() - t - base, out
+
+    def test_slow_shapes_decide_fast(self):  # mutation: per-call budget
+        for hook in ("guard-git.py", "prod-guard.py", "director-guard.py"):
+            for cmd in R7_SLOW:
+                cost, out = self._cost(hook, cmd, hook == "director-guard.py")
+                self.assertLess(cost, 1.0, "%s %r" % (hook, cmd[:20]))
+                self.assertDeny(out, hook)
+
+
 if __name__ == "__main__":
     unittest.main()

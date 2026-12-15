@@ -69,6 +69,7 @@ def _fail_closed(fn):
     guards fail closed on it."""
 
     @functools.wraps(fn)
+    @_budgeted
     def wrapped(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
@@ -78,6 +79,29 @@ def _fail_closed(fn):
             raise ParseError("nested too deep")
         except Exception as exc:
             raise ParseError("parser failed: %r" % (exc,))
+
+    return wrapped
+
+
+# Characters `_arith_end` may scan in one whole parse. The outermost
+# `_budgeted` call (an entry point such as all_commands, walk or cut_heredocs,
+# or a direct lex / `_in_quotes` call) sets `_BUDGET`; every nested walk, lex,
+# `_in_quotes` and `_lex_spans` call shares it, so the total is bounded.
+_ARITH_BUDGET = 1_000_000
+_BUDGET = None
+
+
+def _budgeted(fn):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        global _BUDGET
+        if _BUDGET is not None:
+            return fn(*args, **kwargs)
+        _BUDGET = [_ARITH_BUDGET]
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _BUDGET = None
 
     return wrapped
 
@@ -342,22 +366,40 @@ def _match_paren(s, i):
     raise ParseError("unterminated $(")
 
 
-_ARITH_BUDGET = 1_000_000  # characters `_arith_end` may scan in one lex / _in_quotes call
+_ARITH_TOKEN_START = " \t\r\n+-*/%<>=!&|^~?:,;()"
 
 
-def _arith_end(s, i, budget=None):
+def _arith_end(s, i):
     """For `((` at s[i]: the index just past its closing `))` when it is
     arithmetic, else None. bash (parse_arith_cmd) and zsh read `((` as
     arithmetic only when the `)` matching the second `(` is followed at once by
     `)`; otherwise `(( cmd ) )` is two nested subshells and `$((cmd) )` is
-    `$( (cmd) )`, and the command runs. `budget` ([chars left]) bounds the
-    rescans of deeply nested `((((…`, which would otherwise be quadratic."""
+    `$( (cmd) )`, and the command runs. The scan is charged to the parse's
+    shared budget, which bounds the rescans of deeply nested `((((…`.
+
+    A span read as arithmetic fails closed (ParseDisagreement) when it holds
+    - a `#` that starts a token: bash 3.2 and zsh may read `$(( #x))` as
+      `$( ( #x))`, a subshell whose comment runs to the end of the line, and
+      then run the line after a `<<E` this parser cut as a heredoc;
+    - a quote or a backslash: zsh finds the closing `))` without regard to
+      quotes, so `((cmd; echo ')'))` runs cmd there."""
     k = _match_paren(s, i + 2)
-    if budget is not None:
-        budget[0] -= k - i
-        if budget[0] < 0:
-            raise ParseError("parentheses nested too deep to read")
-    return k + 1 if s[k : k + 1] == ")" else None
+    budget = _BUDGET if _BUDGET is not None else [_ARITH_BUDGET]
+    budget[0] -= k - i
+    if budget[0] < 0:
+        raise ParseError("parentheses nested too deep to read")
+    if s[k : k + 1] != ")":
+        return None
+    body = s[i + 2 : k - 1]
+    if "'" in body or '"' in body or "\\" in body:
+        raise ParseDisagreement("scanner/parser disagreement: a quote or backslash inside "
+                                "`((…))` (zsh ignores quotes when it looks for `))`)")
+    for m in re.finditer("#", body):
+        a = m.start()
+        if a == 0 or body[a - 1] in _ARITH_TOKEN_START:
+            raise ParseDisagreement("scanner/parser disagreement: a `#` starting a word inside "
+                                    "`((…))` (a comment for shells that read `( (…`)")
+    return k + 1
 
 
 def _skip_dquote(s, i):
@@ -407,11 +449,11 @@ def _dquote_subs(inner):
     return subs
 
 
+@_budgeted
 def lex(s):
     """Tokens: ('w', Word) | ('op', op) | ('redir', fd, op) | ('nl',).
     Heredoc bodies are attached later by `tokens()`."""
     out, i, n = [], 0, len(s)
-    budget = [_ARITH_BUDGET]
     while i < n:
         c = s[i]
         if c == "\n":
@@ -438,7 +480,7 @@ def lex(s):
             continue
         if c in "()":
             if c == "(" and s[i + 1 : i + 2] == "(":  # (( arithmetic ))
-                j = _arith_end(s, i, budget)
+                j = _arith_end(s, i)
                 if j is not None:
                     i = j
                     continue
@@ -584,12 +626,12 @@ def _hd_word(line, i):
     return "".join(buf), i, quoted
 
 
+@_budgeted
 def _in_quotes(line, pos):
     """True when `pos` is inside quotes (a `$(` inside "…" starts fresh).
     `line` may hold earlier lines too, so a quote opened on one line
     (`python3 -c "` …) still counts on the next. Comments are skipped."""
     q, stack, i = None, [], 0
-    budget = [_ARITH_BUDGET]
     while i < pos:
         ch = line[i]
         if ch == "\\" and q != "'":
@@ -597,7 +639,7 @@ def _in_quotes(line, pos):
                 return True  # `\<<EOF`: the first `<` is escaped, not a heredoc
             i += 2
             continue
-        if q != "'" and ch == "$" and line.startswith("$((", i) and _arith_end(line, i + 1, budget):
+        if q != "'" and ch == "$" and line.startswith("$((", i) and _arith_end(line, i + 1):
             j = _match_paren(line, i + 2)  # `$((1<<EOF))`: arithmetic
             if j > pos:
                 return True
@@ -618,7 +660,7 @@ def _in_quotes(line, pos):
                 return True
             i = k
             continue
-        if q is None and ch == "(" and line.startswith("((", i) and _arith_end(line, i, budget):
+        if q is None and ch == "(" and line.startswith("((", i) and _arith_end(line, i):
             j = _match_paren(line, i + 1)  # `((1<<EOF))`, `for ((i=1<<EOF;;))`
             if j > pos:
                 return True
@@ -712,6 +754,7 @@ class _LineScanner:
                 j += 1
             elif c == "#" and fr[0] != "brace" and self.prev in " \t\n;&|()<>":
                 self.comment = True  # `#` starting a token; never inside `${…}`
+                self.comment_at = j
                 j = n
                 break  # a comment: its trailing backslash continues nothing
             elif fr[0] == "cmd" and c == "(":
@@ -759,6 +802,10 @@ def cut_heredocs(command):
             parts.append(lines[i])
             i += 1
         line = "".join(parts)
+        # Where the scanner saw a comment start on this line (it reads
+        # `$(( #x))` as `$( ( #x…`, as bash 3.2 and zsh may): no heredoc
+        # operator after it may be cut, whatever `_in_quotes` says.
+        scom = len(line) - len(parts[-1]) + scan.comment_at if scan.comment else None
         lk = None
         if i < len(lines) and _odd_backslashes(parts[-1]):
             why = "comment" if scan.comment else "quoted" if (scan.sq or scan.ansic) else "other"
@@ -777,6 +824,9 @@ def cut_heredocs(command):
             if _in_quotes(before + line, len(before) + m.start()):
                 pos = m.end()
                 continue
+            if scom is not None and m.start() > scom:
+                raise ParseDisagreement("scanner/parser disagreement: a heredoc operator the line "
+                                        "scanner reads inside a comment")
             delim, end, quoted = _hd_word(line, m.end())
             _HD_COUNTER[0] += 1
             key = "__HEREDOC%d__" % _HD_COUNTER[0]
@@ -878,7 +928,8 @@ def _inside(merged, p):
 def _check_scanner(text, joins, kept, cuts):
     """Cross-check the line scanner against `lex` on the text `lex` will read.
     Fails closed (ParseDisagreement) when
-    - the scanner joined a line between `(` and `(` (bash and zsh differ);
+    - the scanner joined a line between `(` and `(`, or `)` and `)` (bash
+      and zsh differ);
     - the scanner joined a line at a point `lex` reads inside a comment or a
       single-quoted string (the next line would vanish into it);
     - the scanner left a trailing backslash as a comment, but `lex` reads it
@@ -895,11 +946,13 @@ def _check_scanner(text, joins, kept, cuts):
     in_com_after = _merged([(a + 1, b + 1) for a, b in com])  # (a, b]: a join after the `#`
     heredoc_ops = {a for k, a, b in spans if k == "<<"}
     for q in joins:
-        if text[q - 1 : q + 1] == "((":
+        if text[q - 1 : q + 1] in ("((", "))"):
             # `(\⏎(`: bash joins first and may read `((` as arithmetic, zsh
-            # does not join there and runs `( (…) )` as subshells.
+            # does not join there and runs `( (…) )` as subshells. `)\⏎)` the
+            # same way: `((cmd)\⏎)` is arithmetic for lex, and bash 5 and zsh
+            # run cmd.
             raise ParseDisagreement("scanner/parser disagreement: a line continuation "
-                                    "between `(` and `(` (arithmetic in bash, subshells in zsh)")
+                                    "between `(` and `(` or `)` and `)` (arithmetic or subshells)")
         if _inside(in_com_after, q) or _inside(in_sq, q):
             raise ParseDisagreement("scanner/parser disagreement: a line continuation "
                                     "joins the next line into what the parser reads as a comment or quotes")
