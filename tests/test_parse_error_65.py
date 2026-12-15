@@ -31,6 +31,12 @@ class ParsedCommandsKept(unittest.TestCase):
         self.assertEqual(len(bad), 1)
         self.assertEqual(sp.all_commands_partial("git add -A")[1], [])
 
+    def test_valid_pipeline_after_bad_one_is_kept(self):  # mutation: `break` after unparsable.append
+        sp = load("shellparse65c", "lib/shellparse.py")
+        cmds, bad = sp.all_commands_partial(BAD_PIPE + "; echo 'git push --force' | sh")
+        self.assertEqual(len(bad), 1)
+        self.assertIn(["git", "push", "--force"], [c.argv for c in cmds])
+
     def test_feed_shell_from_echo_fails_closed(self):  # mutation: #55 `raise` hunk -> `pass`
         sp = load("shellparse65b", "lib/shellparse.py")
         with self.assertRaises(sp.ParseError):
@@ -50,9 +56,21 @@ class GuardGitParseError(R2Base):
         self.assertDeny(out, BAD_PIPE)
         self.assertIn("cannot parse", out["permissionDecisionReason"])
 
-    def test_parsed_commands_still_judged(self):
+    def test_bad_pipe_plus_merge_denies(self):
         out = self.sh("gh pr merge 1 -R org/client-app; " + BAD_PIPE)
         self.assertDeny(out, "merge + bad pipe")
+
+    def test_check_segment_called_on_parsed_argv(self):  # mutation: `cmds = []` after the unparsable deny
+        gg = load("guardgit65", "guard-git.py")
+        seen = []
+        real = gg.check_segment
+        gg.check_segment = lambda argv, cwd: (seen.append(list(argv)), real(argv, cwd))[1]
+        try:
+            gg.evaluate("git add -A; gh pr merge 1 -R org/client-app; " + BAD_PIPE, "/tmp")
+        finally:
+            gg.check_segment = real
+        self.assertIn(["git", "add", "-A"], seen)
+        self.assertIn(["gh", "pr", "merge", "1", "-R", "org/client-app"], seen)
 
     def test_clean_pipe_unaffected(self):
         self.assertIsNone(self.sh("echo 'ls' | sh"))
@@ -77,6 +95,11 @@ class DirectorGuardParseError(R2Base):
     def test_direct_work_keeps_parsed_commands(self):
         dg = load("directorguard65", "director-guard.py")
         found = dg.direct_work("Bash", {"command": "git push origin x; " + BAD_PIPE})
+        self.assertTrue(any(k == "git-write" for k, _ in found), found)
+
+    def test_direct_work_keeps_valid_pipeline_after_bad_one(self):  # mutation: `break` after unparsable.append
+        dg = load("directorguard65b", "director-guard.py")
+        found = dg.direct_work("Bash", {"command": BAD_PIPE + "; echo 'git push --force' | sh"})
         self.assertTrue(any(k == "git-write" for k, _ in found), found)
 
 
