@@ -5,7 +5,8 @@ in order, after stripping what only wraps another command:
 
     timeout 60 x, env A=1 x, nice -n 5 x, sudo x, nohup x, time x, command x,
     exec x, stdbuf -oL x, watch -n 2 x, xargs -n1 x   -> x  (via records them)
-    coproc x, coproc NAME { x; }                      -> x  (and `NAME {`, zsh's reading)
+    coproc x, coproc NAME { x; }                      -> x  (and `NAME {`, zsh's reading;
+                                                         marked .subshell, see below)
     bash -c '…', sh -c "…", zsh -lc …, eval …        -> the commands inside
     bash <<EOF … EOF, echo '…' | sh                   -> the commands inside
     $(…), `…`, <(…)                                   -> the commands inside,
@@ -16,10 +17,18 @@ Each result is a `Simple`: argv (quotes removed, `~`, `$HOME` and variables
 assigned earlier in the line expanded), its redirections, the assignments in
 front of it, the commands its stdout is piped into, and how it was reached.
 
+A coprocess runs in a subshell: commands reached through `coproc` (and the
+compound body after it) carry `.subshell = True`, their assignments do not
+reach later commands, and callers must not let their `cd` move the line.
+Guards also judge a line that mentions `coproc` under `coproc_as_command()`
+(the reading before #77, where `coproc` is a command name) and keep the
+stricter verdict of the two readings.
+
 This is a floor for hooks, not a shell: it never runs anything, and callers
 must treat what it can't follow (an unknown `$VAR`, a script file) as unknown.
 """
 
+import contextlib
 import os
 import re
 
@@ -53,6 +62,11 @@ KEYWORDS_LEAD = {"if", "then", "else", "elif", "do", "while", "until", "!", "{",
 # `coproc NAME <one of these> …`: bash runs the compound command and NAME only
 # names the coprocess; zsh runs NAME as a command. Both readings are walked.
 COPROC_BODY = {"{", "if", "while", "until", "[["}
+# Words that open / close a compound command, for the extent of a coproc body.
+NEST_OPEN = {"{", "if", "while", "until", "for", "select", "case"}
+NEST_CLOSE = {"}", "fi", "done", "esac"}
+RESERVED = NEST_OPEN | NEST_CLOSE | {"then", "else", "elif", "do", "!", "[[", "time", "coproc", "in"}
+COPROC_PREFIX = True  # False inside coproc_as_command()
 KEYWORDS_ALONE = {"fi", "done", "}", "esac", "then", "else", "do", ";;"}
 OPERATORS = ("&&", "||", "|&", ";;", ";", "|", "&")
 REDIR = re.compile(r"(\d*)(>>|>\||>&|>|<<<|<<-|<<|<>|<&|<)")
@@ -91,6 +105,7 @@ class Simple:
         self.via = set()        # wrappers stripped: xargs, shell, eval, timeout, ...
         self.depth = 0
         self.text = ""          # the segment as written (for logs)
+        self.subshell = False   # runs in a coprocess: its cd/assignments stay there
 
     @property
     def name(self):
@@ -462,6 +477,59 @@ def _raw_segments(toks, bodies):
     return segs
 
 
+@contextlib.contextmanager
+def coproc_as_command():
+    """walk() as before #77: `coproc` is a plain command name, no bash reading,
+    no subshell marks. Guards judge a `coproc` line both ways."""
+    global COPROC_PREFIX, KEYWORDS_LEAD
+    saved = COPROC_PREFIX, KEYWORDS_LEAD
+    COPROC_PREFIX, KEYWORDS_LEAD = False, KEYWORDS_LEAD - {"coproc"}
+    try:
+        yield
+    finally:
+        COPROC_PREFIX, KEYWORDS_LEAD = saved
+
+
+def both_readings(command, judge):
+    """[judge()] or, when `command` mentions coproc, [judge(), judge() under
+    coproc_as_command()]: the caller keeps the stricter result."""
+    out = [judge()]
+    if "coproc" in command:
+        with coproc_as_command():
+            out.append(judge())
+    return out
+
+
+def _coproc_name_at(words, j):
+    """words[j] is `coproc NAME <compound>` with NAME not a reserved word."""
+    if words[j].value != "coproc" or words[j].quoted or j + 2 >= len(words):
+        return False
+    name, body = words[j + 1], words[j + 2]
+    return (name.quoted or name.value not in RESERVED) and body.value in COPROC_BODY and not body.quoted
+
+
+def _coproc_head(words):
+    """(starts, nest) for a segment: whether a leading `coproc` keyword starts a
+    coprocess here, and how many compound commands its leading keywords open
+    (minus those they close; after a `coproc`, only those of its body). Linear
+    in the leading words."""
+    j, starts, nest = 0, False, 0
+    while j < len(words) and not words[j].quoted:
+        v = words[j].value
+        if v == "coproc":
+            starts, nest = True, 0  # what opened before it belongs to the parent
+            j += 2 if _coproc_name_at(words, j) else 1
+            continue
+        if v in NEST_OPEN:
+            nest += 1
+        elif v in NEST_CLOSE:
+            nest -= 1
+        elif v not in KEYWORDS_LEAD:
+            break
+        j += 1
+    return starts, nest
+
+
 def _coproc_named(words):
     """The words bash runs for `[time|!|…] coproc NAME compound …` (nested ones
     too: `coproc A { coproc B if …`), else None. zsh only ever runs the first
@@ -469,8 +537,7 @@ def _coproc_named(words):
     reading anyway (`for` head, lone `}`). One pass over the leading words."""
     j, k = 0, None
     while j < len(words) and words[j].value in KEYWORDS_LEAD and not words[j].quoted:
-        body = words[j + 2] if words[j].value == "coproc" and j + 2 < len(words) else None
-        if body is not None and body.value in COPROC_BODY and not body.quoted:
+        if _coproc_name_at(words, j):
             j = k = j + 2  # skip NAME; the compound keyword is next
         else:
             j += 1
@@ -494,12 +561,18 @@ def walk(command, depth=0, vars_=None, bodies=None):
     prev = None  # previous Simple in the current pipeline
     twin, arm = None, False  # bash reading of a `coproc NAME compound` link
     segs = []
+    scope = 0  # compound commands still open inside a coprocess body
     for words, redirs, sep in _raw_segments(lex(text), bodies):
-        segs.append((words, redirs, sep, False))
-        named = _coproc_named(words)
+        sub = False
+        if COPROC_PREFIX:
+            starts, nest = _coproc_head(words)
+            sub = scope > 0 or starts
+            scope = max(0, scope + nest) if sub else 0
+        segs.append((words, redirs, sep, False, sub))
+        named = _coproc_named(words) if COPROC_PREFIX else None
         if named is not None:
-            segs.append((named, redirs, sep, True))
-    for words, redirs, sep, is_twin in segs:
+            segs.append((named, redirs, sep, True, sub))
+    for words, redirs, sep, is_twin, sub in segs:
         if is_twin:  # same pipeline slot as the zsh reading just walked
             prev, after = before, prev
         else:
@@ -543,7 +616,8 @@ def walk(command, depth=0, vars_=None, bodies=None):
             else:
                 subs.extend((s, "arg") for s in target.subs)
                 c.redirects.append((op, fd, _expand(target.value, vars_)))
-        if not c.argv:
+        c.subshell = sub
+        if not c.argv and not sub:
             vars_.update(c.assigns)  # `A=x;` applies to later commands
         # commands inside $(…) run first
         for sub, how in subs:
@@ -553,6 +627,9 @@ def walk(command, depth=0, vars_=None, bodies=None):
                     inner.parent = c
                 out.append(inner)
         expanded = _unwrap(c, depth, vars_, bodies)
+        if sub:
+            for e in expanded:
+                e.subshell = True
         if prev is not None:
             prev.pipe_next.extend(expanded[:1])
             for e in expanded[:1]:

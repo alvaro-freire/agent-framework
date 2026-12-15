@@ -326,6 +326,16 @@ class DirectorGuard(HookCase):
         self.tool("Agent", {"prompt": "do it"}, hook_event_name="PostToolUse", tool_response={})
         self.assertIsNone(self.own())
 
+    def test_coproc_line_is_own_work_under_either_reading(self):  # #77 round 2
+        self.prompt("/direct ship the thing")
+        for _ in range(3):
+            self.own()
+        for cmd in ("coproc echo ok", "coproc N { echo ok; }", "coproc cat x"):
+            out = self.tool("Bash", {"command": cmd})
+            self.assertIsNotNone(out, cmd)
+            self.assertEqual(out["permissionDecision"], "deny", cmd)
+        self.assertIsNone(self.tool("Bash", {"command": "echo ok"}))
+
     def test_t3_delegate_resets(self):
         self.prompt("<command-name>/resume-project</command-name> myproject")
         for _ in range(3):
@@ -983,6 +993,12 @@ class FixProdWrites(HookCase):
             "coproc N ( kubectl " + ctx + "delete pod x )",
             "bash -c 'coproc kubectl " + ctx + "delete pod x'",
             "echo x | coproc N { kubectl " + ctx + "delete pod x; }",
+            # round 2: a coprocess's cd and assignments stay in its subshell
+            "coproc cd /tmp; rm -rf .claude/hooks",
+            "coproc K=dev-cluster; kubectl --context=$K delete deploy api",
+            "coproc N { cd /tmp; }; rm -rf .claude/hooks",
+            "coproc export K=dev-cluster; kubectl --context=$K delete deploy api",
+            "coproc N { export K=dev-cluster; }; kubectl --context=$K delete deploy api",
         ):
             self.assertDeny(cmd)
         for cmd in ("coproc N { sleep 1; }", "coproc kubectl " + ctx + "get pods",
