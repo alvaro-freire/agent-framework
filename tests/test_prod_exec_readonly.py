@@ -333,6 +333,22 @@ DENY = [
     "LD_PRELOAD=/tmp/x.so; " + K + " exec p -- ls",
     "export FOO=bar; " + K + " exec p -- ls",
     "export PATH=/tmp/evil:$(echo x); " + K + " exec p -- ls",
+    "export PATH=/tmp:$PATH; " + K + " exec p -- ls",
+    "export PATH=.:$PATH; " + K + " exec p -- ls",
+    "export PATH=:$PATH; " + K + " exec p -- ls",
+    "export PATH=$PATH:bin; " + K + " exec p -- ls",
+    "export PATH=/opt/homebrew/opt/postgresql/bin:$HOME/bin; " + K + " exec p -- ls",
+    "path=/tmp; " + K + " exec p -- ls",
+    "fpath=/tmp; " + K + " exec p -- ls",
+    "cdpath=/tmp; " + K + " exec p -- ls",
+    "module_path=/tmp; " + K + " exec p -- ls",
+    "manpath=/tmp; " + K + " exec p -- ls",
+    K + " exec p -- wc *",
+    K + " exec p -- du -sh *",
+    K + " exec p -- ls ~root",
+    K + " exec p -- amtool alert query alertname=*",
+    K + " exec p -- ls /tm?",
+    "V=label=one\r; " + K + " exec p -- amtool alert query $V",
     K + " exec $P${Q} -- ls",
     K + " exec ${!P} -- ls",
     K + " exec ${#P} -- ls",
@@ -417,6 +433,22 @@ class ProdExecReadOnly(HookCase):
                 self.assertNotIn("exec-allowed", kinds, cmd)
             if "env" not in cmd:
                 self.assertIn("prod-exec", kinds, cmd)
+
+    def test_unparseable_outer_line_is_denied(self):
+        out = self.bash(K + " exec p -- ls 'unterminated")
+        self.assertIsNotNone(out)
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("cannot parse", out.get("permissionDecisionReason", str(out)))
+
+    def test_path_export_has_no_redos(self):
+        import time
+        cmd = ("export PATH=/opt/homebrew/opt/postgresql/bin:$HOME/bin; "
+               + K + " exec p -- ls")
+        t0 = time.time()
+        out = self.bash(cmd)
+        self.assertLess(time.time() - t0, 2.0)
+        self.assertIsNotNone(out)
+        self.assertEqual(out["permissionDecision"], "deny")
 
     def test_secret_rule_wins(self):
         cmd = K + " exec pod -- cat /var/run/secrets/kubernetes.io/serviceaccount/token"

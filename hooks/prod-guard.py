@@ -2175,7 +2175,19 @@ def judge_script(script):
 # `bash -c`, …) means no route. Quoted data (SQL, patterns) is never scanned here.
 SAFE_VAR_VALUE = re.compile(r"[A-Za-z0-9._/:=@,+-]*")
 ASSIGN_HEAD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
-PATH_EXPORT = re.compile(r"PATH=(?:[A-Za-z0-9._/+-]+|:|\$PATH|\$\{PATH\})+")
+PATH_DIRS = ("/opt/homebrew/share/google-cloud-sdk/bin", "/opt/homebrew/bin", "/usr/local/bin", "/opt/bin")
+ASSIGN_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")   # lowercase names alias zsh specials (path, fpath, cdpath, ...)
+OUTER_URL_ARG = re.compile(r"https?://[A-Za-z0-9._:/?=&%@,+-]*")
+
+
+def path_export_ok(word):
+    """`PATH=` + `:`-separated components, each `$PATH`, `${PATH}` or a fixed absolute dir.
+    Split-based (no nested quantifiers, so no backtracking)."""
+    if not word.startswith("PATH="):
+        return False
+    return all(c in PATH_DIRS or c in ("$PATH", "${PATH}") for c in word[5:].split(":"))
+
+
 OUTER_KUBECTL = re.compile(r"kubectl|k|/(?:usr/)?(?:local/)?bin/kubectl|/opt/homebrew/bin/kubectl")
 OUTER_TIMEOUT_N = re.compile(r"\d+[smhd]?")
 OUTER_ECHO_ARG = re.compile(r"[\w.,:/=+ -]*")
@@ -2212,7 +2224,9 @@ def outer_segments(text):
 
     while i < n:
         ch = text[i]
-        if ch in " \t\r":
+        if ch == "\r":
+            raise ValueError("carriage return")
+        if ch in " \t":
             end_word(i)
             i += 1
             continue
@@ -2290,12 +2304,27 @@ def _plain_word(w):
     return all(k in "bsd" for k, _t in w[1])
 
 
+def _bare_glob(w, url_ok=False):
+    """An unquoted `*`, `[`, `?` (a curl/wget URL may carry `?`) or a leading `~` in a bare fragment."""
+    for idx, (k, t) in enumerate(w[1]):
+        if k != "b":
+            continue
+        if "*" in t or "[" in t or (idx == 0 and t.startswith("~")):
+            return True
+        if "?" in t and not (url_ok and OUTER_URL_ARG.fullmatch(w[0])):
+            return True
+    return False
+
+
 def _outer_command_ok(words, piped):
     w0 = words[0]
+    url_ok = any(_plain_word(a) and _cooked(a) in ("curl", "wget") for a in words)
+    if any(_bare_glob(a, url_ok) for a in words):
+        return False
     kind0, head = w0[1][0]
     m = ASSIGN_HEAD.match(head) if kind0 == "b" else None
     if m:  # NAME=value, alone: one bare word or one quoted string of the safe charset
-        if len(words) != 1 or piped or m.group(1) in ASSIGN_DENY or m.group(1).startswith(ASSIGN_DENY_PREFIX):
+        if len(words) != 1 or piped or not ASSIGN_NAME.fullmatch(m.group(1)) or m.group(1) in ASSIGN_DENY or m.group(1).startswith(ASSIGN_DENY_PREFIX):
             return False
         rest = head[m.end():]
         if len(w0[1]) == 1:
@@ -2307,7 +2336,7 @@ def _outer_command_ok(words, piped):
         return bool(SAFE_VAR_VALUE.fullmatch(val))
     raw = w0[0]
     if raw == "export":
-        return len(words) == 2 and not piped and bool(PATH_EXPORT.fullmatch(words[1][0]))
+        return len(words) == 2 and not piped and path_export_ok(words[1][0])
     args = words[1:]
     if raw == "echo":
         return all(_plain_word(a) and OUTER_ECHO_ARG.fullmatch(_cooked(a)) for a in args)
