@@ -640,8 +640,11 @@ def _from_script(c, script, how, depth, vars_, bodies):
     return inner or [c]
 
 
-def feed_shell_from_echo(cmds, depth=0):
-    """`echo 'cmd' | sh` and `printf … | bash`: the echoed text as commands."""
+def feed_shell_from_echo(cmds, depth=0, unparsable=None):
+    """`echo 'cmd' | sh` and `printf … | bash`: the echoed text as commands.
+    Text that does not parse raises ParseError (fail closed), unless
+    `unparsable` is a list: then a marker is appended to it and the commands
+    parsed so far are kept, so the caller can fail closed on that part alone."""
     extra = []
     for c in cmds:
         if c.name in ("echo", "printf") and c.pipe_next and c.pipe_next[0].name in SHELLS:
@@ -651,7 +654,9 @@ def feed_shell_from_echo(cmds, depth=0):
                     x.via.add("shell")
                     extra.append(x)
             except ParseError:
-                raise ParseError("unparsable text piped to a shell")  # fail closed
+                if unparsable is None:
+                    raise ParseError("unparsable text piped to a shell")  # fail closed
+                unparsable.append(text)
     return extra
 
 
@@ -659,6 +664,16 @@ def all_commands(command):
     """walk() plus commands fed to a shell through `echo … | sh`."""
     cmds = walk(command)
     return cmds + feed_shell_from_echo(cmds)
+
+
+def all_commands_partial(command):
+    """(commands, unparsable): like all_commands, but a ParseError in the
+    nested `echo … | sh` text does not discard the commands parsed so far.
+    `unparsable` lists the piped texts that did not parse (empty when none).
+    A ParseError in the line itself still raises."""
+    cmds = walk(command)
+    bad = []
+    return cmds + feed_shell_from_echo(cmds, unparsable=bad), bad
 
 
 # ---------------------------------------------------------------- raw helpers

@@ -587,7 +587,7 @@ def direct_work(tool, inp, cwd=None):
     cmd = inp.get("command")
     if isinstance(cmd, str) and shellparse is not None:
         try:
-            cmds = shellparse.all_commands(cmd)
+            cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
         except ValueError:
             cmds = []
         for c in cmds:
