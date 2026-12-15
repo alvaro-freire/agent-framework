@@ -328,7 +328,7 @@ def log(data, event, **extra):
     rec.update(extra)
     try:
         os.makedirs(os.path.dirname(OBSERVE_LOG), exist_ok=True)
-        with open(OBSERVE_LOG, "a") as f:
+        with open(OBSERVE_LOG, "a", errors="backslashreplace") as f:  # a lone surrogate must not crash the hook
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
@@ -483,10 +483,15 @@ def free_bash(command, cwd=None):
         return False
     if piped_bad or trap_bad:
         return False
-    # #70: each trap body is its own line, from the line's starting and final cwd.
-    end = shellparse.final_cwd(cmds, cwd)
-    return free_line(cmds, cwd) and all(
-        free_line(b, at) for _t, b in bodies for at in dict.fromkeys((cwd, end)))
+    if not free_line(cmds, cwd):
+        return False
+    # #70: each trap body is its own line, from every directory the line may
+    # `cd` to. Unknown directories, over budget or any error: not free.
+    try:
+        plan = shellparse.trap_plan(cmds, bodies, cwd)
+        return plan is not None and all(free_line(b, at) for _t, b, at in plan)
+    except Exception:
+        return False
 
 
 def free_line(cmds, cwd):
@@ -600,6 +605,8 @@ def direct_work(tool, inp, cwd=None):
             cmds, _, bodies, trap_bad = shellparse.all_commands_isolated(cmd)
         except ValueError:
             cmds, bodies, trap_bad = [], [], []
+        except Exception:  # #70 round 2: a crash is a finding, never a pass
+            cmds, bodies, trap_bad = [], [], ["unparsable-trap"]
         for text in trap_bad:  # #70: a trap body that cannot be checked
             found.append(("unparsable-trap", text[:200]))
         for c in cmds + [x for _t, b in bodies for x in b]:  # each body judged alone

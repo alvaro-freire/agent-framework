@@ -57,6 +57,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
@@ -117,7 +118,16 @@ def merge_repo(args, cwd):
     return m.group(1) if m else None
 
 
+_BRANCH = {}  # cwd -> branch, for one evaluate() run (#70: bodies x cwds)
+
+
 def current_branch(cwd):
+    if cwd not in _BRANCH:
+        _BRANCH[cwd] = _current_branch(cwd)
+    return _BRANCH[cwd]
+
+
+def _current_branch(cwd):
     try:
         out = subprocess.run(  # noqa: S603 — list argv, no shell
             [GIT, "-C", cwd, "symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -267,6 +277,7 @@ UNPARSABLE_TRAP_MSG = (
     "the trap is set, does not parse, or nests too deep). Write the trap body "
     "out literally in single quotes, or run its commands directly."
 )
+TRAP_DEADLINE = 2.0  # seconds for all trap bodies of one line; then fail closed
 
 
 def judge_line(cmds, cwd, verdicts):
@@ -283,6 +294,25 @@ def judge_line(cmds, cwd, verdicts):
     return cwd
 
 
+def judge_traps(cmds, bodies, cwd, verdicts):
+    """#70: each trap body is its own line, judged from every directory the
+    line may `cd` to; a `cd` inside it does not move the commands around it.
+    False (fail closed) when the directories are unknown, the budget or the
+    deadline is exceeded, or anything raises."""
+    try:
+        plan = shellparse.trap_plan(cmds, bodies, cwd)
+        if plan is None:
+            return False
+        deadline = time.monotonic() + TRAP_DEADLINE
+        for _text, body, at in plan:
+            if time.monotonic() > deadline:
+                return False
+            judge_line(body, at, verdicts)
+        return True
+    except Exception:
+        return False
+
+
 def evaluate(command, cwd):
     """The strongest verdict over every simple command: deny beats ask."""
     cwd = cwd or os.getcwd()
@@ -291,6 +321,7 @@ def evaluate(command, cwd):
         return hit
     if shellparse is None:
         return None
+    _BRANCH.clear()
     try:
         cmds, unparsable, bodies, trap_bad = shellparse.all_commands_isolated(command)
     except ValueError:
@@ -300,14 +331,11 @@ def evaluate(command, cwd):
         # Fail closed for the piped-to-shell text alone: the commands parsed
         # from the rest of the line are still judged below.
         verdicts.append(("deny", UNPARSABLE_PIPED_MSG))
-    if trap_bad:
+    judge_line(cmds, cwd, verdicts)
+    # #70: the line's own verdicts come first; a trap that cannot be checked
+    # (or any error while judging the bodies) adds a deny, never an allow.
+    if trap_bad or (bodies and not judge_traps(cmds, bodies, cwd, verdicts)):
         verdicts.append(("deny", UNPARSABLE_TRAP_MSG))
-    end = judge_line(cmds, cwd, verdicts)
-    for _text, body in bodies:
-        # #70: each trap body is its own line, from the line's starting cwd and
-        # from its final cwd; a `cd` inside it does not move the commands around it.
-        for at in dict.fromkeys((cwd, end)):
-            judge_line(body, at, verdicts)
     for want in ("deny", "ask"):
         for v in verdicts:
             if v[0] == want:

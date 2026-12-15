@@ -4029,6 +4029,9 @@ def sets_xtrace(c):
         a == "-o" and args[i + 1 : i + 2] == ["xtrace"] for i, a in enumerate(args))
 
 
+TRAP_DEADLINE = 2.0  # seconds for all trap bodies of one line (#70)
+
+
 def evaluate(command, cfg, cwd=None, tainted_files=None):
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
@@ -4053,14 +4056,21 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     if bodies:
         saved = (_EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK)
         try:
-            start = cwd or "/"
-            for text, body in bodies:
-                # From the line's starting and final cwd, on a read-only snapshot
-                # of what was tainted before or after the line.
-                for at in dict.fromkeys((start, shellparse.final_cwd(cmds, start))):
-                    snapshot = Taint(before + list(tainted_files))
-                    for kind, reason in evaluate_line(text, body, cfg, at, snapshot):
-                        found.append((kind, "trap body: " + reason))
+            # From every directory the line may `cd` to, on a read-only snapshot
+            # of what was tainted before or after the line (round 2: no guess
+            # of which `cd` ran; unknown directories or over budget: fail closed).
+            plan = shellparse.trap_plan(cmds, bodies, cwd or "/")
+            if plan is None:
+                raise shellparse.ParseError("trap body: directories unknown or over budget")
+            deadline = time.monotonic() + TRAP_DEADLINE
+            for text, body, at in plan:
+                if time.monotonic() > deadline:
+                    raise shellparse.ParseError("trap bodies: over the time budget")
+                snapshot = Taint(before + list(tainted_files))
+                for kind, reason in evaluate_line(text, body, cfg, at, snapshot):
+                    found.append((kind, "trap body: " + reason))
+        except Exception as exc:  # any error in the trap pass: fail closed (main denies)
+            raise shellparse.ParseError("trap body cannot be checked: " + repr(exc)[:120])
         finally:
             _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK = saved
     return found
@@ -4280,7 +4290,7 @@ def record(data, rec):
     base.update(rec)
     try:
         os.makedirs(os.path.dirname(OBSERVE_LOG), exist_ok=True)
-        with open(OBSERVE_LOG, "a") as f:
+        with open(OBSERVE_LOG, "a", errors="backslashreplace") as f:  # a lone surrogate must not crash the hook
             f.write(json.dumps(base, ensure_ascii=False) + "\n")
     except OSError:
         pass

@@ -99,7 +99,7 @@ class PerfTrap(unittest.TestCase):
             "sequential": "; ".join("trap 'rm -f /tmp/f%d' EXIT" % i for i in range(2000)),
             "nested": nested,
             "big_body": "trap '" + "; ".join("echo %d" % i for i in range(3000)) + "' EXIT",
-            "many_short": "; ".join("trap 'trap \"true\" INT; true' EXIT" for _ in range(150)),
+            "many_short": "; ".join("trap 'trap \"true %d\" INT; true' EXIT" % i for i in range(150)),
         }
 
     def test_parser_bounded_and_fails_closed_over_budget(self):
@@ -187,7 +187,7 @@ class ProdGuardTrapInProcess(unittest.TestCase):
             pg.evaluate("trap 'cd /elsewhere; ls' EXIT; ls", {}, "/start")
         finally:
             pg.prod_reason = orig
-        self.assertEqual(seen, [("trap", "/start"), ("ls", "/start"), ("ls", "/elsewhere")])
+        self.assertEqual(seen, [("trap", "/start"), ("ls", "/start"), ("ls", "/elsewhere"), ("ls", "/elsewhere")])
         pg.evaluate("ls", {}, "/a")
         self.assertEqual(pg._EVAL_COMMAND, "ls")
         pg.evaluate("trap 'cd /b; ls' EXIT; ls", {}, "/a")
@@ -218,7 +218,7 @@ class GuardGitTrap(tg.R3Base):
         seen = []
         gg.check_segment = lambda argv, cwd: seen.append((argv[0], cwd))
         gg.evaluate("trap 'cd /elsewhere; git status' EXIT; git status", "/start")
-        self.assertEqual(seen, [("trap", "/start"), ("git", "/start"), ("git", "/elsewhere")])
+        self.assertEqual(seen, [("trap", "/start"), ("git", "/start"), ("git", "/elsewhere"), ("git", "/elsewhere")])
 
 
 class DirectorTrap(unittest.TestCase):
@@ -247,7 +247,7 @@ class DirectorTrap(unittest.TestCase):
         seen = []
         dg.free_command = lambda c, cwd, moved=False: seen.append((c.argv[0], cwd)) or True
         dg.free_bash("trap 'cd /elsewhere; ls' EXIT; ls", "/start")
-        self.assertEqual(seen, [("trap", "/start"), ("ls", "/start"), ("ls", "/elsewhere")])
+        self.assertEqual(seen, [("trap", "/start"), ("ls", "/start"), ("ls", "/elsewhere"), ("ls", "/elsewhere")])
 
 
 DEEP = "echo " + '"$(echo ' * 550 + "true" + ')"' * 550  # round 1, item 1
@@ -287,7 +287,10 @@ class Round1(tg.R3Base):
         t = time.time()
         _c, _b, bodies, bad = shellparse.all_commands_isolated(line)
         self.assertLess(time.time() - t, 2.0)
-        self.assertTrue(bad)  # 1000 bodies: over the body budget, fail closed
+        self.assertEqual((len(bodies), bad), (1, []))  # round 2: the same body is judged once
+        line = "".join("v%d=1;trap 'true %d' EXIT;" % (i, i) for i in range(1000))
+        _c, _b, bodies, bad = shellparse.all_commands_isolated(line)
+        self.assertTrue(bad)  # 1000 distinct bodies: over the body budget, fail closed
         _c, _b, _bodies, bad = shellparse.all_commands_isolated("trap '%s' EXIT" % ("€" * 22000))
         self.assertTrue(bad)  # 66 KB of UTF-8 > 64 KiB
 
@@ -300,8 +303,8 @@ class Round1(tg.R3Base):
         self.denied(["T=trap; $T \"$(cat f)\" EXIT"], hook="guard-git.py")
 
     def test_5_empty_unquoted_word_dropped(self):
-        self.denied(["X=; trap $X 'cat .env' EXIT", "X=''; trap $X 'cat .env' EXIT"], word="secret")
-        self.denied(["X=; trap $X '%s' EXIT" % PROD], word="prod")
+        # round 2: an unquoted $X in a trap operand fails closed
+        self.denied(["X=; trap $X 'cat .env' EXIT", "X=''; trap $X 'cat .env' EXIT", "X=; trap $X '%s' EXIT" % PROD])
         self.assertIsNotNone(self.sh("X=; trap $X 'git push --force origin main' EXIT", hook="guard-git.py"))
         self.allowed(["X=; trap \"$X\" INT", "trap '' INT"])
 
@@ -313,9 +316,10 @@ class Round1(tg.R3Base):
     def test_7_late_assignment(self):
         self.denied(["trap 'eval $X' EXIT; X='cat .env'", "trap '$X' EXIT; X='cat .env'",
                      "trap 'cat $F' EXIT; F=.env"])
-        self.denied(["trap 'cat $F' EXIT; F=.env"], word="secret")
         self.denied(["trap '$X' EXIT", "trap 'eval $X' EXIT", "trap 'source $X' EXIT"])  # unknown command
-        self.allowed(["trap 'rm -f \"$tmp\"' EXIT", "tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT; tmp=/tmp/y"])
+        self.allowed(["trap 'rm -f \"$tmp\"' EXIT"])
+        # round 2: reassigned after the trap: its value when the trap runs is not guessed
+        self.denied(["tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT; tmp=/tmp/y"])
 
     def test_8_body_judged_from_final_cwd_too(self):
         gg = tg.load_hook("guard-git")
@@ -333,6 +337,168 @@ class Round1(tg.R3Base):
         pg.prod_reason = lambda c, cfg, cwd, *a, **k: seen.append((c.argv[0], cwd)) or orig(c, cfg, cwd, *a, **k)
         pg.evaluate("cd /b && trap 'ls' EXIT", {}, "/a")
         self.assertEqual(seen, [("trap", "/b"), ("ls", "/a"), ("ls", "/b")])
+
+
+SURROGATE = "\ud800"  # a lone surrogate: str.encode("utf-8") raises (round 2, item a)
+CHAIN = 1000
+# round 2, item b: guard-git ran current_branch per push x body x cwd (5 s timeout = allow)
+SLOW = "git add -A; cd /tmp; F=x;" + "trap 'echo $F;git push;git push;git push;' EXIT;" * 66 + "F=y"
+SLOW_DISTINCT = "git add -A; cd /tmp; " + "".join(
+    "trap 'echo %d;git push;git push;git push;' EXIT;" % i for i in range(66))
+LATE = ["trap 'cat $F' EXIT; exit; F=.env", "trap 'cat $F' EXIT; false || F=.env",
+        "trap 'cat $F' EXIT; eval 'F=.env'", "X='F=.env'; trap 'cat $F' EXIT; eval \"$X\"",
+        "N=F; trap 'cat $F' EXIT; read $N", "trap 'cat $F' EXIT; read F", "trap 'cat $F' EXIT; printf -v F .env",
+        "trap 'cat $F' EXIT; for F in .env; do :; done", "trap 'cat $F' EXIT; ((F=1))",
+        "trap 'cat $F' EXIT; declare F=.env", "F=.env; false && F=public; trap 'cat $F' EXIT",
+        "trap 'cat $F' EXIT; source ./x", "trap 'cat $1' EXIT; set -- .env", "N=F; trap 'cat ${!N}' EXIT",
+        "trap 'rm -rf $PWD/x' EXIT; cd /", "trap 'trap \"cat $F\" INT' EXIT"]
+BARE = ["trap 'cat .env'${IFS}EXIT", "trap 'cat .env' {EXIT,INT}", "trap 'cat .env' EXI?",
+        "trap 'cat .env' $SIG", "T=trap; $T 'echo hi' EXIT", "trap 'cat .env'$(echo) EXIT"]
+
+
+class Round2(tg.R3Base):
+    """PR #79 review round 2: fail closed instead of guessing the line's state."""
+
+    def test_r2_1_exception_in_trap_pass_denies(self):
+        line = "git add -A; trap 'echo %s' EXIT" % SURROGATE
+        _c, _b, _bodies, bad = shellparse.all_commands_isolated(line)
+        self.assertTrue(bad)
+        # the error stays on that body: the other bodies are still judged
+        bodies, bad = bodies_of("trap 'echo %s' EXIT; trap 'cat .env' INT" % SURROGATE)
+        self.assertTrue(bad)
+        self.assertIn(["cat", ".env"], [a for b in bodies for a in b])
+        out = self.sh(line, hook="guard-git.py")
+        self.assertDeny(out, "guard-git surrogate")
+        self.assertIn("git add", out["permissionDecisionReason"])  # the outer decision is kept
+        self.denied(["cat .env; trap 'echo %s' EXIT" % SURROGATE, "trap 'echo %s; cat .env' EXIT" % SURROGATE])
+        dg = tg.load_hook("director-guard")
+        self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})])
+        self.assertFalse(dg.free_bash(line, "/"))
+
+    def test_r2_1_any_error_fails_closed(self):
+        orig_bodies, orig_plan = shellparse.trap_bodies, shellparse.trap_plan
+
+        def boom(*_a, **_k):
+            raise KeyError("x")
+
+        try:
+            shellparse.trap_bodies = boom
+            cmds, _b, bodies, bad = shellparse.all_commands_isolated("git status; trap 'ls' EXIT")
+            self.assertEqual(([c.argv[0] for c in cmds], bodies, bad), (["git", "trap"], [], ["unparsable-trap"]))
+        finally:
+            shellparse.trap_bodies = orig_bodies
+        gg, dg, pg = tg.load_hook("guard-git"), tg.load_hook("director-guard"), tg.load_hook("prod-guard")
+        try:
+            gg.shellparse.trap_plan = dg.shellparse.trap_plan = pg.shellparse.trap_plan = boom
+            v = gg.evaluate("trap 'ls' EXIT", "/a")
+            self.assertEqual(v, ("deny", gg.UNPARSABLE_TRAP_MSG))
+            self.assertFalse(dg.free_bash("trap 'ls' EXIT", "/a"))
+            with self.assertRaises(ValueError):  # main() denies on it
+                pg.evaluate("trap 'ls' EXIT", {}, "/a")
+        finally:
+            gg.shellparse.trap_plan = dg.shellparse.trap_plan = pg.shellparse.trap_plan = orig_plan
+
+    def test_r2_2_bounded_and_branch_cached(self):
+        for line in (SLOW, SLOW_DISTINCT):
+            t = time.time()
+            out = self.sh(line, hook="guard-git.py")
+            self.assertLess(time.time() - t, 3.0, line[:40])
+            self.assertDeny(out, line[:40])
+        gg = tg.load_hook("guard-git")
+        calls = []
+        orig = gg._current_branch
+        gg._current_branch = lambda cwd: calls.append(cwd) or orig(cwd)
+        gg.evaluate(SLOW_DISTINCT.replace("git add -A; ", ""), self.dir)
+        self.assertLessEqual(len(calls), 2)  # one lookup per cwd (/tmp and the start)
+
+    def test_r2_2_over_budget_denies(self):
+        gg, pg = tg.load_hook("guard-git"), tg.load_hook("prod-guard")
+        line = "trap 'git status' EXIT; trap 'git log' INT"
+        self.assertIsNone(gg.evaluate(line, "/a"))
+        saved = shellparse.TRAP_MAX_JUDGEMENTS
+        try:
+            gg.shellparse.TRAP_MAX_JUDGEMENTS = 1
+            self.assertEqual(gg.evaluate(line, "/a"), ("deny", gg.UNPARSABLE_TRAP_MSG))
+            self.assertIsNone(gg.shellparse.trap_plan(*self._plan_args(line)))
+        finally:
+            gg.shellparse.TRAP_MAX_JUDGEMENTS = saved
+        gg.TRAP_DEADLINE = pg.TRAP_DEADLINE = -1.0
+        self.assertEqual(gg.evaluate(line, "/a"), ("deny", gg.UNPARSABLE_TRAP_MSG))
+        with self.assertRaises(ValueError):
+            pg.evaluate(line, {}, "/a")
+        many_cd = "".join("cd /d%d; " % i for i in range(shellparse.TRAP_MAX_CWDS)) + "trap 'ls' EXIT"
+        self.assertIsNone(shellparse.trap_plan(*self._plan_args(many_cd)))
+        self.denied([many_cd])
+
+    @staticmethod
+    def _plan_args(line):
+        cmds, _b, bodies, _bad = shellparse.all_commands_isolated(line)
+        return cmds, bodies, "/a"
+
+    def test_r2_3_variable_chain_linear(self):
+        sizes = {}
+        for n in (CHAIN, 2 * CHAIN):
+            line = "".join("v%d=$v%d;" % (i, i + 1) for i in range(n)) + "trap 'echo $v0' EXIT;" * n
+            t = time.time()
+            cmds, _b, bodies, bad = shellparse.all_commands_isolated(line)
+            self.assertLess(time.time() - t, 2.0, n)
+            sizes[n] = sum(len(c.trap_vars or {}) for c in cmds)
+            self.assertLessEqual(sizes[n], 2 * n)  # a few names per trap, not the chain
+            self.assertEqual((len(bodies), bad), (2, []))
+        self.assertEqual(sizes[2 * CHAIN], 2 * sizes[CHAIN])
+
+    def test_r2_4_bare_operands_fail_closed(self):
+        for line in BARE:
+            _c, _b, _bodies, bad = shellparse.all_commands_isolated(line)
+            self.assertTrue(bad, line)
+        self.denied(BARE)
+        self.denied(BARE, hook="guard-git.py", word="trap")
+
+    def test_r2_4_late_values_fail_closed(self):
+        for line in LATE:
+            _c, _b, _bodies, bad = shellparse.all_commands_isolated(line)
+            self.assertTrue(bad, line)
+        self.denied(LATE)
+        self.denied(["trap 'git push --force origin $B' EXIT; B=main"], hook="guard-git.py")
+
+    def test_r2_4_every_cd_target(self):
+        gg = tg.load_hook("guard-git")
+        seen = []
+        gg.check_segment = lambda argv, cwd: seen.append((argv[0], cwd))
+        gg.evaluate("false && cd /b; trap 'git status' EXIT", "/a")
+        self.assertEqual([c for a, c in seen if a == "git"], ["/a", "/b"])
+        seen.clear()
+        gg.evaluate("cd /b; cd /nonexistent; trap 'git status' EXIT", "/a")
+        self.assertEqual([c for a, c in seen if a == "git"], ["/a", "/b", "/nonexistent"])
+        seen.clear()
+        gg.evaluate("trap 'cd /b' INT; trap 'git status' EXIT", "/a")
+        self.assertIn(("git", "/b"), seen)
+        pg = tg.load_hook("prod-guard")
+        seen, orig = [], pg.prod_reason
+        pg.prod_reason = lambda c, cfg, cwd, *a, **k: seen.append((c.argv[0], cwd)) or orig(c, cfg, cwd, *a, **k)
+        pg.evaluate("false && cd /b; trap 'ls' EXIT", {}, "/a")
+        self.assertEqual([c for a, c in seen if a == "ls"], ["/a", "/b"])
+        dg = tg.load_hook("director-guard")
+        seen = []
+        dg.free_command = lambda c, cwd, moved=False: seen.append((c.argv[0], cwd)) or True
+        dg.free_bash("false && cd /b; trap 'ls' EXIT", "/a")
+        self.assertEqual([c for a, c in seen if a == "ls"], ["/a", "/b"])
+        for line in ("cd \"$D\"; trap 'ls' EXIT", "cd -; trap 'ls' EXIT", "popd; trap 'ls' EXIT",
+                     "cd ~/x*; trap 'ls' EXIT", "cd ~root; trap 'ls' EXIT"):
+            self.assertIsNone(shellparse.trap_plan(*self._plan_args(line)), line)
+            self.assertEqual(gg.evaluate(line, "/a"), ("deny", gg.UNPARSABLE_TRAP_MSG), line)
+            self.assertFalse(dg.free_bash(line, "/a"), line)
+        self.denied(["cd \"$D\"; trap 'ls' EXIT"])
+
+    def test_r2_5_plain_bodies_still_allowed(self):
+        ok = NO_FALSE_DENY + ["tmp=$(mktemp /tmp/x.XXXX); trap 'rc=$?; rm -f \"$tmp\"; exit $rc' EXIT; make",
+                              "trap 'kill $!' EXIT", "cd /tmp && trap 'rm -f x' EXIT",
+                              "trap 'true' EXIT\n" + NO_FALSE_DENY[-1] + "\ntrap - EXIT"]  # per-trap, not first-trap
+        self.allowed(ok)
+        self.allowed(ok, hook="guard-git.py")
+        dg = tg.load_hook("director-guard")
+        for line in ok:
+            self.assertEqual(dg.direct_work("Bash", {"command": line}), [], line)
 
 
 DRIVER = r"""
@@ -359,16 +525,20 @@ class NeverLooserThanMain(tph.MainDenyTable):
     test_every_main_deny_still_denies = None  # runs in test_pysafe_hardening
     # PR #79 review round 1 repros: all deny on this branch (prod-guard).
     ROUND1 = ["git add -A; trap " + shlex.quote(DEEP) + " EXIT", "kubectl version; trap " + shlex.quote(DEEP) + " EXIT",
-              "".join("v%d=1;trap true EXIT;" % i for i in range(1000)), "trap '%s' EXIT" % ("\u20ac" * 22000),
+              "trap '%s' EXIT" % ("\u20ac" * 22000),
               "F=public; trap 'F=.env; cat $F' EXIT", "T=trap; $T \"$(cat f)\" EXIT", "T=trap; $T $'cat .env' EXIT",
               "T=trap; \"$T\" \"$(cat f)\" EXIT", "X=; trap $X 'cat .env' EXIT", "X=''; trap $X 'cat .env' EXIT",
               "X=; trap $X '%s' EXIT" % PROD, "trap '-x; cat .env' EXIT", "trap '-:; %s' EXIT" % PROD,
               "trap 'eval $X' EXIT; X='cat .env'", "trap '$X' EXIT; X='cat .env'", "trap 'cat $F' EXIT; F=.env",
               "cd {HOME}/.claude && trap 'rm -rf hooks' EXIT"]
+    # Round 2 repros (fail closed): all deny on this branch (prod-guard).
+    ROUND2 = ["cat .env; trap 'echo %s' EXIT" % SURROGATE, "false && cd {HOME}/.claude; trap 'rm -rf hooks' EXIT",
+              "cd {HOME}/.claude; cd /nonexistent; trap 'rm -rf hooks' EXIT",
+              "trap 'cd {HOME}/.claude' INT; trap 'rm -rf hooks' EXIT"] + LATE + BARE
 
     def test_main_denies_with_traps(self):
         with open(os.path.join(HERE, "main_deny_cases.json")) as f:
-            cases = [c.replace("{HOME}", self.dir) for c in json.load(f) + self.ROUND1]
+            cases = [c.replace("{HOME}", self.dir) for c in json.load(f) + self.ROUND1 + self.ROUND2]
         wrapped = ["trap 'true' EXIT\n%s\ntrap - EXIT" % c for c in cases]
         path = os.path.join(self.dir, "cases.json")
         with open(path, "w") as f:
@@ -385,7 +555,8 @@ class NeverLooserThanMain(tph.MainDenyTable):
         res = json.loads(r.stdout.strip().splitlines()[-1])
         looser = [c for c, w in zip(cases, wrapped) if res["plain:" + c] and not res["wrapped:" + w]]
         self.assertEqual(looser, [])
-        self.assertEqual([c for c in self.ROUND1 if not res["plain:" + c.replace("{HOME}", self.dir)]], [])
+        self.assertEqual([c for c in self.ROUND1 + self.ROUND2 if not res["plain:" + c.replace("{HOME}", self.dir)]],
+                         [])
         self.assertGreater(sum(res["plain:" + c] for c in cases), 300)
 
 

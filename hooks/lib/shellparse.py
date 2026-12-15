@@ -58,11 +58,24 @@ MAX_DEPTH = 6
 # #70: a trap body is checked as its own line. Budget per checked line.
 TRAP_MAX_BODIES = 200
 TRAP_MAX_BYTES = 64 * 1024
+# The whole trap judgement: (distinct body variants) x (directories) per line,
+# and the directories a line can `cd` to. Over either: fail closed.
+TRAP_MAX_JUDGEMENTS = 400
+TRAP_MAX_CWDS = 16
 # Text outside single quotes that the shell fills in when the trap is set:
 # an unresolved $X, ${…}, $1, $@, $(…) or `…`. The body is then unknown.
 SET_TIME_DYNAMIC = re.compile(r"\$[A-Za-z_{0-9@*(]|`")
 UNRESOLVED = re.compile(r"\$[A-Za-z_{0-9@*]")
 VAR_REF = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
+# A trap operand with unquoted text the shell changes: $X, ${…}, `…`, $(…),
+# brace or glob expansion. What `trap` receives is then unknown (#70 round 2).
+BARE_DYNAMIC = re.compile(r"[$`{}*?\[]")
+# Body parts whose value is not a plain named variable: positional parameters
+# ($1, $@, $*), indirect or length expansion (${!X}, ${#X}).
+BODY_UNKNOWABLE = re.compile(r"\$\{?[1-9@*]|\$\{[!#]")
+# Commands that assign the variables their arguments name.
+ASSIGNERS = {"read", "mapfile", "readarray", "getopts", "printf", "declare", "typeset", "local",
+             "export", "readonly", "unset", "let", "select", "for", "wait"}
 
 
 class ParseError(ValueError):
@@ -70,14 +83,15 @@ class ParseError(ValueError):
 
 
 class Word:
-    __slots__ = ("value", "subs", "quoted", "live", "ansi")
+    __slots__ = ("value", "subs", "quoted", "live", "ansi", "bare")
 
-    def __init__(self, value, subs, quoted, live="", ansi=False):
+    def __init__(self, value, subs, quoted, live="", ansi=False, bare=""):
         self.value = value  # quotes removed; $(…) kept as text
         self.subs = subs    # inner command strings of $(…), `…`, <(…)
         self.quoted = quoted
         self.live = live    # the text outside single quotes: a $X there expands now
         self.ansi = ansi    # holds a $'…' (ANSI-C quoting, decoded by the shell)
+        self.bare = bare    # the text outside any quotes (escaped characters left out)
 
     def __repr__(self):
         return "Word(%r)" % self.value
@@ -106,7 +120,7 @@ class Simple:
         self.trap_raw_body = None  # the same body as written (its $X expand when it runs)
         self.trap_dynamic = False  # a body that cannot be known before it runs
         self.trap_vars = None      # the variables the body names, when the trap is set
-        self.trap_live = None      # the line's variables (as they are at its end)
+        self.trap_bare_dyn = False  # an operand with unquoted $, `, braces or a glob
 
     @property
     def name(self):
@@ -279,7 +293,7 @@ def lex(s):
 
 def _read_word(s, i):
     n, buf, subs, quoted = len(s), [], [], False
-    live, ansi = [], False
+    live, ansi, bare = [], False, []
     while i < n:
         c = s[i]
         if c in " \t\r\n;&|()":
@@ -289,6 +303,7 @@ def _read_word(s, i):
                 j = _match_paren(s, i + 2)
                 subs.append(s[i + 2 : j - 1])
                 buf.append(s[i:j])
+                bare.append("$(")
                 i = j
                 continue
             break
@@ -321,6 +336,7 @@ def _read_word(s, i):
             if s[i + 2 : i + 3] != "(":
                 subs.append(s[i + 2 : j - 1])
             buf.append(s[i:j])
+            bare.append(s[i:j])
             i = j
             continue
         if c == "$" and s[i + 1 : i + 2] == "{":
@@ -329,6 +345,7 @@ def _read_word(s, i):
                 raise ParseError("unterminated ${")
             buf.append(s[i : j + 1])
             live.append(s[i : j + 1])
+            bare.append(s[i : j + 1])
             i = j + 1
             continue
         if c == "`":
@@ -337,12 +354,14 @@ def _read_word(s, i):
                 raise ParseError("unterminated backtick")
             subs.append(s[i + 1 : j])
             buf.append(s[i : j + 1])
+            bare.append("`")
             i = j + 1
             continue
         buf.append(c)
         live.append(c)
+        bare.append(c)
         i += 1
-    return Word("".join(buf), subs, quoted, "".join(live), ansi), i
+    return Word("".join(buf), subs, quoted, "".join(live), ansi, "".join(bare)), i
 
 
 HEREDOC_OP = re.compile(r"(?<!<)<<(-?)\s*(?!__HEREDOC)(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
@@ -528,6 +547,7 @@ def walk(command, depth=0, vars_=None, bodies=None):
             subs.extend((s, "assign" if ASSIGN.match(w.value) else "arg") for s in w.subs)
         c.argv = [_expand(w.value, vars_) for w in rest]
         if "trap" in c.argv:  # #70: only a trap needs this (also `$T` with T=trap)
+            c.trap_bare_dyn = any(BARE_DYNAMIC.search(w.bare) for w in rest)
             for w, a in zip(rest, c.argv):
                 if w.subs or w.ansi or SET_TIME_DYNAMIC.search(_expand(w.live, vars_)) \
                         or c.trap_raw.setdefault(a, w.value) != w.value:
@@ -644,6 +664,10 @@ def _unwrap(c, depth, vars_, bodies):
         if name == "trap":
             # #70: record the body only. `trap` stays one ordinary command
             # (its pipe and redirects untouched); see trap_bodies().
+            if c.trap_bare_dyn:
+                # round 2: `trap 'cat .env'${IFS}EXIT`, `trap $X …`: fail closed
+                c.trap_dynamic = True
+                return [c]
             argv = [a for a in c.argv if a != ""] if c.trap_empty else c.argv
             action = _trap_action(argv)
             if action is not None:
@@ -652,8 +676,7 @@ def _unwrap(c, depth, vars_, bodies):
                 else:
                     c.trap_body = action
                     c.trap_raw_body = c.trap_raw.get(action, action)
-                    c.trap_vars = _named_vars(c.trap_raw_body, vars_)
-                    c.trap_live = vars_  # no copy: read at the end of the line
+                    c.trap_vars = _named_vars(c.trap_raw_body + " " + action, vars_)
             return [c]
         return [c]
     return [c]
@@ -677,15 +700,10 @@ def _trap_action(argv):
 
 
 def _named_vars(text, vars_):
-    """The known variables `text` names, and those their values name: only
-    these, so recording them costs the size of the text, not of `vars_`."""
-    out, todo = {}, VAR_REF.findall(text)
-    while todo:
-        name = todo.pop()
-        if name in vars_ and name not in out:
-            out[name] = vars_[name]
-            todo.extend(VAR_REF.findall(out[name]))
-    return out
+    """The known variables `text` names, as they are now. Values were expanded
+    when assigned, so their own $X are not followed: the cost is the size of
+    the text, never of `vars_` or of a chain of variables (#70 round 2)."""
+    return {name: vars_[name] for name in VAR_REF.findall(text) if name in vars_}
 
 
 def _dash_c(argv):
@@ -736,14 +754,106 @@ def feed_shell_from_echo(cmds, depth=0, unparsable=None):
     return extra
 
 
-def trap_bodies(cmds):
+def _ident_re(name):
+    """`name` written as a variable name (assigned, read, declared, looped
+    over), not as a `$name` / `${name}` reference or part of a path or flag."""
+    return re.compile(r"(?<![\w$\{!#/.\-])" + re.escape(name) + r"(?![\w/.\-])")
+
+
+class _Late:
+    """Which variables may change after a given trap of the line (by its index
+    in the line's command list, and by where its body ends in the text). Built
+    in one pass: the cost is linear in the line, whatever the number of traps
+    or of variables (#70 round 2)."""
+
+    def __init__(self, cmds, command):
+        self.command = command
+        self.counts, self.last, self.last_dynamic = {}, {}, -1
+        self.moves = False  # a `cd`: PWD, OLDPWD, DIRSTACK change
+        self.pos = {}
+        for k, c in enumerate(cmds):
+            names = set(c.assigns)
+            for n in c.assigns:
+                self.counts[n] = self.counts.get(n, 0) + 1
+            if c.argv:
+                if c.name in ("cd", "pushd", "popd"):
+                    self.moves = True
+                if re.search(r"[$`]", c.argv[0]) or c.name in ("source", ".", "eval"):
+                    self.last_dynamic = k  # may assign any variable
+                elif c.name in ASSIGNERS:
+                    names.update(("REPLY", "MAPFILE", "OPTARG", "OPTIND"))
+                    for a in c.argv[1:]:
+                        if re.search(r"[$`]", a):
+                            self.last_dynamic = k
+                        m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", a)
+                        if m:
+                            names.add(m.group(0))
+            for n in names:
+                self.last[n] = k
+
+    def last_written(self, name):
+        """Where `name` is last written as a name in the text (an assignment,
+        `read name`, `for name in`, `((name=1))`, `declare -n r=name`, …), or -1."""
+        if name not in self.pos:
+            p = -1
+            for m in _ident_re(name).finditer(self.command):
+                p = m.start()
+            self.pos[name] = p
+        return self.pos[name]
+
+    def changes(self, name, k, end):
+        """True when `name` may hold another value when the trap at index `k`,
+        whose body ends at `end` in the text, runs."""
+        return (self.counts.get(name, 0) > 1 or self.last.get(name, -1) > k or self.last_dynamic > k
+                or (self.moves and name in ("PWD", "OLDPWD", "DIRSTACK"))
+                or self.last_written(name) >= end)
+
+
+def _reads(text):
+    """The variables `text` reads before assigning them itself: a variable
+    assigned in the body before its first $X is the body's own (`rc=$?; …;
+    exit $rc`), its value is known from the body."""
+    out = set()
+    for name in set(VAR_REF.findall(text)):
+        ref = re.search(r"\$\{?" + re.escape(name) + r"(?![A-Za-z0-9_])", text)
+        own = _ident_re(name).search(text)
+        if own is None or ref is None or ref.start() < own.start():
+            out.add(name)
+    return out
+
+
+def trap_bodies(cmds, command=""):
     """#70: the bodies of the `trap` commands in `cmds`, each as its OWN command
     list, never spliced into `cmds`: [(body text, commands)], plus the texts
     that cannot be checked (dynamic, unparsable, nested too deep, over the
-    budget). Traps inside a body are found the same way, recursively. Each
-    body is parsed once, so the cost is linear in the text."""
+    budget, or naming a variable whose value when the trap runs is not known).
+    Traps inside a body are found the same way, recursively. Each distinct body
+    is parsed once, so the cost is linear in the text.
+
+    Round 2 (fail closed): the state of the line when the trap runs is never
+    guessed. A body is judged with the variables as they are when it is set,
+    and only when none of the variables it reads can change afterwards: a
+    variable assigned (or named by `read`, `for`, `printf -v`, `declare`, …)
+    after the trap anywhere on the line, on any path (`||`, after `exit`,
+    inside `eval`), or assigned twice, makes the body unknown. So does a body
+    read inside another body, or a positional or indirect expansion."""
     bodies, bad = [], []
-    queue, count, size = list(cmds), 0, 0
+    if not any(c.trap_dynamic or c.trap_body is not None for c in cmds):
+        return bodies, bad
+    late = _Late(cmds, command)
+    index = {id(c): k for k, c in enumerate(cmds)}
+    # Where each top-level body ends in the text: found in order from the end
+    # of the previous one, so a wrong match is never later than the real one.
+    # Not found (escaped, or built by eval): from the first `trap` of the line.
+    ends, cursor, first = {}, 0, max(command.find("trap"), 0)
+    for c in cmds:
+        if c.trap_raw_body:
+            p = command.find(c.trap_raw_body, cursor)
+            if p < 0:
+                ends[id(c)] = first
+            else:
+                cursor = ends[id(c)] = p + len(c.trap_raw_body)
+    queue, seen, size = list(cmds), set(), 0
     k = 0
     while k < len(queue):
         c = queue[k]
@@ -753,32 +863,38 @@ def trap_bodies(cmds):
             continue
         if c.trap_body is None:
             continue
-        # The body as filled in when the trap is set, and as written with the
-        # variables of when it is set and of the end of the line: each judged.
         raw = c.trap_raw_body
-        seen, variants = set(), []
-        for text, vs in ((c.trap_body, c.trap_vars), (raw, c.trap_vars),
-                         (raw, _named_vars(raw, c.trap_live or {}))):
-            key = (text, tuple(sorted(vs.items())))
-            if key not in seen:
-                seen.add(key)
-                variants.append((text, vs))
-        for text, vs in variants:
-            count += 1
-            size += len(text.encode("utf-8"))
-            if count > TRAP_MAX_BODIES or size > TRAP_MAX_BYTES:
-                bad.append("too many or too large trap bodies")
-                return bodies, bad
-            try:
-                inner = walk(text, c.depth + 1, dict(vs))
-                inner = inner + feed_shell_from_echo(inner, c.depth + 1, bad)
-            except Exception:  # ParseError, RecursionError, …: fail closed on this body only
-                bad.append(text[:200])
+        try:
+            reads = _reads(raw) | _reads(c.trap_body)
+            at = index.get(id(c))
+            if BODY_UNKNOWABLE.search(raw) or BODY_UNKNOWABLE.search(c.trap_body) or (reads and (
+                    at is None or any(late.changes(n, at, ends.get(id(c), first)) for n in reads))):
+                bad.append(raw[:200])  # its value when the trap runs is not known
                 continue
-            if any(x.argv and (UNRESOLVED.search(x.argv[0]) or (
-                    x.name in ("source", ".") and any(UNRESOLVED.search(a) for a in x.argv[1:])))
-                    for x in inner):
-                bad.append(text[:200])  # `trap '$X' EXIT`, `eval $X`: runs an unknown command
+        except Exception:
+            bad.append(raw[:200])
+            continue
+        # The body as filled in when the trap is set and as written, with the
+        # variables of when it is set (they do not change afterwards: above).
+        for text in dict.fromkeys((c.trap_body, raw)):
+            key = (text, tuple(sorted(c.trap_vars.items())))
+            if key in seen:
+                continue  # the same body again: judged once
+            seen.add(key)
+            try:
+                size += len(text.encode("utf-8"))
+                if len(seen) > TRAP_MAX_BODIES or size > TRAP_MAX_BYTES:
+                    bad.append("too many or too large trap bodies")
+                    return bodies, bad
+                inner = walk(text, c.depth + 1, dict(c.trap_vars))
+                inner = inner + feed_shell_from_echo(inner, c.depth + 1, bad)
+                if any(x.argv and (UNRESOLVED.search(x.argv[0]) or (
+                        x.name in ("source", ".") and any(UNRESOLVED.search(a) for a in x.argv[1:])))
+                        for x in inner):
+                    bad.append(text[:200])  # `trap '$X' EXIT`, `eval $X`: runs an unknown command
+                    continue
+            except Exception:  # ParseError, RecursionError, UnicodeError…: this body fails closed
+                bad.append(text[:200])
                 continue
             bodies.append((text, inner))
             queue.extend(inner)
@@ -787,18 +903,48 @@ def trap_bodies(cmds):
 
 def all_commands_isolated(command):
     """(cmds, piped_unparsable, trap_bodies, trap_unparsable): all_commands_partial
-    plus the trap bodies, each a separate command list (see trap_bodies)."""
+    plus the trap bodies, each a separate command list (see trap_bodies). Any
+    error in the trap pass fails closed on the traps alone: the line's own
+    commands are still returned."""
     cmds, bad = all_commands_partial(command)
-    bodies, trap_bad = trap_bodies(cmds)
+    try:
+        bodies, trap_bad = trap_bodies(cmds, command)
+    except Exception:
+        bodies, trap_bad = [], ["unparsable-trap"]
     return cmds, bad, bodies, trap_bad
 
 
-def final_cwd(cmds, cwd):
-    """The cwd after the `cd`/`pushd` commands of one line."""
-    for c in cmds:
-        if c.argv and c.name in ("cd", "pushd"):
-            cwd = resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
-    return cwd
+def trap_plan(cmds, bodies, cwd):
+    """#70 round 2: [(body text, body commands, cwd)] to judge, or None (fail
+    closed). A trap may run after any `cd` of the line, taken or not (`false
+    && cd x`), and after a `cd` in another trap body: each body is judged from
+    every directory the line or its bodies may `cd` to. A target that cannot
+    be resolved (`cd "$D"`, `cd -`, `popd`, a glob), more than TRAP_MAX_CWDS
+    directories or more than TRAP_MAX_JUDGEMENTS judgements: None."""
+    if not bodies:
+        return []
+    cwds = [cwd]
+    for c in list(cmds) + [x for _t, b in bodies for x in b]:
+        if not c.argv or c.name not in ("cd", "pushd", "popd"):
+            continue
+        args = c.argv[1:]
+        while args and args[0] in ("-P", "-L", "-e", "-@", "--"):
+            args = args[1:]
+        if c.name == "popd" or len(args) > 1 or (c.name == "pushd" and not args):
+            return None
+        target = args[0] if args else "~"
+        if (target == "-" or target[:1] in "+-" and len(target) > 1 or re.search(r"[$`*?\[]", target)
+                or (target.startswith("~") and not re.match(r"~(/|$)", target))):
+            return None
+        for p in list(cwds):
+            q = resolve(target, p)
+            if q not in cwds:
+                cwds.append(q)
+        if len(cwds) > TRAP_MAX_CWDS:
+            return None
+    if len(bodies) * len(cwds) > TRAP_MAX_JUDGEMENTS:
+        return None
+    return [(t, b, at) for t, b in bodies for at in cwds]
 
 
 def all_commands(command):
