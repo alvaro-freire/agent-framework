@@ -16,6 +16,12 @@ K = "kubectl --context gke_x_prodcluster"
 AM = "amtool --alertmanager.url=http://localhost:9093"
 
 ALLOW = [
+    # PR #78 round 4: hyphenated connection values (round 3 false deny)
+    K + " exec db-0 -- mysql -h mysql-db -e \"select 1\"",
+    K + " exec db-0 -- mariadb -D my-app -e \"show tables\"",
+    K + " exec db-0 -- psql -h pg-primary -U app -d my-app -c \"select 1\"",
+    K + " exec db-0 -- sh -c 'mysql -h mysql-db -D \"${MYSQL_DATABASE:-my-app}\" -e \"select 1\"'",
+    K + " exec db-0 -- sh -c 'psql -h pg-primary -U \"${POSTGRES_USER:-app}\" -c \"select 1\"'",
     # observed hits (recs 42-45, 46, 147) and siblings
     K + " -n monitoring exec alertmanager-0 -c alertmanager -- " + AM + " silence query 2>&1 | head -20",
     K + " -n monitoring exec $P -c alertmanager -- " + AM
@@ -229,6 +235,16 @@ DENY = [
     K + " exec p -- psql -c \"select subconninfo from pg_subscription\"",
     K + " exec p -- psql -c \"select * from information_schema.user_mapping_options\"",
     K + " exec p -- psql -c \"select srvoptions from pg_foreign_server\"",
+    # issue #43: SQL quote confusion and credential-catalog gaps
+    K + " exec p -- psql -c \"select 1 as \\\"a'\\\", int4pl(1,2), 2 as \\\"'\\\"\"",
+    K + " exec p -- mysql -e \"select \\\"a'\\\", sys_exec('id'), \\\"'\\\"\"",
+    K + " exec p -- psql -c \"select 1 as \\\"a'\\\", query_to_xml("
+    "chr(115)||chr(101)||chr(116)||chr(118)||chr(97)||chr(108)"
+    "||chr(40)||chr(39)||chr(115)||chr(39)||chr(44)||chr(49)||chr(41)"
+    ", true, true, chr(32)) as q, 2 as \\\"'\\\"\"",
+    K + " exec p -- psql -c \"select * from information_schema._pg_user_mappings\"",
+    K + " exec p -- sh -c 'mysql -D \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- mysql -e 'select * from \"mysql\".user'",
     K + " exec p -- sh -c 'psql -U \"$POSTGRES_PASSWORD\" -c \"select 1\"'",
     K + " exec p -- sh -c 'psql -h \"${DB_SECRET:-x}\" -c \"select 1\"'",
     K + " exec p -- sh -c 'psql -U \"$HOME\" -c \"select 1\"'",
@@ -260,6 +276,60 @@ DENY = [
     K + " exec p -- ls -Z",
     K + " exec p -- wc --files0-from=f",
     K + " exec p -- df --unknown",
+    # PR #78 round 2: SQL tokenizer gaps (issue #43)
+    K + " exec p -- psql -c 'select 1 as \"f()\"'",
+    K + " exec p -- psql -c 'select 1 #\", int4pl(1,2), 2 #'",
+    K + " exec p -- mysql -e \"select 1 #'"
+    "\n, release_all_locks(), uuid() #'\"",
+    K + " exec p -- mariadb -e \"select 1 #'"
+    "\n, release_all_locks(), uuid() #'\"",
+    K + " exec p -- mysql -e \"select sys_exec(0x6964)\"",
+    K + " exec p -- mysql -e \"select * from mysql #c"
+    "\n.user\"",
+    K + " exec p -- psql -c \"select rolname, rolpassword from pg_catalog.U&\\\"pg_sh!0061dow\\\" UESCAPE '!'\"",
+    K + " exec p -- psql -c \"select * from U&\\\"pg_auth!0069d\\\" UESCAPE '!'\"",
+    # PR #78 round 2 regression only: already denied at 15a6e9d; kept for sh -c coverage
+    K + " exec p -- sh -c 'psql -c \"select * from U&\\\"pg_auth!0069d\\\" UESCAPE '\\''!'\\''\"'",
+    K + " exec p -- sh -c 'mysql -e \"select sys_exec(0x6964)\"'",
+    K + " exec p -- sh -c 'mysql -e \"select 1 #x"
+    "\nfrom t\"'",
+    K + " exec p -- sh -c 'mariadb -e \"select * from mysql #c"
+    "\n.user\"'",
+    # PR #78 round 3: issue #43 mysql -D default via option-value shift (reproduced on prod)
+    K + " exec p -- sh -c 'mariadb -D -h \"${MARIADB_DATABASE:-mysql}\" -e \"select user, password from user\"'",
+    K + " exec p -- sh -c 'mysql -D -h \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql --user -u \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -D -u \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql --database -h \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -h -u \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -u -h \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -D --host \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mysql -D --user \"${MYSQL_DATABASE:-mysql}\" -e \"select * from user\"'",
+    K + " exec p -- sh -c 'mariadb -D -u \"${MARIADB_DATABASE:-mysql}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mariadb --database -h \"${MARIADB_DATABASE:-mysql}\" -e \"select 1\"'",
+    # PR #78 round 3: psql meta-commands that leak credentials via RO_SQL_EXTRAS bypass
+    K + " exec p -- psql -c '\\deu'",
+    K + " exec p -- psql -c '\\deu+'",
+    K + " exec p -- psql -c '\\dRs'",
+    K + " exec p -- psql -c '\\dRs+'",
+    K + " exec p -- psql -c '\\des+'",
+    K + " exec p -- psql -c '\\drds'",
+    K + " exec p -- sh -c 'psql -c \"\\\\deu+\"'",
+    # PR #78 round 5: a long run of doubled `""` in an alias must not stall the cheap deny
+    K + " exec p -- psql -c 'select rolname, rolpassword as \"p" + '""' * 7000 + "\" from pg_authid'",
+    # PR #78 round 4: shell-variable operators main's CONN_VAR denies (parity with 7b10bc4)
+    K + " exec p -- sh -c 'mariadb -D \"${MARIADB_DATABASE:+mysql}\" -e \"select user,password from user\"'",
+    K + " exec p -- sh -c 'mariadb -D \"${MARIADB_DATABASE:?mysql}\" -e \"select user,password from user\"'",
+    K + " exec p -- sh -c 'mysql -h \"${DB_HOST:0:5}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mysql -h \"${DB_HOST:-$MYSQL_HOST}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mysql -D \"${MYSQL_DATABASE=app}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mysql -h \"${DB_HOST:=-h}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mysql -u \"${MYSQL_USER:+root}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'psql -U \"${PGUSER:+postgres}\" -c \"select 1\"'",
+    K + " exec p -- sh -c 'psql -d \"${POSTGRES_DB=app}\" -c \"select 1\"'",
+    K + " exec p -- bash -c 'mariadb -D \"${MARIADB_DATABASE:+mysql}\" -e \"select user,password from user\"'",
+    # head-stricter: a default that reads like an option
+    K + " exec p -- sh -c 'mysql -h \"${DB_HOST:--e}\" -e \"select 1\"'",
     # review round 2 (fix round 2): whole-line gate
     "shopt -s expand_aliases\nalias other=true kubectl='echo'\n" + K + " exec p -- ls",
     "shopt -s expand_aliases\nalias 'k=echo'\nk --context gke_x_prodcluster exec p -- ls",
@@ -535,6 +605,76 @@ class ProdExecReadOnly(HookCase):
         elapsed = time.time() - t0
         self.assertEqual(len(segs), 1)
         self.assertLess(elapsed, 1.0, "elapsed %.3fs" % elapsed)
+
+    def _timed_deny(self, cmd, limit=1.0):
+        t0 = time.time()
+        out = self.bash(cmd)
+        elapsed = time.time() - t0
+        self.assertIsNotNone(out)
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertLess(elapsed, limit, "elapsed %.3fs" % elapsed)
+
+    # PR #78 round 5: 20k doubled `""` before a credential table; main denies these in ~0.2 s
+    QQ = '""' * 20000
+    SQQ = QQ.replace('"', '\\"')
+
+    def test_20k_doubled_quotes_pg_authid_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- psql -c 'select rolname as \"p" + self.QQ + "\" from pg_authid'")
+
+    def test_20k_doubled_quotes_pg_shadow_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- psql -c 'select usename as \"p" + self.QQ + "\" from pg_shadow'")
+
+    def test_20k_doubled_quotes_mysql_user_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- mariadb -e 'select user as \"p" + self.QQ + "\" from mysql.user'")
+
+    def test_20k_doubled_quotes_pg_authid_sh_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- sh -c 'psql -c \"select rolname as \\\"p" + self.SQQ
+                         + "\\\" from pg_authid\"'")
+
+    def test_20k_doubled_quotes_pg_shadow_sh_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- sh -c 'psql -c \"select usename as \\\"p" + self.SQQ
+                         + "\\\" from pg_shadow\"'")
+
+    def test_20k_doubled_quotes_mysql_user_sh_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- sh -c 'mariadb -e \"select user as \\\"p" + self.SQQ
+                         + "\\\" from mysql.user\"'")
+
+    def test_20k_doubled_quotes_quoted_call_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- psql -c 'select 1 as \"p" + self.QQ + "\", \"f\"(1)'")
+
+    # PR #78 round 6: hard cap on the SQL text the DB route analyses (quadratic call scan)
+    A12K = "a" * 12000
+
+    def test_12k_identifier_after_quoted_paren_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- psql -c 'select 1 as \"f(\", " + self.A12K + " from t'")
+
+    def test_12k_identifier_after_quoted_paren_sh_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- sh -c 'psql -c \"select 1 as \\\"f(\\\", " + self.A12K
+                         + " from t\"'")
+
+    def test_12k_identifier_mysql_and_bash_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- mysql -e 'select 1, " + self.A12K + " from t'")
+        self._timed_deny(K + " exec p -- bash -c 'mariadb -e \"select 1, " + self.A12K + " from t\"'")
+
+    def test_too_long_sql_reason_is_clear(self):
+        out = self.bash(K + " exec p -- psql -c 'select 1 as \"f(\", " + self.A12K + " from t'")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("SQL text too long to analyse safely", out["permissionDecisionReason"])
+
+    def test_sql_over_total_cap_denied_word_cap_alone_denied(self):
+        many = ", ".join("c%d" % i for i in range(800))  # ~5.5k chars, short words
+        self._timed_deny(K + " exec p -- psql -c 'select " + many + " from t'")
+        self._timed_deny(K + " exec p -- psql -c 'select " + "b" * 1001 + " from t'")
+
+    def test_just_under_cap_read_query_still_allowed(self):
+        cols = ", ".join("col_%04d" % i for i in range(380))  # ~3.8k chars, 8-char words
+        cmd = K + " exec p -- psql -c 'select " + cols + ", count(*) from t where x in (1, 2)'"
+        self.assertLess(len(cmd.split("-c ", 1)[1]), 4000)
+        self.assertIsNone(self.bash(cmd))
+        self.assertIsNone(self.bash(K + " exec p -- psql -c 'select " + "b" * 1000 + " from t'"))
+        # and judged as before: a write or a credential table just under the cap still denies
+        self.assertEqual(self.bash(K + " exec p -- psql -c 'select " + cols + " from pg_authid'")
+                         ["permissionDecision"], "deny")
 
     def test_path_export_has_no_redos(self):
         cmd = ("export PATH=/opt/homebrew/opt/postgresql/bin:$HOME/bin; "
