@@ -4030,15 +4030,44 @@ def sets_xtrace(c):
 
 
 def evaluate(command, cfg, cwd=None, tainted_files=None):
-    global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
-    _EVAL_COMMAND = command
-    _OUTER_LINE_OK = outer_line_ok(command)
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
-    it deletes or overwrites with something else are dropped from it."""
-    cmds = shellparse.all_commands(command)
+    it deletes or overwrites with something else are dropped from it.
+    #70: each `trap` body is judged as its own line on throwaway state; only
+    its findings are kept. A body that cannot be checked raises ParseError
+    (main() fails closed)."""
+    global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
+    cmds, piped_bad, bodies, trap_bad = shellparse.all_commands_isolated(command)
+    if piped_bad:
+        raise shellparse.ParseError("unparsable text piped to a shell")  # fail closed
+    if trap_bad:
+        raise shellparse.ParseError("trap body cannot be checked: " + trap_bad[0][:120])
+    if tainted_files is None:
+        tainted_files = Taint()
+    elif not isinstance(tainted_files, Taint):
+        tainted_files = Taint(tainted_files)
+    before = list(tainted_files)
+    found = evaluate_line(command, cmds, cfg, cwd, tainted_files)
+    if bodies:
+        saved = (_EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK)
+        try:
+            for text, body in bodies:
+                # A read-only snapshot: what was tainted before or after the line.
+                snapshot = Taint(before + list(tainted_files))
+                for kind, reason in evaluate_line(text, body, cfg, cwd, snapshot):
+                    found.append((kind, "trap body: " + reason))
+        finally:
+            _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK = saved
+    return found
+
+
+def evaluate_line(command, cmds, cfg, cwd, tainted_files):
+    """evaluate() for one line already parsed into `cmds`."""
+    global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
+    _EVAL_COMMAND = command
+    _OUTER_LINE_OK = outer_line_ok(command)
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
     line = {"ro_wrapper": any(re.search(r"(^|[/\s;&|(])" + re.escape(w) + r"\b", command)

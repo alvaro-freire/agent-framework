@@ -478,9 +478,16 @@ def free_bash(command, cwd=None):
         return False
     cwd = cwd or "/"
     try:
-        cmds = shellparse.all_commands(command)
+        cmds, piped_bad, bodies, trap_bad = shellparse.all_commands_isolated(command)
     except ValueError:
         return False
+    if piped_bad or trap_bad:
+        return False
+    # #70: each trap body is its own line, from the line's starting cwd.
+    return all(free_line(body, cwd) for body in [cmds] + [b for _t, b in bodies])
+
+
+def free_line(cmds, cwd):
     moved = False  # a cd or an assignment earlier in the line
     for c in cmds:
         if c.argv and c.name == "cd":
@@ -587,10 +594,13 @@ def direct_work(tool, inp, cwd=None):
     cmd = inp.get("command")
     if isinstance(cmd, str) and shellparse is not None:
         try:
-            cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
+            # keeps commands parsed before a bad `echo … | sh`
+            cmds, _, bodies, trap_bad = shellparse.all_commands_isolated(cmd)
         except ValueError:
-            cmds = []
-        for c in cmds:
+            cmds, bodies, trap_bad = [], [], []
+        for text in trap_bad:  # #70: a trap body that cannot be checked
+            found.append(("unparsable-trap", text[:200]))
+        for c in cmds + [x for _t, b in bodies for x in b]:  # each body judged alone
             if not c.argv:
                 continue
             kind = None

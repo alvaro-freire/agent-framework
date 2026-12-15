@@ -55,6 +55,12 @@ REDIR = re.compile(r"(\d*)(>>|>\||>&|>|<<<|<<-|<<|<>|<&|<)")
 ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$", re.S)
 OUTPUT_OPS = {">", ">>", ">|", "&>", "&>>", "<>"}
 MAX_DEPTH = 6
+# #70: a trap body is checked as its own line. Budget per checked line.
+TRAP_MAX_BODIES = 200
+TRAP_MAX_BYTES = 64 * 1024
+# Text outside single quotes that the shell fills in when the trap is set:
+# an unresolved $X, ${…}, $1, $@, $(…) or `…`. The body is then unknown.
+SET_TIME_DYNAMIC = re.compile(r"\$[A-Za-z_{0-9@*(]|`")
 
 
 class ParseError(ValueError):
@@ -62,12 +68,14 @@ class ParseError(ValueError):
 
 
 class Word:
-    __slots__ = ("value", "subs", "quoted")
+    __slots__ = ("value", "subs", "quoted", "live", "ansi")
 
-    def __init__(self, value, subs, quoted):
+    def __init__(self, value, subs, quoted, live="", ansi=False):
         self.value = value  # quotes removed; $(…) kept as text
         self.subs = subs    # inner command strings of $(…), `…`, <(…)
         self.quoted = quoted
+        self.live = live    # the text outside single quotes: a $X there expands now
+        self.ansi = ansi    # holds a $'…' (ANSI-C quoting, decoded by the shell)
 
     def __repr__(self):
         return "Word(%r)" % self.value
@@ -87,6 +95,12 @@ class Simple:
         self.via = set()        # wrappers stripped: xargs, shell, eval, timeout, ...
         self.depth = 0
         self.text = ""          # the segment as written (for logs)
+        # #70: `trap 'body' SIG`. The body is checked as its own line (see
+        # trap_bodies); it is never spliced into the commands of this line.
+        self.dynamic_args = set()  # argv values only known when the line runs
+        self.trap_body = None      # the body text
+        self.trap_dynamic = False  # a body that cannot be known before it runs
+        self.trap_vars = None      # variables known when the trap was set
 
     @property
     def name(self):
@@ -259,6 +273,7 @@ def lex(s):
 
 def _read_word(s, i):
     n, buf, subs, quoted = len(s), [], [], False
+    live, ansi = [], False
     while i < n:
         c = s[i]
         if c in " \t\r\n;&|()":
@@ -280,6 +295,8 @@ def _read_word(s, i):
             j = s.find("'", i + 1)
             if j < 0:
                 raise ParseError("unterminated quote")
+            if s[i - 1 : i] == "$":
+                ansi = True  # $'…'
             buf.append(s[i + 1 : j])
             quoted = True
             i = j + 1
@@ -290,6 +307,7 @@ def _read_word(s, i):
             inner = s[i + 1 : j - 1]
             subs.extend(_dquote_subs(inner))
             buf.append(re.sub(r"\\([\"\\$`])", r"\1", inner))
+            live.append(re.sub(r"\\.", "", inner))
             i = j
             continue
         if c == "$" and s[i + 1 : i + 2] == "(":
@@ -304,6 +322,7 @@ def _read_word(s, i):
             if j < 0:
                 raise ParseError("unterminated ${")
             buf.append(s[i : j + 1])
+            live.append(s[i : j + 1])
             i = j + 1
             continue
         if c == "`":
@@ -315,8 +334,9 @@ def _read_word(s, i):
             i = j + 1
             continue
         buf.append(c)
+        live.append(c)
         i += 1
-    return Word("".join(buf), subs, quoted), i
+    return Word("".join(buf), subs, quoted, "".join(live), ansi), i
 
 
 HEREDOC_OP = re.compile(r"(?<!<)<<(-?)\s*(?!__HEREDOC)(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
@@ -501,6 +521,10 @@ def walk(command, depth=0, vars_=None, bodies=None):
         for w in rest:  # `env T="$(…)" cmd`, `make T=$(…)`: still an assignment
             subs.extend((s, "assign" if ASSIGN.match(w.value) else "arg") for s in w.subs)
         c.argv = [_expand(w.value, vars_) for w in rest]
+        if any(w.value == "trap" for w in rest):  # #70: only a trap needs this
+            for w, a in zip(rest, c.argv):
+                if w.subs or w.ansi or SET_TIME_DYNAMIC.search(_expand(w.live, vars_)):
+                    c.dynamic_args.add(a)
         for op, fd, target in redirs:
             if op in ("<<", "<<-"):
                 c.redirects.append((op, fd, target.value))
@@ -608,8 +632,36 @@ def _unwrap(c, depth, vars_, bodies):
             return [c]
         if name == "eval":
             return _from_script(c, " ".join(c.argv[1:]), "eval", depth, vars_, bodies)
+        if name == "trap":
+            # #70: record the body only. `trap` stays one ordinary command
+            # (its pipe and redirects untouched); see trap_bodies().
+            action = _trap_action(c.argv)
+            if action is not None:
+                if action in c.dynamic_args or "$'" in action:
+                    c.trap_dynamic = True
+                else:
+                    c.trap_body = action
+                    c.trap_vars = dict(vars_)
+            return [c]
         return [c]
     return [c]
+
+
+def _trap_action(argv):
+    """The action of `trap [--] action sig…`, or None when the line sets no
+    action: `trap`, `trap -p|-l|-P …`, `trap - SIG`, `trap '' SIG` (ignore),
+    `trap SIG` (one operand: reset), `trap 2 3` (a number first: reset)."""
+    args = argv[1:]
+    if args and args[0] == "--":
+        args = args[1:]
+    elif args and args[0].startswith("-") and args[0] != "-":
+        return None  # -p, -l, -P: print
+    if len(args) < 2:
+        return None
+    action = args[0]
+    if action in ("", "-") or re.fullmatch(r"\d+", action):
+        return None
+    return action
 
 
 def _dash_c(argv):
@@ -658,6 +710,47 @@ def feed_shell_from_echo(cmds, depth=0, unparsable=None):
                     raise ParseError("unparsable text piped to a shell")  # fail closed
                 unparsable.append(text)
     return extra
+
+
+def trap_bodies(cmds):
+    """#70: the bodies of the `trap` commands in `cmds`, each as its OWN command
+    list, never spliced into `cmds`: [(body text, commands)], plus the texts
+    that cannot be checked (dynamic, unparsable, nested too deep, over the
+    budget). Traps inside a body are found the same way, recursively. Each
+    body is parsed once, so the cost is linear in the text."""
+    bodies, bad = [], []
+    queue, count, size = list(cmds), 0, 0
+    k = 0
+    while k < len(queue):
+        c = queue[k]
+        k += 1
+        if c.trap_dynamic:
+            bad.append(" ".join(c.argv)[:200])
+            continue
+        if c.trap_body is None:
+            continue
+        count += 1
+        size += len(c.trap_body)
+        if count > TRAP_MAX_BODIES or size > TRAP_MAX_BYTES:
+            bad.append("too many or too large trap bodies")
+            break
+        try:
+            inner = walk(c.trap_body, c.depth + 1, dict(c.trap_vars or {}))
+            inner = inner + feed_shell_from_echo(inner, c.depth + 1, bad)
+        except ParseError:
+            bad.append(c.trap_body[:200])
+            continue
+        bodies.append((c.trap_body, inner))
+        queue.extend(inner)
+    return bodies, bad
+
+
+def all_commands_isolated(command):
+    """(cmds, piped_unparsable, trap_bodies, trap_unparsable): all_commands_partial
+    plus the trap bodies, each a separate command list (see trap_bodies)."""
+    cmds, bad = all_commands_partial(command)
+    bodies, trap_bad = trap_bodies(cmds)
+    return cmds, bad, bodies, trap_bad
 
 
 def all_commands(command):

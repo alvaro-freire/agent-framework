@@ -262,23 +262,15 @@ UNPARSABLE_PIPED_MSG = (
 )
 
 
-def evaluate(command, cwd):
-    """The strongest verdict over every simple command: deny beats ask."""
-    cwd = cwd or os.getcwd()
-    hit = never_tier(command)
-    if hit:
-        return hit
-    if shellparse is None:
-        return None
-    try:
-        cmds, unparsable = shellparse.all_commands_partial(command)
-    except ValueError:
-        return None
-    verdicts = []
-    if unparsable:
-        # Fail closed for the piped-to-shell text alone: the commands parsed
-        # from the rest of the line are still judged below.
-        verdicts.append(("deny", UNPARSABLE_PIPED_MSG))
+UNPARSABLE_TRAP_MSG = (
+    "guard-git: a `trap` body on this line cannot be checked (it is built when "
+    "the trap is set, does not parse, or nests too deep). Write the trap body "
+    "out literally in single quotes, or run its commands directly."
+)
+
+
+def judge_line(cmds, cwd, verdicts):
+    """Append the verdict of each simple command; `cd` moves only this line."""
     for c in cmds:
         if not c.argv:
             continue
@@ -288,6 +280,32 @@ def evaluate(command, cwd):
         v = check_segment(c.argv, cwd)
         if v:
             verdicts.append(v)
+
+
+def evaluate(command, cwd):
+    """The strongest verdict over every simple command: deny beats ask."""
+    cwd = cwd or os.getcwd()
+    hit = never_tier(command)
+    if hit:
+        return hit
+    if shellparse is None:
+        return None
+    try:
+        cmds, unparsable, bodies, trap_bad = shellparse.all_commands_isolated(command)
+    except ValueError:
+        return None
+    verdicts = []
+    if unparsable:
+        # Fail closed for the piped-to-shell text alone: the commands parsed
+        # from the rest of the line are still judged below.
+        verdicts.append(("deny", UNPARSABLE_PIPED_MSG))
+    if trap_bad:
+        verdicts.append(("deny", UNPARSABLE_TRAP_MSG))
+    judge_line(cmds, cwd, verdicts)
+    for _text, body in bodies:
+        # #70: each trap body is its own line, from the line's starting cwd;
+        # a `cd` inside it does not move the commands around it.
+        judge_line(body, cwd, verdicts)
     for want in ("deny", "ask"):
         for v in verdicts:
             if v[0] == want:
