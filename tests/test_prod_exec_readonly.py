@@ -16,6 +16,12 @@ K = "kubectl --context gke_x_prodcluster"
 AM = "amtool --alertmanager.url=http://localhost:9093"
 
 ALLOW = [
+    # PR #78 round 4: hyphenated connection values (round 3 false deny)
+    K + " exec db-0 -- mysql -h mysql-db -e \"select 1\"",
+    K + " exec db-0 -- mariadb -D my-app -e \"show tables\"",
+    K + " exec db-0 -- psql -h pg-primary -U app -d my-app -c \"select 1\"",
+    K + " exec db-0 -- sh -c 'mysql -h mysql-db -D \"${MYSQL_DATABASE:-my-app}\" -e \"select 1\"'",
+    K + " exec db-0 -- sh -c 'psql -h pg-primary -U \"${POSTGRES_USER:-app}\" -c \"select 1\"'",
     # observed hits (recs 42-45, 46, 147) and siblings
     K + " -n monitoring exec alertmanager-0 -c alertmanager -- " + AM + " silence query 2>&1 | head -20",
     K + " -n monitoring exec $P -c alertmanager -- " + AM
@@ -309,6 +315,19 @@ DENY = [
     K + " exec p -- psql -c '\\des+'",
     K + " exec p -- psql -c '\\drds'",
     K + " exec p -- sh -c 'psql -c \"\\\\deu+\"'",
+    # PR #78 round 4: shell-variable operators main's CONN_VAR denies (parity with 7b10bc4)
+    K + " exec p -- sh -c 'mariadb -D \"${MARIADB_DATABASE:+mysql}\" -e \"select user,password from user\"'",
+    K + " exec p -- sh -c 'mariadb -D \"${MARIADB_DATABASE:?mysql}\" -e \"select user,password from user\"'",
+    K + " exec p -- sh -c 'mysql -h \"${DB_HOST:0:5}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mysql -h \"${DB_HOST:-$MYSQL_HOST}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mysql -D \"${MYSQL_DATABASE=app}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mysql -h \"${DB_HOST:=-h}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'mysql -u \"${MYSQL_USER:+root}\" -e \"select 1\"'",
+    K + " exec p -- sh -c 'psql -U \"${PGUSER:+postgres}\" -c \"select 1\"'",
+    K + " exec p -- sh -c 'psql -d \"${POSTGRES_DB=app}\" -c \"select 1\"'",
+    K + " exec p -- bash -c 'mariadb -D \"${MARIADB_DATABASE:+mysql}\" -e \"select user,password from user\"'",
+    # head-stricter: a default that reads like an option
+    K + " exec p -- sh -c 'mysql -h \"${DB_HOST:--e}\" -e \"select 1\"'",
     # review round 2 (fix round 2): whole-line gate
     "shopt -s expand_aliases\nalias other=true kubectl='echo'\n" + K + " exec p -- ls",
     "shopt -s expand_aliases\nalias 'k=echo'\nk --context gke_x_prodcluster exec p -- ls",
