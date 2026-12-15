@@ -315,6 +315,8 @@ DENY = [
     K + " exec p -- psql -c '\\des+'",
     K + " exec p -- psql -c '\\drds'",
     K + " exec p -- sh -c 'psql -c \"\\\\deu+\"'",
+    # PR #78 round 5: a long run of doubled `""` in an alias must not stall the cheap deny
+    K + " exec p -- psql -c 'select rolname, rolpassword as \"p" + '""' * 7000 + "\" from pg_authid'",
     # PR #78 round 4: shell-variable operators main's CONN_VAR denies (parity with 7b10bc4)
     K + " exec p -- sh -c 'mariadb -D \"${MARIADB_DATABASE:+mysql}\" -e \"select user,password from user\"'",
     K + " exec p -- sh -c 'mariadb -D \"${MARIADB_DATABASE:?mysql}\" -e \"select user,password from user\"'",
@@ -603,6 +605,42 @@ class ProdExecReadOnly(HookCase):
         elapsed = time.time() - t0
         self.assertEqual(len(segs), 1)
         self.assertLess(elapsed, 1.0, "elapsed %.3fs" % elapsed)
+
+    def _timed_deny(self, cmd, limit=1.0):
+        t0 = time.time()
+        out = self.bash(cmd)
+        elapsed = time.time() - t0
+        self.assertIsNotNone(out)
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertLess(elapsed, limit, "elapsed %.3fs" % elapsed)
+
+    # PR #78 round 5: 20k doubled `""` before a credential table; main denies these in ~0.2 s
+    QQ = '""' * 20000
+    SQQ = QQ.replace('"', '\\"')
+
+    def test_20k_doubled_quotes_pg_authid_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- psql -c 'select rolname as \"p" + self.QQ + "\" from pg_authid'")
+
+    def test_20k_doubled_quotes_pg_shadow_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- psql -c 'select usename as \"p" + self.QQ + "\" from pg_shadow'")
+
+    def test_20k_doubled_quotes_mysql_user_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- mariadb -e 'select user as \"p" + self.QQ + "\" from mysql.user'")
+
+    def test_20k_doubled_quotes_pg_authid_sh_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- sh -c 'psql -c \"select rolname as \\\"p" + self.SQQ
+                         + "\\\" from pg_authid\"'")
+
+    def test_20k_doubled_quotes_pg_shadow_sh_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- sh -c 'psql -c \"select usename as \\\"p" + self.SQQ
+                         + "\\\" from pg_shadow\"'")
+
+    def test_20k_doubled_quotes_mysql_user_sh_c_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- sh -c 'mariadb -e \"select user as \\\"p" + self.SQQ
+                         + "\\\" from mysql.user\"'")
+
+    def test_20k_doubled_quotes_quoted_call_denied_under_one_second(self):
+        self._timed_deny(K + " exec p -- psql -c 'select 1 as \"p" + self.QQ + "\", \"f\"(1)'")
 
     def test_path_export_has_no_redos(self):
         cmd = ("export PATH=/opt/homebrew/opt/postgresql/bin:$HOME/bin; "

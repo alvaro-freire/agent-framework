@@ -1864,6 +1864,11 @@ def sql_quote_body(t, mysql=False):
                 return None
             if "'" in inner:
                 return None
+            k = j + 1
+            while k < len(t) and t[k].isspace():
+                k += 1
+            if k < len(t) and t[k] == "(":
+                return None  # quoted call `"f"(`: never allowed (linear, no regex)
             out.append(" ")
             i = j + 1
         else:
@@ -1876,8 +1881,6 @@ def sql_calls_ok(t, mysql=False):
     """Function calls are an allow-list: every `name(` must be a keyword or a known
     pure function; qualified (`s.f(`) and quoted (`"f"(`) calls never pass."""
     if "$" in t or "`" in t or re.search(r"\banaly[sz]e\b|^explain\s*\(", t, re.I):
-        return False
-    if not mysql and re.search(r'"(?:[^"]|"")*"\s*\(', t):
         return False
     body = sql_quote_body(t, mysql=mysql)
     if body is None:
@@ -1925,8 +1928,10 @@ def read_only_sql(s, db="psql"):
         return bool(PSQL_META_RO.match(t))
     if "\\" in t or not RO_SQL_START.match(t):
         return False
-    ok_calls = sql_calls_ok(t, mysql=mysql) and sql_calls_ok_main(t)
-    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t)) and ok_calls
+    if DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t):
+        return False  # cheap deny first, as on main: the call scans below cost more
+    # main's sql_calls_ok runs once, inside judge_db_main (judge_db's parity gate).
+    return sql_calls_ok(t, mysql=mysql)
 
 
 def judge_db(name, words, allow_vars):
