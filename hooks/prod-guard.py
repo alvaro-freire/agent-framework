@@ -1177,6 +1177,7 @@ DOTENV = re.compile(
     re.I)
 _EVAL_CWD = "/"
 _EVAL_COMMAND = ""  # the line being judged (exec_value_ok looks for loops in it)
+_OUTER_LINE_OK = None  # memo for outer_line_ok(_EVAL_COMMAND) during evaluate()
 
 
 def dotenv_file(f):
@@ -2204,11 +2205,17 @@ def outer_segments(text):
     `$(`, `${…}` other than ${NAME}, `$'`, redirects other than 2>&1, `&`, `|&`,
     parentheses, braces, comments, an unterminated quote."""
     segs, words, frags = [], [], []
-    st = {"w": None, "piped": False, "op": None}
+    st = {"w": None, "piped": False, "op": None, "bare": None}
     i, n = 0, len(text)
+
+    def end_bare(k):
+        if st["bare"] is not None:
+            frags.append(("b", text[st["bare"]:k]))
+            st["bare"] = None
 
     def end_word(k):
         nonlocal frags
+        end_bare(k)
         if frags:
             words.append((text[st["w"]:k], frags))
         frags, st["w"] = [], None
@@ -2252,18 +2259,21 @@ def outer_segments(text):
             if ch == "#":
                 raise ValueError("comment")
             if text.startswith("2>&1", i) and text[i + 4:i + 5] in ("", " ", "\t", "\n", ";", "&", "|"):
+                end_bare(i)
                 frags.append(("r", "2>&1"))
                 i += 4
                 continue
         if ch in "()<>`{}\\":
             raise ValueError("unmodelled character")
         if ch == "'":
+            end_bare(i)
             j = text.find("'", i + 1)
             if j < 0:
                 raise ValueError("unterminated quote")
             frags.append(("s", text[i + 1:j]))
             i = j + 1
         elif ch == '"':
+            end_bare(i)
             k, buf = i + 1, []
             while k < n and text[k] != '"':
                 c = text[k]
@@ -2280,16 +2290,15 @@ def outer_segments(text):
             frags.append(("d", "".join(buf)))
             i = k + 1
         elif ch == "$":
+            end_bare(i)
             m = re.match(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", text[i:])
             if not m:
                 raise ValueError("unmodelled expansion")
             frags.append(("v", m.group(1) or m.group(2)))
             i += m.end()
         else:
-            if frags and frags[-1][0] == "b":
-                frags[-1] = ("b", frags[-1][1] + ch)
-            else:
-                frags.append(("b", ch))
+            if st["bare"] is None:
+                st["bare"] = i
             i += 1
     end_word(n)
     end_seg(None)
@@ -2304,22 +2313,46 @@ def _plain_word(w):
     return all(k in "bsd" for k, _t in w[1])
 
 
-def _bare_glob(w, url_ok=False):
+def _bare_glob(w, url_q_ok=False):
     """An unquoted `*`, `[`, `?` (a curl/wget URL may carry `?`) or a leading `~` in a bare fragment."""
     for idx, (k, t) in enumerate(w[1]):
         if k != "b":
             continue
         if "*" in t or "[" in t or (idx == 0 and t.startswith("~")):
             return True
-        if "?" in t and not (url_ok and OUTER_URL_ARG.fullmatch(w[0])):
+        if "?" in t and not (url_q_ok and OUTER_URL_ARG.fullmatch(w[0])):
             return True
     return False
 
 
+def _url_q_word_indices(words):
+    """Word indices whose bare `?` may appear only as curl/wget URL operands after `kubectl exec … --`."""
+    if not OUTER_KUBECTL.fullmatch(words[0][0]):
+        return set()
+    args = words[1:]
+    cooked = [_cooked(a) for a in args]
+    if "--" not in cooked:
+        return set()
+    dd = cooked.index("--")
+    if dd + 1 >= len(cooked):
+        return set()
+    first = cooked[dd + 1]
+    m = POD_BIN.match(first)
+    name = m.group(1) if m else first
+    if name not in ("curl", "wget"):
+        return set()
+    ok = set()
+    for ai in range(dd + 2, len(args)):
+        wi = 1 + ai
+        if OUTER_URL_ARG.fullmatch(words[wi][0]):
+            ok.add(wi)
+    return ok
+
+
 def _outer_command_ok(words, piped):
     w0 = words[0]
-    url_ok = any(_plain_word(a) and _cooked(a) in ("curl", "wget") for a in words)
-    if any(_bare_glob(a, url_ok) for a in words):
+    url_q = _url_q_word_indices(words)
+    if any(_bare_glob(a, i in url_q) for i, a in enumerate(words)):
         return False
     kind0, head = w0[1][0]
     m = ASSIGN_HEAD.match(head) if kind0 == "b" else None
@@ -2391,7 +2424,7 @@ def exec_read_only(c, shell_vars=None):
     """A label such as "amtool alert query" when this `kubectl exec` provably runs
     only read-only in-pod commands, else None (see Design in issue #23)."""
     try:
-        if not outer_line_ok(_EVAL_COMMAND):
+        if not _OUTER_LINE_OK:
             return None  # the `kubectl` that runs may not be kubectl (general case: issue #64)
         remote = exec_kube_shape(c, shell_vars or {})
         if not remote or exec_leak(remote):
@@ -3727,8 +3760,9 @@ def sets_xtrace(c):
 
 
 def evaluate(command, cfg, cwd=None, tainted_files=None):
-    global _EVAL_CWD, _EVAL_COMMAND
+    global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
     _EVAL_COMMAND = command
+    _OUTER_LINE_OK = outer_line_ok(command)
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in

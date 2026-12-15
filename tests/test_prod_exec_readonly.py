@@ -4,10 +4,12 @@ An allowed exec is no finding and is logged as `exec-allowed`; everything else
 keeps the `prod-exec` finding (denied once `exec_enforce_from` is past).
 """
 
+import importlib.util
 import os
+import time
 import unittest
 
-from test_guards import PAST, TODAY, HookCase
+from test_guards import HOOKS, PAST, TODAY, HookCase
 
 K = "kubectl --context gke_x_prodcluster"
 AM = "amtool --alertmanager.url=http://localhost:9093"
@@ -36,6 +38,8 @@ ALLOW = [
     K + " exec pod -- sh -c 'amtool silence query; amtool alert query | head -5'",
     K + " exec -t pod -- ls /tmp",
     K + " exec pod -- curl -sS http://prom.monitoring.svc.cluster.local:9090/-/healthy",
+    K + " exec p -- /usr/bin/curl http://localhost/a?b",
+    K + " exec p -- /bin/wget -qO- http://localhost/a?b",
     # wrappers around kubectl
     "export PATH=/opt/bin:$PATH; " + K + " -n a exec p -- uptime",
     "timeout 20 " + K + " -n a exec p -- uptime",
@@ -400,6 +404,17 @@ DENY = [
     K + " exec p -- ls $'\\x41'",
     # two execs: one bad one poisons the line
     K + " exec pod -- ls && " + K + " exec pod -- amtool silence add x",
+    # issue #72: `?` only on curl/wget URL operands, not on other command words
+    K + " exec p -- wc curl http://localhost/a?b",
+    K + " exec p -- ls wget http://localhost/a?b",
+    # issue #72: one deny row per ASSIGN_DENY name not covered elsewhere
+    "PS4=x; " + K + " exec p -- ls",
+    "POSIXLY_CORRECT=1; " + K + " exec p -- ls",
+    "FUNCNEST=10; " + K + " exec p -- ls",
+    "TMPDIR=/tmp; " + K + " exec p -- ls",
+    "TIMEFORMAT=x; " + K + " exec p -- ls",
+    "SHELL=/bin/sh; " + K + " exec p -- ls",
+    "DYLD_INSERT_LIBRARIES=/tmp/x.dylib; " + K + " exec p -- ls",
 ]
 
 
@@ -440,8 +455,27 @@ class ProdExecReadOnly(HookCase):
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("cannot parse", out.get("permissionDecisionReason", str(out)))
 
+    def test_many_readonly_execs_plus_delete_finishes_under_two_seconds(self):
+        cmd = "; ".join([K + " exec p -- ls"] * 100) + "; " + K + " exec p -- amtool silence add x"
+        t0 = time.time()
+        out = self.bash(cmd)
+        elapsed = time.time() - t0
+        self.assertLess(elapsed, 2.0, "elapsed %.3fs" % elapsed)
+        self.assertIsNotNone(out)
+        self.assertEqual(out["permissionDecision"], "deny")
+
+    def test_outer_segments_256k_bare_word_finishes_under_one_second(self):
+        spec = importlib.util.spec_from_file_location("prodguard72", os.path.join(HOOKS, "prod-guard.py"))
+        pg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pg)
+        word = "a" * (256 * 1024)
+        t0 = time.time()
+        segs = pg.outer_segments(word)
+        elapsed = time.time() - t0
+        self.assertEqual(len(segs), 1)
+        self.assertLess(elapsed, 1.0, "elapsed %.3fs" % elapsed)
+
     def test_path_export_has_no_redos(self):
-        import time
         cmd = ("export PATH=/opt/homebrew/opt/postgresql/bin:$HOME/bin; "
                + K + " exec p -- ls")
         t0 = time.time()
