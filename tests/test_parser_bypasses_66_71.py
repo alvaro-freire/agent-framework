@@ -880,5 +880,135 @@ class RoundFiveGuardGit(R2Base):
             self.assertNoDeny(self.sh(cmd), repr(cmd))
 
 
+
+# Round 6. A join that turns `(\⏎(` into `((` or `$(\⏎(` into `$((`: bash and zsh
+# read `((` as arithmetic only when the `)` matching the second `(` is followed
+# at once by `)`, so `(( cmd ) )` and `$((cmd) )` run cmd. `{}` is the command.
+R6_PAREN = [
+    "(\\\n( {} ) )",
+    "echo $(\\\n({}) )",
+    "echo $\\\n(\\\n( {} ) )",
+    "echo `(\\\n( {} ) )`",
+    "eval '(\\\n( {} ) )'",
+    "x=1; (\\\n({}) )",
+    "echo $( (\\\n( {} ) ) )",
+    "(( {} ) )",
+    "echo $(({}) )",
+    "echo \"$(({}) )\"",
+    "echo ${{x:-$(({}) )}}",
+]
+R6_DQ_HEREDOC = "echo $[\"] <<EOF \"\n{}\nEOF"
+R6_CR_COMMENT = "echo x\r#c ; {}"
+R6_SHAPES = R6_PAREN + [R6_DQ_HEREDOC, R6_CR_COMMENT]
+
+
+class RoundSixParser(unittest.TestCase):
+    def test_paren_pair_is_not_arithmetic(self):  # mutation: lex/_read_word `_arith_end`
+        for shape in R6_PAREN:
+            cmd = shape.format("cat .env")
+            self.assertIn("cat", names(cmd), repr(cmd))
+
+    def test_arithmetic_still_parses(self):
+        ok = {
+            "(( i++ ))": [],
+            "echo $((1+2))": [["echo", "$((1+2))"]],
+            "echo $(( (1+2)*3 ))": [["echo", "$(( (1+2)*3 ))"]],
+            "(( (a) ))": [],
+            "for ((i=0;i<3;i++)); do echo; done": [["echo"]],
+            "(( 1 +\\\n 2 ))": [],
+            "echo $((1<<EOF))": [["echo", "$((1<<EOF))"]],
+            "x=$((2*(3+4)))": [],
+        }
+        for cmd, want in ok.items():
+            self.assertEqual([c.argv for c in sp.walk(cmd) if c.argv], want, repr(cmd))
+
+    def test_nested_paren_rescans_are_bounded(self):  # mutation: `_arith_end` budget
+        import time
+        self.assertEqual(names("(" * 300 + " ls " + ") " * 300), ["ls"])
+        t = time.time()
+        with self.assertRaises(sp.ParseError):
+            sp.walk("(" * 3000 + " ls " + ") " * 3000)
+        self.assertLess(time.time() - t, 1.5)
+
+    def test_heredoc_cut_must_be_an_operator(self):  # mutation: `p not in heredoc_ops`
+        t = 'echo "<<LABEL"'
+        with self.assertRaises(sp.ParseDisagreement):
+            sp._check_scanner(t, [], [], [t.index("<<")])
+        with self.assertRaises(sp.ParseDisagreement):
+            sp.walk(R6_DQ_HEREDOC.format("cat .env"))
+        for cmd in ("cat <<EOF\nhi\nEOF", "cat 2<<EOF\nhi\nEOF", "x=`cat <<EOF\nhi\nEOF\n`",
+                    "echo \"$(cat <<EOF\nhi\nEOF\n)\"", "diff <(cat <<A\nx\nA\n) f",
+                    "cat <<-EOF\n\thi\n\tEOF", "(( 1 )) && cat <<EOF\nhi\nEOF",
+                    "( (cat <<EOF\nhi\nEOF\n) )"):
+            self.assertEqual(names(cmd)[0], "cat", repr(cmd))
+
+    def test_comment_after_cr_fails_closed(self):  # mutation: lex `\r#` check
+        for cmd in ("printf x\r#c ; printf marker", R6_CR_COMMENT.format("cat .env")):
+            with self.assertRaises(sp.ParseDisagreement, msg=repr(cmd)):
+                sp.walk(cmd)
+        self.assertEqual(names("echo a\r\n# c\r\nls"), ["echo", "ls"])
+
+
+class RoundSixDifferential(unittest.TestCase):
+    def test_shells_run_the_hidden_line(self):
+        for shell in ("bash", "zsh"):
+            if not shutil.which(shell):
+                continue
+            for shape in R6_PAREN + [R6_CR_COMMENT]:  # R6_DQ_HEREDOC is a syntax error there
+                out = subprocess.run([shell, "-c", "hid(){ echo RAN-HID; }\n" + shape.format("hid")],
+                                     capture_output=True, text=True, timeout=10).stdout
+                self.assertIn("RAN-HID", out, "%s %r" % (shell, shape))
+
+
+class RoundSixProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+    def test_hidden_commands_deny(self):
+        for shape in R6_SHAPES:
+            for hidden in ("cat .env", "kubectl get secret db -o yaml", "rm -rf ~/.claude/hooks"):
+                cmd = shape.format(hidden)
+                self.assertDeny(self.sh(cmd), repr(cmd))
+
+    def test_arithmetic_stays_allowed(self):
+        for cmd in ("(( i++ ))", "echo $((1+2))", "echo $(( (1+2)*3 ))"):
+            self.assertNoDeny(self.sh(cmd), repr(cmd))
+
+
+class RoundSixGuardGit(R2Base):
+    hook = "guard-git.py"
+
+    def test_hidden_git_is_blocked(self):
+        for shape in R6_SHAPES:
+            for hidden in ("git add -A", "git push --force origin main"):
+                cmd = shape.format(hidden)
+                self.assertBlocked(self.sh(cmd), repr(cmd))
+            cmd = shape.format("git add -A")
+            self.assertDeny(self.sh(cmd), repr(cmd))
+
+    def test_arithmetic_stays_allowed(self):
+        for cmd in ("(( i++ ))", "echo $((1+2))", "echo $(( (1+2)*3 ))", "git status"):
+            self.assertNoDeny(self.sh(cmd), repr(cmd))
+
+
+class RoundSixDirectorGuard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("director_guard_r6", os.path.join(HOOKS, "director-guard.py"))
+        cls.dg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.dg)
+
+    def test_hidden_commands_are_own_work(self):  # mutation: lex/_read_word `_arith_end`
+        for shape in R6_SHAPES:
+            for hidden in ("gh pr merge 1 --admin", "git add -A", "cat .env"):
+                cmd = shape.format(hidden)
+                self.assertFalse(self.dg.free_bash(cmd), repr(cmd))
+
+    def test_equals_variable_writes_stay_own_work(self):
+        for cmd in ("export X==git; $X push", "X=git; $X push origin main", "export X==gh; $X pr merge 1",
+                    "X==git; $X push", "export X==gh; $X pr merge 1 --admin"):
+            self.assertFalse(self.dg.free_bash(cmd), cmd)
+        self.assertTrue(self.dg.free_bash("export X==git; $X status"))
+
+
 if __name__ == "__main__":
     unittest.main()

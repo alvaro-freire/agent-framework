@@ -118,8 +118,9 @@ def _shift(subs, d):
     return [_Sub(x, getattr(x, "off", 0) + d) for x in subs]
 
 
-# When a list, the lexer records here the comments and single-quoted strings it
-# reads, as (kind, start, end) in the text it was given (`_lex_spans`).
+# When a list, the lexer records here the comments, single-quoted strings and
+# heredoc operators it reads, as (kind, start, end) in the text it was given
+# (`_lex_spans`).
 _TRACE = None
 
 
@@ -297,7 +298,7 @@ def _match_brace(s, i, in_dq=False, subs=None):
                 continue
             if nxt == "(":
                 j = _match_paren(s, i + 2)
-                if subs is not None and s[i + 2 : i + 3] != "(":
+                if subs is not None and not (s[i + 2 : i + 3] == "(" and _arith_end(s, i + 1)):
                     subs.append(_Sub(s[i + 2 : j - 1], i + 2))
                 i = j
                 continue
@@ -341,6 +342,24 @@ def _match_paren(s, i):
     raise ParseError("unterminated $(")
 
 
+_ARITH_BUDGET = 1_000_000  # characters `_arith_end` may scan in one lex / _in_quotes call
+
+
+def _arith_end(s, i, budget=None):
+    """For `((` at s[i]: the index just past its closing `))` when it is
+    arithmetic, else None. bash (parse_arith_cmd) and zsh read `((` as
+    arithmetic only when the `)` matching the second `(` is followed at once by
+    `)`; otherwise `(( cmd ) )` is two nested subshells and `$((cmd) )` is
+    `$( (cmd) )`, and the command runs. `budget` ([chars left]) bounds the
+    rescans of deeply nested `((((…`, which would otherwise be quadratic."""
+    k = _match_paren(s, i + 2)
+    if budget is not None:
+        budget[0] -= k - i
+        if budget[0] < 0:
+            raise ParseError("parentheses nested too deep to read")
+    return k + 1 if s[k : k + 1] == ")" else None
+
+
 def _skip_dquote(s, i):
     n = len(s)
     while i < n:
@@ -371,7 +390,7 @@ def _dquote_subs(inner):
             continue
         if c == "$" and inner[i + 1 : i + 2] == "(":
             k = _match_paren(inner, i + 2)
-            if inner[i + 2 : i + 3] != "(":  # $(( arithmetic ))
+            if not (inner[i + 2 : i + 3] == "(" and _arith_end(inner, i + 1)):  # $(( arithmetic ))
                 subs.append(_Sub(inner[i + 2 : k - 1], i + 2))
             i = k
             continue
@@ -392,6 +411,7 @@ def lex(s):
     """Tokens: ('w', Word) | ('op', op) | ('redir', fd, op) | ('nl',).
     Heredoc bodies are attached later by `tokens()`."""
     out, i, n = [], 0, len(s)
+    budget = [_ARITH_BUDGET]
     while i < n:
         c = s[i]
         if c == "\n":
@@ -405,6 +425,12 @@ def lex(s):
             i += 2
             continue
         if c == "#":
+            if i and s[i - 1] == "\r":
+                # bash and zsh do not break words at a carriage return, so this
+                # `#` is inside a word there (`printf x\r#c ; cmd` runs cmd),
+                # while lex, which skips `\r` as a blank, would read a comment.
+                raise ParseDisagreement("scanner/parser disagreement: a `#` after a carriage "
+                                        "return is a comment for the parser but not for bash")
             j = s.find("\n", i)
             j = n if j < 0 else j
             _trace("#", i, j)
@@ -412,9 +438,10 @@ def lex(s):
             continue
         if c in "()":
             if c == "(" and s[i + 1 : i + 2] == "(":  # (( arithmetic ))
-                j = s.find("))", i)
-                i = n if j < 0 else j + 2
-                continue
+                j = _arith_end(s, i, budget)
+                if j is not None:
+                    i = j
+                    continue
             out.append(("op", c))
             i += 1
             continue
@@ -432,6 +459,8 @@ def lex(s):
         if m:
             if not (m.group(2) == "<" and s[m.end() : m.end() + 1] == "("):
                 fd, rop = m.group(1), m.group(2)
+                if rop in ("<<", "<<-"):
+                    _trace("<<", m.start(2), m.end(2))
                 out.append(("redir", fd, rop))
                 i = m.end()
                 continue
@@ -491,7 +520,7 @@ def _read_word(s, i):
             continue
         if c == "$" and s[i + 1 : i + 2] == "(":
             j = _match_paren(s, i + 2)
-            if s[i + 2 : i + 3] != "(":
+            if not (s[i + 2 : i + 3] == "(" and _arith_end(s, i + 1)):  # `$((cmd) )` runs cmd
                 subs.append(_Sub(s[i + 2 : j - 1], i + 2))
             buf.append(s[i:j])
             i = j
@@ -560,6 +589,7 @@ def _in_quotes(line, pos):
     `line` may hold earlier lines too, so a quote opened on one line
     (`python3 -c "` …) still counts on the next. Comments are skipped."""
     q, stack, i = None, [], 0
+    budget = [_ARITH_BUDGET]
     while i < pos:
         ch = line[i]
         if ch == "\\" and q != "'":
@@ -567,7 +597,7 @@ def _in_quotes(line, pos):
                 return True  # `\<<EOF`: the first `<` is escaped, not a heredoc
             i += 2
             continue
-        if q != "'" and ch == "$" and line.startswith("$((", i):
+        if q != "'" and ch == "$" and line.startswith("$((", i) and _arith_end(line, i + 1, budget):
             j = _match_paren(line, i + 2)  # `$((1<<EOF))`: arithmetic
             if j > pos:
                 return True
@@ -588,7 +618,7 @@ def _in_quotes(line, pos):
                 return True
             i = k
             continue
-        if q is None and ch == "(" and line.startswith("((", i):
+        if q is None and ch == "(" and line.startswith("((", i) and _arith_end(line, i, budget):
             j = _match_paren(line, i + 1)  # `((1<<EOF))`, `for ((i=1<<EOF;;))`
             if j > pos:
                 return True
@@ -852,7 +882,8 @@ def _check_scanner(text, joins, kept, cuts):
       single-quoted string (the next line would vanish into it);
     - the scanner left a trailing backslash as a comment, but `lex` reads it
       as code or quotes, or left it as quoted, but `lex` reads otherwise;
-    - a heredoc operator was cut where `lex` reads a comment or quotes."""
+    - a heredoc operator was cut where `lex` reads a comment or quotes, or
+      anywhere `lex` does not read a heredoc operator (`echo "<<EOF"`)."""
     points = sorted(set(joins) | {p for p, _ in kept} | set(cuts))
     spans = []
     _lex_spans(text, 0, points, spans)
@@ -861,6 +892,7 @@ def _check_scanner(text, joins, kept, cuts):
     in_sq = _merged(sq)
     in_com = _merged(com)  # [a, b): the `#` through the end of its line
     in_com_after = _merged([(a + 1, b + 1) for a, b in com])  # (a, b]: a join after the `#`
+    heredoc_ops = {a for k, a, b in spans if k == "<<"}
     for q in joins:
         if _inside(in_com_after, q) or _inside(in_sq, q):
             raise ParseDisagreement("scanner/parser disagreement: a line continuation "
@@ -871,9 +903,9 @@ def _check_scanner(text, joins, kept, cuts):
             raise ParseDisagreement("scanner/parser disagreement on whether a line ending in a "
                                     "backslash continues (%s for the scanner)" % why)
     for p in cuts:
-        if _inside(in_com, p) or _inside(in_sq, p):
+        if _inside(in_com, p) or _inside(in_sq, p) or p not in heredoc_ops:
             raise ParseDisagreement("scanner/parser disagreement: a heredoc operator the parser "
-                                    "reads inside a comment or quotes")
+                                    "reads inside a comment or quotes, or not as an operator")
 
 
 # ---------------------------------------------------------------- segments
