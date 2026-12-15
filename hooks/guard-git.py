@@ -63,6 +63,10 @@ try:
     import shellparse
 except Exception:  # never let a missing helper disable the Never-tier checks
     shellparse = None
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
 
 GIT = shutil.which("git") or "git"
 PROTECTED = {"main", "master", "develop"}
@@ -424,6 +428,8 @@ def emit(decision, reason):
 
 
 def main():
+    if deadline:
+        deadline.start("guard-git")
     try:
         data = json.load(sys.stdin)
         tool = str(data.get("tool_name") or "")

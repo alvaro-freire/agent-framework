@@ -42,6 +42,12 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
+
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
 DEFAULT_ENFORCE_FROM = "2026-12-06"
@@ -212,6 +218,8 @@ def decide(data, cfg):
 
 
 def main():
+    if deadline:
+        deadline.start("effort-guard", OBSERVE_LOG)
     try:
         data = json.loads(sys.stdin.read())
         if not isinstance(data, dict):

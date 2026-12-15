@@ -82,6 +82,10 @@ try:
     import pysafe
 except Exception:
     pysafe = None  # an interpreter is then never free
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
 
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
@@ -758,7 +762,16 @@ def count_own(data, cfg, st, sid, tool, inp, enforced):
     return None
 
 
+def deadline_deny(data):
+    """Out of time: deny a PreToolUse call; other events only log."""
+    if data.get("hook_event_name") != "PreToolUse":
+        return None
+    return deadline.deny_pretooluse("director-guard")(data)
+
+
 def main():
+    if deadline:
+        deadline.start("director-guard", OBSERVE_LOG, deadline_deny)
     try:
         data = json.load(sys.stdin)
         if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):

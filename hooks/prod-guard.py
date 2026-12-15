@@ -142,6 +142,10 @@ try:
     import pysafe as _pysafe
 except Exception:  # no read-only proof: python keeps the strict guard-literal check
     _pysafe = None
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
 
 HOME = os.path.expanduser("~")
 REAL_CLAUDE = os.path.join(HOME, ".claude")
@@ -4603,6 +4607,8 @@ def deny(reason):
 
 
 def main():
+    if deadline:
+        deadline.start("prod-guard", OBSERVE_LOG)
     try:
         data = json.load(sys.stdin)
     except Exception:

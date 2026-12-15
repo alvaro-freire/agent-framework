@@ -47,6 +47,12 @@ import re
 import sys
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
+
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
 DEFAULT_ENFORCE_FROM = "2026-12-21"
@@ -495,7 +501,24 @@ def decide(data):
     return reason_for(verb, is_director(sid))
 
 
+DEADLINE_MSG = ("ask-guard: guard deadline reached while checking your last message. If it asks "
+                "the person for permission to do Do / Do and log work, do that work now and report "
+                "the result; otherwise end the turn again.")
+
+
+def deadline_block(data):
+    """Out of time: block when enforcing (as a flagged ask would), else only log."""
+    if data.get("stop_hook_active"):
+        return None
+    cfg = load_config(load_all())
+    if not enforcing(cfg, data) or str(cfg.get("on_flag") or "block").lower() == "inbox":
+        return None
+    return {"decision": "block", "reason": DEADLINE_MSG}
+
+
 def main():
+    if deadline:
+        deadline.start("ask-guard", OBSERVE_LOG, deadline_block)
     try:
         data = json.loads(sys.stdin.read())
         if not isinstance(data, dict):
