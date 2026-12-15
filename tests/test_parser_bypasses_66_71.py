@@ -897,16 +897,28 @@ R6_PAREN = [
     "echo \"$(({}) )\"",
     "echo ${{x:-$(({}) )}}",
 ]
+# `(\⏎(… ))`: bash joins and reads arithmetic, zsh runs subshells.
+R6_JOIN_ARITH = ["(\\\n( {} ))", "echo $(\\\n({}))", "x=1; (\\\n({}))"]
 R6_DQ_HEREDOC = "echo $[\"] <<EOF \"\n{}\nEOF"
 R6_CR_COMMENT = "echo x\r#c ; {}"
-R6_SHAPES = R6_PAREN + [R6_DQ_HEREDOC, R6_CR_COMMENT]
+R6_SHAPES = R6_PAREN + R6_JOIN_ARITH + [R6_DQ_HEREDOC, R6_CR_COMMENT]
 
 
 class RoundSixParser(unittest.TestCase):
     def test_paren_pair_is_not_arithmetic(self):  # mutation: lex/_read_word `_arith_end`
         for shape in R6_PAREN:
             cmd = shape.format("cat .env")
-            self.assertIn("cat", names(cmd), repr(cmd))
+            try:
+                self.assertIn("cat", names(cmd), repr(cmd))
+            except sp.ParseDisagreement:
+                self.assertIn("\\\n(", cmd)  # a `(\⏎(` join fails closed instead
+
+    def test_join_between_parens_fails_closed(self):  # mutation: `text[q - 1 : q + 1] == "(("`
+        for shape in R6_JOIN_ARITH:
+            with self.assertRaises(sp.ParseDisagreement, msg=repr(shape)):
+                sp.walk(shape.format("cat .env"))
+        self.assertEqual(names("( \\\n( ls ) )"), ["ls"])
+        self.assertEqual(names("echo $((1 +\\\n 2))"), ["echo"])
 
     def test_arithmetic_still_parses(self):
         ok = {
@@ -950,6 +962,13 @@ class RoundSixParser(unittest.TestCase):
 
 
 class RoundSixDifferential(unittest.TestCase):
+    def test_zsh_runs_the_joined_subshell(self):
+        if not shutil.which("zsh"):
+            self.skipTest("no zsh")
+        out = subprocess.run(["zsh", "-c", "hid(){ echo RAN-HID; }\n" + R6_JOIN_ARITH[0].format("hid")],
+                             capture_output=True, text=True, timeout=10).stdout
+        self.assertIn("RAN-HID", out)
+
     def test_shells_run_the_hidden_line(self):
         for shell in ("bash", "zsh"):
             if not shutil.which(shell):

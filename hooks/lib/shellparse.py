@@ -878,6 +878,7 @@ def _inside(merged, p):
 def _check_scanner(text, joins, kept, cuts):
     """Cross-check the line scanner against `lex` on the text `lex` will read.
     Fails closed (ParseDisagreement) when
+    - the scanner joined a line between `(` and `(` (bash and zsh differ);
     - the scanner joined a line at a point `lex` reads inside a comment or a
       single-quoted string (the next line would vanish into it);
     - the scanner left a trailing backslash as a comment, but `lex` reads it
@@ -894,6 +895,11 @@ def _check_scanner(text, joins, kept, cuts):
     in_com_after = _merged([(a + 1, b + 1) for a, b in com])  # (a, b]: a join after the `#`
     heredoc_ops = {a for k, a, b in spans if k == "<<"}
     for q in joins:
+        if text[q - 1 : q + 1] == "((":
+            # `(\⏎(`: bash joins first and may read `((` as arithmetic, zsh
+            # does not join there and runs `( (…) )` as subshells.
+            raise ParseDisagreement("scanner/parser disagreement: a line continuation "
+                                    "between `(` and `(` (arithmetic in bash, subshells in zsh)")
         if _inside(in_com_after, q) or _inside(in_sq, q):
             raise ParseDisagreement("scanner/parser disagreement: a line continuation "
                                     "joins the next line into what the parser reads as a comment or quotes")
