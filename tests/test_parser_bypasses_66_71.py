@@ -637,9 +637,10 @@ class RoundThreeDifferential(unittest.TestCase):
 
     def test_hidden_cat_runs_in_bash(self):  # (`>#c` is a syntax error in bash: denied, not run)
         for shape in (R3_BRACE, R3_TABDELIM, R3_PAREN):
-            cmd = shape.format("cat .env")
-            self.assertIn("RAN-CAT", self.bash(cmd), cmd)
-            self.assertEqual(sp.walk(cmd)[-1].argv, ["cat", ".env"], cmd)
+            # `hid` is the hidden last line only, so RAN-HID proves bash runs that line
+            self.assertIn("RAN-HID", self.bash("hid(){ echo RAN-HID; }\n" + shape.format("hid .env")), shape)
+            self.assertNotIn("RAN-HID", self.bash("hid(){ echo RAN-HID; }\n" + shape.format(":")), shape)
+            self.assertEqual(sp.walk(shape.format("cat .env"))[-1].argv, ["cat", ".env"], shape)
 
     def test_continued_word_matches_bash(self):
         for a in ("$(echo a)#c \\\nb", "${x:- #} \\\nb", "<(:)#c \\\nb"):
@@ -671,6 +672,85 @@ class RoundThreeGuardGit(R2Base):
         for cmd in ('echo "${x:- #}"', "cat <<-'\tEOF'\nb\n\tEOF", "(true) # note \\\nls",
                     "cat <<-EOF\n\tb\n\tEOF"):
             self.assertNoDeny(self.sh(cmd), cmd)
+
+# ---------------------------------------------------------------- fix round 4 (PR #74 review)
+
+# `>(` at a token start is a redirect and a `(` for `lex`, so its `#` is a comment
+# and the backslash continues nothing; `{}` is on the next line.
+R4_PROCSUB = [
+    "echo >(true)#c \\\n{}",
+    "echo 2>(true)#c \\\n{}",
+    "echo 1>(true)#c \\\n{}",
+    "echo >(>(true))#c \\\n{}",
+    "echo >(echo $(true))#c \\\n{}",
+    "echo $(echo >(true)#c \\\n{})",
+    "echo >(true)#c \\\n; {}",
+]
+
+
+def _flat(s):
+    """`lex` tokens, entering the substitution that holds the MARK word."""
+    for t in sp.lex(s):
+        if t[0] == "w" and any("MARK" in x for x in t[1].subs):
+            yield from _flat(next(x for x in t[1].subs if "MARK" in x))
+        else:
+            yield t
+
+
+def lex_continues(line):
+    """True when `lex` reads the trailing backslash of `line` as a continuation,
+    False when a comment (or anything else) ends the line first."""
+    toks = list(_flat(line + "\nMARK" + ")" * line.count("$(")))
+    k = next(i for i, t in enumerate(toks) if t[0] == "w" and t[1].value.startswith("MARK"))
+    return toks[k - 1] != ("nl",)
+
+
+# Lines ending in `\`: the scanner's continuation must be the one `lex` reads.
+R4_AGREE = [
+    "(true)#c \\", "echo hi >#c \\", "echo hi <#c \\",
+    "echo >(true)#c \\", "echo 2>(true)#c \\", "echo 1>(true)#c \\", "echo >>(true)#c \\",
+    "echo &>(true)#c \\", "echo >|(true)#c \\", "echo >&(true)#c \\", "echo <&(true)#c \\",
+    "cat <<<(true)#c \\", "cat <>(true)#c \\",
+    "echo <(true)#c \\", "echo 2<(true)#c \\", "echo $(true)#c \\", "echo `true`#c \\", "echo $((1))#c \\",
+    "echo >(>(true))#c \\", "echo >(echo $(true))#c \\", "echo <(<(true))#c \\",
+    "echo $(echo >(true)#c \\", "echo $(echo <(true)#c \\", "echo $(echo $(true)#c \\",
+    "echo $(echo >(true)) #c \\", "echo ${x:- #} \\", "echo x #c \\", "echo x#c \\",
+]
+
+
+class RoundFourParser(unittest.TestCase):
+    def test_scanner_agrees_with_lex(self):  # mutation: restoring the `>(` frame push in _LineScanner
+        for line in R4_AGREE:
+            self.assertEqual(sp._LineScanner().feed(line), lex_continues(line), line)
+
+    def test_scanner_never_joins_a_line_lex_ends(self):
+        # `a>(…)#c` (mid-word): `lex` continues, the scanner does not; that only
+        # leaves the backslash-newline for `lex`, never hides the next line.
+        for line in R4_AGREE + ["echo a>(true)#c \\", "echo x2>(true)#c \\"]:
+            if sp._LineScanner().feed(line):
+                self.assertTrue(lex_continues(line), line)
+
+    def test_hidden_line_is_seen(self):  # mutation: restoring the `>(` frame push in _LineScanner
+        for shape in R4_PROCSUB:
+            self.assertIn("cat", names(shape.format("cat .env")), shape)
+
+
+class RoundFourProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+    def test_hidden_cat_env_denies(self):  # mutation: restoring the `>(` frame push
+        for shape in R4_PROCSUB + [s for v in R3_SHAPES.values() for s in v]:
+            cmd = shape.format("cat .env")
+            self.assertDeny(self.sh(cmd), cmd)
+
+
+class RoundFourGuardGit(R2Base):
+    hook = "guard-git.py"
+
+    def test_hidden_git_is_blocked(self):  # mutation: restoring the `>(` frame push
+        for shape in R4_PROCSUB + [s for v in R3_SHAPES.values() for s in v]:
+            cmd = shape.format("git add -A")
+            self.assertBlocked(self.sh(cmd), cmd)
 
 
 if __name__ == "__main__":

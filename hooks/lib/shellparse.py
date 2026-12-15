@@ -646,10 +646,10 @@ class _LineScanner:
             elif c == "$" and nxt == "'":
                 self.ansic = True
                 j += 1
-            elif c in "<>" and nxt == "(":  # process substitution: `)` ends a word part
-                stack.append(["cmd", False, 0])
-                j += 1
-                c = nxt
+            elif c == "<" and nxt == "(" and self.prev not in "<>":
+                stack.append(["cmd", False, 0])  # `<(…)` is a word part, as in `lex`; a
+                j += 1  # `>(` (or `<<(`) is a redirect and a `(` there, so `#` after
+                c = nxt  # its `)` starts a comment: both must agree on the continuation
             elif c == "#" and fr[0] != "brace" and self.prev in " \t\n;&|()<>":
                 j = n  # `#` starting a token, as `lex` reads it; never inside `${…}`
                 break  # a comment: its trailing backslash continues nothing
@@ -660,7 +660,7 @@ class _LineScanner:
                     fr[2] -= 1
                 else:
                     stack.pop()
-                    c = "x"  # `$(…)#c`: the `#` is part of the word
+                    c = "x"  # `$(…)#c`, `<(…)#c`: the `#` is part of the word
             elif fr[0] == "brace" and c == "}":
                 stack.pop()
             self.prev = c
