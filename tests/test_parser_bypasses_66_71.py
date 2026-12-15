@@ -275,5 +275,168 @@ def _assert_parser_missing(self, hook, run):
 R2Base.copy_without_parser = _copy_without_parser
 R2Base.assertParserMissing = _assert_parser_missing
 
+# ---------------------------------------------------------------- fix round 1 (PR #74 review)
+
+# Hidden command shapes from the round-1 review; `{}` is the command bash runs.
+R1_SHAPES = [
+    "echo ${{unset_var:-'}}'$({})}}",                        # 1: $(…) inside ${…}
+    "echo ${{unset_var:-'}}'`{}`}}",                         # 1: backtick inside ${…}
+    "echo ${{unset_var:-$({})}}",                            # 1: no quote at all
+    "cat <<E\\\nOF\nEOF\n{}\nE",                             # 4: delimiter split by backslash-newline
+    "cat <<E\"O\"F\nEOF\n{}\nE",                             # 5: partly quoted delimiter
+    "cat <<E'OF'\nEOF\n{}\nE",                               # 5
+    "cat <<E\\OF\nEOF\n{}\nE",                               # 5
+    "cat <<\"E\"OF\nEOF\n{}\nE",                             # 5
+]
+
+
+def r1_cmds(hidden):
+    """Every round-1 shape for `hidden` (a command with a program and one argument)."""
+    prog, _, arg = hidden.partition(" ")
+    out = [s.format(hidden) for s in R1_SHAPES]
+    out += [
+        "$'%s\\0' %s" % (prog, arg),                         # 3: NUL ends the command word
+        "$'%s\\x00x' %s" % (prog, arg),
+        "$'%s\\000' %s" % (prog, arg),
+        "$\\\n'%s' %s" % (prog, arg),                       # 4: `$\⏎'…'`
+        "$\\\n\"%s\" %s" % (prog, arg),
+        "x==%s; $x %s" % (prog, arg),                        # 6: zsh `=` kept by the assignment
+        "export X==%s; $X %s" % (prog, arg),
+        "a==%s b==env; $a %s" % (prog, arg),
+    ]
+    return out
+
+
+class RoundOneParser(unittest.TestCase):
+    def test_brace_substitutions_run(self):  # mutation: _match_brace `subs` collection
+        for cmd in ("echo ${unset_var:-'}'$(cat .env)}", "echo ${unset_var:-'}'`cat .env`}",
+                    "echo ${x:-${y:-$(cat .env)}}", "echo ${x:-$(cat .env)}", 'echo "${x:-$(cat .env)}"'):
+            self.assertIn("cat", names(cmd), cmd)
+        self.assertEqual(names("echo ${x:-$((1+2))}"), ["echo"])
+
+    def test_nul_ends_the_string(self):  # mutation: _ansic NUL cut
+        for lit in ("$'.env\\0x'", "$'.env\\x00'", "$'.env\\000y'", "$'.env\\x00\\x41'", "$'.env\\0'"):
+            self.assertEqual(sp.walk("cat " + lit)[0].argv, ["cat", ".env"], lit)
+        self.assertEqual(sp.walk("$'cat\\0' .env")[0].argv, ["cat", ".env"])
+        self.assertEqual(sp.walk("printf $'a\\0b' c")[0].argv, ["printf", "a", "c"])
+
+    def test_backslash_newline_before_quoting(self):  # mutation: cut_heredocs join / _in_continuation
+        self.assertEqual(sp.walk("printf '[%s]' $\\\n'abc'")[0].argv, ["printf", "[%s]", "abc"])
+        self.assertEqual(sp.walk("printf '[%s]' $\\\n\"abc\"")[0].argv, ["printf", "[%s]", "abc"])
+        self.assertEqual(names("cat <<E\\\nOF\nEOF\ncat .env\nE"), ["cat", "cat", "E"])
+        # a comment does not continue: the next line is a command
+        self.assertEqual(names("# note \\\ncat .env"), ["cat"])
+        # inside quotes next to a heredoc operator: fail closed
+        with self.assertRaises(sp.ParseError):
+            sp.walk("cat <<EOF; echo 'a\\\nb'\nx\nEOF")
+
+    def test_heredoc_delimiter_is_the_whole_word(self):  # mutation: _hd_word
+        for cmd in ('cat <<E"O"F\nEOF\ncat .env\nE', "cat <<E'OF'\nEOF\ncat .env\nE",
+                    "cat <<E\\OF\nEOF\ncat .env\nE", 'cat <<"E"OF\nEOF\ncat .env\nE'):
+            self.assertEqual(names(cmd), ["cat", "cat", "E"], cmd)
+        for cmd in ("cat <<E$x\nEOF", "cat <<E`x`\nEOF", "cat <<E$'F'\nEOF", 'cat <<"E$x"\nEOF'):
+            with self.assertRaises(sp.ParseError, msg=cmd):
+                sp.walk(cmd)
+        # a delimiter starting with `$` is not cut: its body is read as commands (never hidden)
+        self.assertEqual(names("cat <<$x\nrm y\n$x"), ["cat", "rm", "$x"])
+        for cmd in ("cat <<EOF\nrm x\nEOF\nls", "cat <<'EOF'\nrm x\nEOF\nls", 'cat <<"EOF"\nrm x\nEOF\nls',
+                    "cat <<-EOF\n\trm x\n\tEOF\nls", "cat << EOF\nrm x\nEOF\nls", "cat <<\\EOF\nrm x\nEOF\nls",
+                    "cat <<'E O F'\nrm x\nE O F\nls"):
+            self.assertEqual(names(cmd), ["cat", "ls"], cmd)
+
+    def test_equals_through_assignments(self):  # mutation: _unwrap/_walk `=` from a variable
+        for cmd in ("x==cat; $x .env", "export X==cat; $X .env", "a==cat b==env; $a .env", 'x==cat; "$x" .env'):
+            self.assertIn("cat", names(cmd), cmd)
+        self.assertEqual(sp.walk("echo =x")[0].argv, ["echo", "=x"])
+        self.assertEqual(sp.walk("x=cat; echo $x")[-1].argv, ["echo", "cat"])
+        self.assertEqual(sp.walk("'=x' y")[0].argv, ["=x", "y"])
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash not installed")
+class RoundOneDifferential(unittest.TestCase):
+    """What bash runs or passes, on harmless stand-ins."""
+
+    def bash(self, cmd):
+        out = subprocess.run(["bash", "-c", "cat(){ echo RAN-CAT; }; E(){ :; }\n" + cmd],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout
+
+    def test_hidden_shapes_run_in_bash(self):
+        for shape in R1_SHAPES:
+            cmd = shape.format("cat .env")
+            self.assertIn("RAN-CAT", self.bash(cmd), cmd)
+            self.assertIn("cat", names(cmd), cmd)
+
+    def test_nul_and_continuation_argv_match_bash(self):  # mutation: _ansic NUL cut / join
+        for a in ("$'.env\\0x'", "$'.env\\x00'", "$'a\\000b'", "$\\\n'abc'", "$\\\n\"abc\"", "$'x\\0'$'y'"):
+            argv = sp.walk('printf "[%s]" ' + a)[0].argv[2:]
+            want = subprocess.run(["bash", "-c", 'printf "[%s]" ' + a], capture_output=True, text=True).stdout
+            self.assertEqual("".join("[%s]" % x for x in argv), want, a)
+        want = subprocess.run(["bash", "-c", "$'printf\\0' '[%s]' x"], capture_output=True, text=True).stdout
+        self.assertEqual(want, "[x]")
+
+    def test_heredoc_end_matches_bash(self):  # mutation: _hd_word
+        for cmd in ('cat <<E"O"F\nEOF\ncat .env\nE', "cat <<E'OF'\nEOF\ncat .env\nE",
+                    "cat <<E\\OF\nEOF\ncat .env\nE", "cat <<E\\\nOF\nEOF\ncat .env\nE"):
+            self.assertEqual(self.bash(cmd).count("RAN-CAT"), 2, cmd)  # the heredoc `cat` and `cat .env`
+            self.assertEqual(names(cmd), ["cat", "cat", "E"], cmd)
+
+
+class RoundOneProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+    def test_hidden_cat_env_denies(self):  # mutation: each fix 1-6
+        for cmd in r1_cmds("cat .env"):
+            self.assertDeny(self.sh(cmd), cmd)
+
+    def test_plain_heredocs_stay_allowed(self):
+        for cmd in ("cat <<EOF\nhello\nEOF", "cat <<'EOF'\nhello\nEOF", 'cat <<"EOF"\nhello\nEOF',
+                    "cat <<-EOF\n\thello\n\tEOF", "printf $'it\\'s\\n'", "echo ${x:-\"}\"}"):
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+
+class RoundOneGuardGit(R2Base):
+    hook = "guard-git.py"
+
+    def test_hidden_git_is_blocked(self):  # mutation: each fix 1-6
+        for hidden in ("git add -A", "git push --force origin main", "gh pr merge 1 --admin"):
+            for cmd in r1_cmds(hidden):
+                self.assertBlocked(self.sh(cmd), cmd)
+
+    def test_unparsable_line_fails_closed(self):  # mutation: guard-git `except ValueError` deny
+        for cmd in ("echo $'\\u00e9'; git add -A", 'echo "bad `quote"; git add -A',
+                    "echo $'\\u00e9'; git push --force origin main",
+                    "echo " + "${x:-\"" * 3000 + "a" + "}" * 3000 + "; git add -A",
+                    'echo "bad `quote"; ls'):
+            out = self.sh(cmd)
+            self.assertDeny(out, cmd[:60])
+            self.assertIn("can't parse", out["permissionDecisionReason"])
+
+    def test_deep_nesting_repro_as_written(self):
+        cmd = "echo " + '${x:-"' * 3000 + "a" + "}" * 3000 + "; git add -A"
+        self.assertBlocked(self.sh(cmd), "nested")
+
+    def test_plain_heredocs_stay_allowed(self):
+        for cmd in ("cat <<EOF\nhello\nEOF", "cat <<'EOF'\nhello\nEOF", 'cat <<"EOF"\nhello\nEOF',
+                    "cat <<-EOF\n\thello\n\tEOF", "printf $'it\\'s\\n'", "echo ${x:-\"}\"}"):
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+
+class ProdExecEnforced(R2Base):
+    """#71 with the exec rule enforced: `=kubectl … exec … rm` is denied like the plain form."""
+    hook = "prod-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.write_config({"prod_guard": {"enforce_from": PAST, "exec_enforce_from": PAST,
+                                          "prod_patterns": ["^gke_x_prodcluster$"]}})
+
+    def test_equals_exec_denied(self):  # mutation: _unwrap `=` strip hunk
+        plain = "kubectl --context %s exec p -- rm -rf /data" % PROD
+        self.assertDeny(self.sh(plain), plain)
+        self.assertDeny(self.sh("=" + plain), "=" + plain)
+        self.assertDeny(self.sh("x==kubectl; $x --context %s exec p -- rm -rf /data" % PROD), "via var")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -262,6 +262,13 @@ UNPARSABLE_PIPED_MSG = (
 )
 
 
+PARSE_ERROR_MSG = (
+    "guard-git: can't parse this command line (unterminated or unsupported quoting), "
+    "so it cannot tell whether it runs git or gh. Rewrite the quoting (plain quotes, "
+    "no `$'\\u…'`, no quote inside `${…}` in double quotes) and retry."
+)
+
+
 MISSING_PARSER_MSG = (
     "guard-git: hooks/lib/shellparse.py failed to import, so commands cannot be checked. "
     "Reinstall the hooks (./install.sh) so hooks/lib sits next to this file, then retry."
@@ -279,7 +286,9 @@ def evaluate(command, cwd):
     try:
         cmds, unparsable = shellparse.all_commands_partial(command)
     except ValueError:
-        return None
+        # Fail closed on any line the parser cannot read, not only those that
+        # name git/gh: `"g""it" add -A` or `$x add -A` need no literal `git`.
+        return "deny", PARSE_ERROR_MSG
     verdicts = []
     if unparsable:
         # Fail closed for the piped-to-shell text alone: the commands parsed

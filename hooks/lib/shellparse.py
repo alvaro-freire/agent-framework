@@ -151,29 +151,37 @@ def _ansic(s, i):
     """`$'…'` with s[i] the opening quote. Returns (decoded text, index past the
     closing quote). Backslash escapes are modelled; one the parser cannot
     decode (\\c, \\u, \\U) fails closed."""
-    n, buf = len(s), []
+    n, buf, cut = len(s), [], False
     i += 1
     while i < n:
         c = s[i]
         if c == "'":
             return "".join(buf), i + 1
         if c != "\\":
-            buf.append(c)
+            if not cut:
+                buf.append(c)
             i += 1
             continue
         d = s[i + 1 : i + 2]
         if d in _ANSI_SIMPLE and d:
-            buf.append(_ANSI_SIMPLE[d])
+            if not cut:
+                buf.append(_ANSI_SIMPLE[d])
             i += 2
         elif d == "x":
             m = re.match(r"[0-9A-Fa-f]{1,2}", s[i + 2 :])
             if not m:
                 raise ParseError("bad \\x escape in $'…'")
-            buf.append(chr(int(m.group(0), 16)))
+            code = int(m.group(0), 16)
+            cut = cut or code == 0  # bash ends the string at a NUL
+            if not cut:
+                buf.append(chr(code))
             i += 2 + len(m.group(0))
         elif d and d in "01234567":
             m = re.match(r"[0-7]{1,3}", s[i + 1 :])
-            buf.append(chr(int(m.group(0), 8) & 0xFF))
+            code = int(m.group(0), 8) & 0xFF
+            cut = cut or code == 0
+            if not cut:
+                buf.append(chr(code))
             i += 1 + len(m.group(0))
         else:
             raise ParseError("unsupported escape in $'…'")
@@ -193,10 +201,12 @@ def _find_backtick(s, i):
     raise ParseError("unterminated backtick")
 
 
-def _match_brace(s, i, in_dq=False):
+def _match_brace(s, i, in_dq=False, subs=None):
     """Index just past the `}` closing the `${` whose `{` is s[i-1]. Quotes and
     nested `${`/`$(` inside are skipped. Inside double quotes bash's treatment of
-    a quote in the word differs by version, so any quote there fails closed."""
+    a quote in the word differs by version, so any quote there fails closed.
+    Command substitutions in the word (`${x:-$(cmd)}`) run, so when `subs` is a
+    list their inner commands are appended to it."""
     n = len(s)
     while i < n:
         c = s[i]
@@ -216,15 +226,27 @@ def _match_brace(s, i, in_dq=False):
             elif c == '"':
                 i = _skip_dquote(s, i + 1)
             else:
-                i = _find_backtick(s, i + 1) + 1
+                j = _find_backtick(s, i + 1)
+                if subs is not None:
+                    subs.append(s[i + 1 : j])
+                i = j + 1
+            continue
+        if c in "<>" and s[i + 1 : i + 2] == "(" and not in_dq:  # process substitution
+            j = _match_paren(s, i + 2)
+            if subs is not None:
+                subs.append(s[i + 2 : j - 1])
+            i = j
             continue
         if c == "$":
             nxt = s[i + 1 : i + 2]
             if nxt == "{":
-                i = _match_brace(s, i + 2, in_dq)
+                i = _match_brace(s, i + 2, in_dq, subs)
                 continue
             if nxt == "(":
-                i = _match_paren(s, i + 2)
+                j = _match_paren(s, i + 2)
+                if subs is not None and s[i + 2 : i + 3] != "(":
+                    subs.append(s[i + 2 : j - 1])
+                i = j
                 continue
             if nxt == "'" and not in_dq:
                 i = _ansic(s, i + 1)[1]
@@ -415,7 +437,7 @@ def _read_word(s, i):
             i = j
             continue
         if c == "$" and s[i + 1 : i + 2] == "{":
-            j = _match_brace(s, i + 2)
+            j = _match_brace(s, i + 2, False, subs)
             buf.append(s[i:j])
             i = j
             continue
@@ -430,8 +452,46 @@ def _read_word(s, i):
     return Word("".join(buf), subs, quoted, lead_eq), i
 
 
-HEREDOC_OP = re.compile(r"(?<!<)<<(-?)\s*(?!__HEREDOC)(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+HEREDOC_OP = re.compile(r"(?<!<)<<(-?)[ \t]*(?!__HEREDOC)(?=[A-Za-z_'\"\\])")
 _HD_COUNTER = [0]
+_HD_END = " \t\n;&|()<>"
+
+
+def _hd_word(line, i):
+    """The heredoc delimiter word starting at line[i]: (delimiter with its quotes
+    removed, index past the word). bash strips quotes and backslashes from the
+    whole word, so `E"O"F` and `E\\OF` both end at a line `EOF`. A word that holds
+    anything else (`$x`, a backtick, `$'…'`, an escape in "…") fails closed."""
+    n, buf = len(line), []
+    while i < n and line[i] not in _HD_END:
+        c = line[i]
+        if c == "'":
+            j = line.find("'", i + 1)
+            if j < 0:
+                raise ParseError("unterminated quote in heredoc delimiter")
+            buf.append(line[i + 1 : j])
+            i = j + 1
+        elif c == '"':
+            j = line.find('"', i + 1)
+            if j < 0:
+                raise ParseError("unterminated quote in heredoc delimiter")
+            if re.search(r"[$`\\]", line[i + 1 : j]):
+                raise ParseError("unsupported heredoc delimiter")
+            buf.append(line[i + 1 : j])
+            i = j + 1
+        elif c == "\\":
+            if i + 1 >= n:
+                raise ParseError("unsupported heredoc delimiter")
+            buf.append(line[i + 1])
+            i += 2
+        elif c in "$`":
+            raise ParseError("unsupported heredoc delimiter")
+        else:
+            buf.append(c)
+            i += 1
+    return "".join(buf), i
+
+
 
 
 def _in_quotes(line, pos):
@@ -485,9 +545,19 @@ def _in_quotes(line, pos):
     return q is not None
 
 
+def _in_continuation(before, line):
+    """True when `line` ends in a backslash that continues the command line (an
+    odd run of them, outside quotes and comments)."""
+    run = len(line) - len(line.rstrip("\\"))
+    return run % 2 == 1 and not _in_quotes(before + line, len(before) + len(line) - 1)
+
+
 def cut_heredocs(command):
     """Move heredoc bodies out of the text (they are not shell), leaving a
-    unique placeholder delimiter. Returns (text, {placeholder: body})."""
+    unique placeholder delimiter. Returns (text, {placeholder: body}).
+    A backslash-newline outside quotes is joined first, as bash does before it
+    reads the structure: `<<E\\⏎OF` is the delimiter `EOF`. One left inside
+    quotes next to a `<<` fails closed."""
     lines, out, bodies, i = command.split("\n"), [], {}, 0
     while i < len(lines):
         line = lines[i]
@@ -495,16 +565,32 @@ def cut_heredocs(command):
         pend = []
 
         before = "\n".join(out) + "\n" if out else ""
+        while line.endswith("\\") and i < len(lines):
+            if _in_continuation(before, line):
+                line = line[:-1] + lines[i]
+                i += 1
+            elif "<<" in line:
+                raise ParseError("backslash-newline next to a heredoc operator")
+            else:
+                break
 
-        def sub(m, line=line, pend=pend, before=before):
+        res, last, pos = [], 0, 0
+        while True:
+            m = HEREDOC_OP.search(line, pos)
+            if not m:
+                break
             if _in_quotes(before + line, len(before) + m.start()):
-                return m.group(0)
+                pos = m.end()
+                continue
+            delim, end = _hd_word(line, m.end())
             _HD_COUNTER[0] += 1
             key = "__HEREDOC%d__" % _HD_COUNTER[0]
-            pend.append((key, m.group(3), m.group(1) == "-"))
-            return "<<" + key
-
-        out.append(HEREDOC_OP.sub(sub, line))
+            pend.append((key, delim, m.group(1) == "-"))
+            res.append(line[last : m.start()])
+            res.append("<<" + key)
+            last = pos = end
+        res.append(line[last:])
+        out.append("".join(res))
         for key, delim, dash in pend:
             body = []
             while i < len(lines):
@@ -631,8 +717,14 @@ def walk(command, depth=0, vars_=None, bodies=None):
             rest = []
         for w in rest:  # `env T="$(…)" cmd`, `make T=$(…)`: still an assignment
             subs.extend((s, "assign" if ASSIGN.match(w.value) else "arg") for s in w.subs)
-        c.argv = [_EqWord(_expand(w.value, vars_)) if w.lead_eq else _expand(w.value, vars_)
-                  for w in rest]
+        c.argv = []
+        for w in rest:
+            val = _expand(w.value, vars_)
+            # zsh EQUALS (#71): `=cmd` as written, or a variable assigned `x==cmd`
+            # (zsh expands the `=` at assignment) that ends up as the command word.
+            if w.lead_eq or (val.startswith("=") and not w.value.startswith("=")):
+                val = _EqWord(val)
+            c.argv.append(val)
         for op, fd, target in redirs:
             if op in ("<<", "<<-"):
                 c.redirects.append((op, fd, target.value))
