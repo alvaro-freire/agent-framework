@@ -438,5 +438,167 @@ class ProdExecEnforced(R2Base):
         self.assertDeny(self.sh("x==kubectl; $x --context %s exec p -- rm -rf /data" % PROD), "via var")
 
 
+# ---------------------------------------------------------------- fix round 2 (PR #74 review)
+
+
+class RoundTwoParser(unittest.TestCase):
+    def test_continuation_inside_expansions_is_complete(self):  # mutation: item 1 (scanner joins before parsing)
+        self.assertEqual(sp.walk('git diff "${base:-\\\nHEAD}"')[0].argv, ["git", "diff", "${base:-HEAD}"])
+        self.assertEqual(sp.walk("git log -n $((1 + \\\n2))")[0].argv, ["git", "log", "-n", "$((1 + 2))"])
+        self.assertEqual(sp.walk("git log $(echo \\\nHEAD)")[-1].argv, ["git", "log", "$(echo HEAD)"])
+
+    def test_continuation_is_linear(self):  # mutation: item 2 (per-line rescan)
+        import time
+        many = "git add " + " \\\n".join("f%d.txt" % i for i in range(1400))
+        t = time.time()
+        cmds = sp.all_commands_partial(many)[0]
+        self.assertLess(time.time() - t, 1.0)
+        self.assertEqual(len(cmds[0].argv), 1402)
+        hidden = "echo a \\\n" * 3000 + "b\ncat .env"
+        t = time.time()
+        cmds = sp.all_commands_partial(hidden)[0]
+        self.assertLess(time.time() - t, 1.0)
+        self.assertEqual(cmds[-1].argv, ["cat", ".env"])
+
+    def test_assignment_keeps_quoted_equals(self):  # mutation: item 3 (assign_eq)
+        self.assertEqual(sp.walk("x='=git'; $x status")[-1].argv, ["=git", "status"])
+        self.assertEqual(sp.walk('x="=git"; $x status')[-1].argv, ["=git", "status"])
+        self.assertEqual(sp.walk("x=\\=git; $x status")[-1].argv, ["=git", "status"])
+        self.assertEqual(sp.walk("export X='=git'; $X status")[-1].argv, ["=git", "status"])
+        self.assertEqual(sp.walk("x==git; $x status")[-1].argv, ["git", "status"])
+        self.assertEqual(sp.walk("export X==git; $X status")[-1].argv, ["git", "status"])
+        self.assertEqual(sp.walk("a=(=cat .env)")[-1].argv, ["cat", ".env"])
+
+    def test_heredoc_delimiter_compared_exactly(self):  # mutation: item 4 (exact compare)
+        for cmd in ("cat <<EOF\r\nx\r\nEOF\r\ncat .env;\r\n", "cat <<'EOF '\nx\nEOF \ncat .env\n",
+                    "cat <<'EOF\t'\nx\nEOF\t\ncat .env\n"):
+            self.assertEqual([c.argv for c in sp.walk(cmd)][-1], ["cat", ".env"], repr(cmd))
+        # `<<-` strips leading tabs only
+        self.assertEqual(names("cat <<-EOF\n\tx\n\t\tEOF\ncat .env"), ["cat", "cat"])
+
+    def test_deep_nesting_is_a_parse_error(self):  # mutation: item 5 (_fail_closed)
+        cmd = "echo " + "${x:-" * 3000 + "}" * 3000 + "; git add -A"
+        for fn in (sp.walk, sp.all_commands, sp.all_commands_partial):
+            with self.assertRaises(sp.ParseError, msg=fn.__name__):
+                fn(cmd)
+        with self.assertRaises(sp.ParseError, msg="cut_heredocs"):  # `<<` after the deep text
+            sp.cut_heredocs("echo " + "${x:-" * 3000 + "}" * 3000 + " <<EOF\nx\nEOF")
+
+    def test_dquote_substitution_inside_brace(self):  # mutation: item 6 (_match_brace dquote subs)
+        for cmd in ('echo ${x:-"$(cat .env)"}', 'echo ${x:-"`cat .env`"}', 'echo ${x:-a"$(cat .env)"b}'):
+            self.assertIn("cat", names(cmd), cmd)
+        self.assertEqual(names('echo ${x:-"}"}'), ["echo"])
+        self.assertEqual(names('echo ${x:-"a $((1+2))"}'), ["echo"])
+
+    def test_arithmetic_shift_is_not_a_heredoc(self):  # mutation: item 7 (_in_quotes `$[` and `((`)
+        for cmd in ("echo $[1<<EOF]\ncat .env\nEOF", "((1<<EOF))\ncat .env\nEOF",
+                    "for ((i=1<<EOF;i<0;)); do :; done\ncat .env\nEOF",
+                    "echo $[a[1]<<EOF]\ncat .env\nEOF"):
+            self.assertIn("cat", names(cmd), cmd)
+        self.assertEqual(names("echo $((1<<3)); cat <<EOF\nrm x\nEOF\nls"), ["echo", "cat", "ls"])
+        self.assertEqual(names("((x=1)); cat <<EOF\nrm x\nEOF\nls"), ["cat", "ls"])
+
+    def test_unquoted_body_backslash_newline_joins(self):  # mutation: item 8 (body join)
+        self.assertEqual(names("cat <<EOF\nEO\\\nF\ncat .env\nEOF"), ["cat", "cat", "EOF"])
+        # a quoted delimiter keeps the backslash literal: `foo\` then the real end
+        self.assertEqual(names("cat <<'EOF'\nfoo\\\nEOF\ncat .env"), ["cat", "cat"])
+        self.assertEqual(names("cat <<EOF\nfoo\\\\\nEOF\ncat .env"), ["cat", "cat"])  # even run: no join
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash not installed")
+class RoundTwoDifferential(unittest.TestCase):
+    def bash(self, cmd):
+        out = subprocess.run(["bash", "-c", "cat(){ echo RAN-CAT; }; EOF(){ :; }\n" + cmd],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout
+
+    def test_hidden_cat_runs_in_bash(self):
+        for cmd in ("cat <<'EOF '\nx\nEOF \ncat .env\n", "cat <<'EOF\t'\nx\nEOF\t\ncat .env\n",
+                    "echo $[1<<2]\ncat .env", "((1<<2))\ncat .env", "cat <<EOF\nEO\\\nF\ncat .env\nEOF",
+                    'echo ${x:-"$(cat .env)"}'):
+            self.assertIn("RAN-CAT", self.bash(cmd), cmd)
+            self.assertIn("cat", names(cmd), cmd)
+
+    def test_continuation_argv_matches_bash(self):
+        for a, ours in (('"${base:-\\\nHEAD}"', "${base:-HEAD}"), ("a\\\nb", "ab")):
+            argv = sp.walk('printf "[%s]" ' + a)[0].argv[2:]
+            self.assertEqual(argv, [ours], a)
+        want = subprocess.run(["bash", "-c", 'printf "[%s]" "${base:-\\\nHEAD}"'], capture_output=True, text=True)
+        self.assertEqual(want.stdout, "[HEAD]")
+
+
+R2_ALLOWED = ['git diff "${base:-\\\nHEAD}"', "git log -n $((1 + \\\n2))",
+              "x='=git'; $x status", "cat <<EOF\nEO\\\nF\nEOF", "echo $((1<<3)) $[1<<3]; ((1<<2))",
+              "git commit -m \"it's \\\"ok\\\"\"", "cat <<'EOF'\nit's `x` ${y}\nEOF",
+              "git commit -m \"$(cat <<'EOF'\nfix: it's `a` ${b}\nEOF\n)\""]
+LONG_ADD = "git add " + " \\\n".join("f%d.txt" % i for i in range(1400))
+
+
+class RoundTwoProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+    def test_hidden_cat_env_denies(self):
+        for cmd in ("cat <<EOF\r\nx\r\nEOF\r\ncat .env;\r\n", "cat <<'EOF '\nx\nEOF \ncat .env\n",
+                    "cat <<'EOF\t'\nx\nEOF\t\ncat .env\n", 'echo ${x:-"$(cat .env)"}', 'echo ${x:-"`cat .env`"}',
+                    "echo $[1<<EOF]\ncat .env\nEOF", "((1<<EOF))\ncat .env\nEOF",
+                    "for ((i=1<<EOF;i<0;)); do :; done\ncat .env\nEOF", "cat <<EOF\nEO\\\nF\ncat .env\nEOF",
+                    "echo a \\\n" * 3000 + "b\ncat .env",
+                    "echo " + "${x:-" * 3000 + "}" * 3000 + "; cat .env"):
+            self.assertDeny(self.sh(cmd), cmd[:50])
+
+    def test_continued_expansions_allowed(self):  # mutation: item 1
+        for cmd in R2_ALLOWED:
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+    def test_timing(self):  # mutation: item 2
+        import time
+        t = time.time()
+        self.assertNoDeny(self.sh(LONG_ADD), "add")
+        self.assertLess(time.time() - t, 3.0)  # includes one hook process start
+
+
+class RoundTwoGuardGit(R2Base):
+    hook = "guard-git.py"
+
+    def test_hidden_git_is_blocked(self):
+        for hidden in ("git add -A", "git push --force origin main"):
+            for shape in ("echo ${{x:-\"$({})\"}}", "echo $[1<<EOF]\n{}\nEOF", "((1<<EOF))\n{}\nEOF",
+                          "cat <<EOF\nEO\\\nF\n{}\nEOF", "cat <<'EOF '\nx\nEOF \n{}\n",
+                          "cat <<EOF\r\nx\r\nEOF\r\n{};\r\n",
+                          "echo " + "${{x:-" * 3000 + "}}" * 3000 + "; {}"):
+                cmd = shape.format(hidden)
+                self.assertBlocked(self.sh(cmd), cmd[:50])
+            cmd = "x==git; $x " + hidden[4:]
+            self.assertBlocked(self.sh(cmd), cmd)
+
+    def test_deep_nesting_with_variable(self):  # mutation: item 5
+        cmd = "x=git; $x add -A; echo " + "${y:-" * 3000 + "}" * 3000
+        self.assertBlocked(self.sh(cmd), "deep")
+
+    def test_quoted_equals_is_not_a_git(self):  # mutation: item 3
+        self.assertNoDeny(self.sh("x='=git'; $x add -A"), "quoted")
+        self.assertBlocked(self.sh("x==git; $x add -A"), "unquoted")
+
+    def test_continued_expansions_allowed(self):  # mutation: item 1
+        for cmd in R2_ALLOWED:
+            self.assertNoDeny(self.sh(cmd), cmd)
+
+    def test_timing(self):  # mutation: item 2
+        import time
+        t = time.time()
+        self.assertNoDeny(self.sh(LONG_ADD), "add")
+        self.assertLess(time.time() - t, 3.0)
+        self.assertBlocked(self.sh("echo a \\\n" * 3000 + "b\ngit add -A"), "hidden")
+
+    def test_parser_crash_fails_closed(self):  # mutation: guard-git `except Exception`
+        copy = self.copy_without_parser("guard-git.py")
+        lib = os.path.join(os.path.dirname(copy), "lib")
+        os.makedirs(lib, exist_ok=True)
+        with open(os.path.join(lib, "shellparse.py"), "w") as f:
+            f.write("def all_commands_partial(c):\n    raise RuntimeError('boom')\n"
+                    "def strip_data_heredocs(c):\n    return c\n")
+        self.assertDeny(self.sh("git add -A", hook=copy), "crash")
+        self.assertDeny(self.sh("ls", hook=copy), "crash on any line")
+
 if __name__ == "__main__":
     unittest.main()

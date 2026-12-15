@@ -479,7 +479,7 @@ def free_bash(command, cwd=None):
     cwd = cwd or "/"
     try:
         cmds = shellparse.all_commands(command)
-    except ValueError:
+    except Exception:  # unparsable or a parser crash: not free
         return False
     moved = False  # a cd or an assignment earlier in the line
     for c in cmds:
@@ -588,7 +588,7 @@ def direct_work(tool, inp, cwd=None):
     if isinstance(cmd, str) and shellparse is not None:
         try:
             cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
-        except ValueError:
+        except Exception:
             cmds = []
         for c in cmds:
             if not c.argv:

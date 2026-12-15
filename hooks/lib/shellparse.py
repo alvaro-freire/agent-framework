@@ -19,6 +19,7 @@ This is a floor for hooks, not a shell: it never runs anything, and callers
 must treat what it can't follow (an unknown `$VAR`, a script file) as unknown.
 """
 
+import functools
 import os
 import re
 
@@ -61,14 +62,34 @@ class ParseError(ValueError):
     pass
 
 
-class Word:
-    __slots__ = ("value", "subs", "quoted", "lead_eq")
+def _fail_closed(fn):
+    """Entry points never raise anything but ParseError: a RecursionError (deep
+    `${` nesting) or any other crash is a line the parser cannot read, and the
+    guards fail closed on it."""
 
-    def __init__(self, value, subs, quoted, lead_eq=False):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ParseError:
+            raise
+        except RecursionError:
+            raise ParseError("nested too deep")
+        except Exception as exc:
+            raise ParseError("parser failed: %r" % (exc,))
+
+    return wrapped
+
+
+class Word:
+    __slots__ = ("value", "subs", "quoted", "lead_eq", "assign_eq")
+
+    def __init__(self, value, subs, quoted, lead_eq=False, assign_eq=False):
         self.value = value  # quotes removed; $(…) kept as text
         self.subs = subs    # inner command strings of $(…), `…`, <(…)
         self.quoted = quoted
         self.lead_eq = lead_eq  # starts with an unquoted `=` (zsh EQUALS, #71)
+        self.assign_eq = assign_eq  # `name==…` written with an unquoted `==`
 
     def __repr__(self):
         return "Word(%r)" % self.value
@@ -224,7 +245,10 @@ def _match_brace(s, i, in_dq=False, subs=None):
                     raise ParseError("unterminated quote")
                 i = j + 1
             elif c == '"':
-                i = _skip_dquote(s, i + 1)
+                j = _skip_dquote(s, i + 1)
+                if subs is not None:  # `${x:-"$(cmd)"}`: the substitution runs
+                    subs.extend(_dquote_subs(s[i + 1 : j - 1]))
+                i = j
             else:
                 j = _find_backtick(s, i + 1)
                 if subs is not None:
@@ -385,9 +409,13 @@ def lex(s):
     return out
 
 
+_ASSIGN_EQ = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?==")
+
+
 def _read_word(s, i):
     n, buf, subs, quoted = len(s), [], [], False
     lead_eq = s[i : i + 1] == "="  # zsh EQUALS: a leading unquoted `=` (#71)
+    assign_eq = bool(_ASSIGN_EQ.match(s, i))  # `x==git`, not `x='=git'`
     while i < n:
         c = s[i]
         if c in " \t\r\n;&|()":
@@ -449,7 +477,7 @@ def _read_word(s, i):
             continue
         buf.append(c)
         i += 1
-    return Word("".join(buf), subs, quoted, lead_eq), i
+    return Word("".join(buf), subs, quoted, lead_eq, assign_eq), i
 
 
 HEREDOC_OP = re.compile(r"(?<!<)<<(-?)[ \t]*(?!__HEREDOC)(?=[A-Za-z_'\"\\])")
@@ -459,10 +487,10 @@ _HD_END = " \t\n;&|()<>"
 
 def _hd_word(line, i):
     """The heredoc delimiter word starting at line[i]: (delimiter with its quotes
-    removed, index past the word). bash strips quotes and backslashes from the
+    removed, index past the word, whether any part was quoted). bash strips quotes and backslashes from the
     whole word, so `E"O"F` and `E\\OF` both end at a line `EOF`. A word that holds
     anything else (`$x`, a backtick, `$'…'`, an escape in "…") fails closed."""
-    n, buf = len(line), []
+    n, buf, quoted = len(line), [], False
     while i < n and line[i] not in _HD_END:
         c = line[i]
         if c == "'":
@@ -470,6 +498,7 @@ def _hd_word(line, i):
             if j < 0:
                 raise ParseError("unterminated quote in heredoc delimiter")
             buf.append(line[i + 1 : j])
+            quoted = True
             i = j + 1
         elif c == '"':
             j = line.find('"', i + 1)
@@ -478,20 +507,20 @@ def _hd_word(line, i):
             if re.search(r"[$`\\]", line[i + 1 : j]):
                 raise ParseError("unsupported heredoc delimiter")
             buf.append(line[i + 1 : j])
+            quoted = True
             i = j + 1
         elif c == "\\":
             if i + 1 >= n:
                 raise ParseError("unsupported heredoc delimiter")
             buf.append(line[i + 1])
+            quoted = True
             i += 2
         elif c in "$`":
             raise ParseError("unsupported heredoc delimiter")
         else:
             buf.append(c)
             i += 1
-    return "".join(buf), i
-
-
+    return "".join(buf), i, quoted
 
 
 def _in_quotes(line, pos):
@@ -514,6 +543,21 @@ def _in_quotes(line, pos):
             continue
         if q is None and ch == "$" and line.startswith("$'", i):
             j = _ansic(line, i + 1)[1]  # `$'\''` holds an escaped quote
+            if j > pos:
+                return True
+            i = j
+            continue
+        if q != "'" and ch == "$" and line.startswith("$[", i):
+            depth, k = 1, i + 2  # `$[1<<EOF]`: old-style arithmetic
+            while k < len(line) and depth:
+                depth += (line[k] == "[") - (line[k] == "]")
+                k += 1
+            if k > pos or depth:
+                return True
+            i = k
+            continue
+        if q is None and ch == "(" and line.startswith("((", i):
+            j = _match_paren(line, i + 1)  # `((1<<EOF))`, `for ((i=1<<EOF;;))`
             if j > pos:
                 return True
             i = j
@@ -545,58 +589,138 @@ def _in_quotes(line, pos):
     return q is not None
 
 
-def _in_continuation(before, line):
-    """True when `line` ends in a backslash that continues the command line (an
-    odd run of them, outside quotes and comments)."""
-    run = len(line) - len(line.rstrip("\\"))
-    return run % 2 == 1 and not _in_quotes(before + line, len(before) + len(line) - 1)
+class _LineScanner:
+    """One left-to-right pass over physical lines, keeping the quote state
+    between them, so that a continuation (a line ending in an odd run of
+    backslashes outside single quotes, `$'…'` and comments) is found in time
+    linear in the text, however many lines are continued."""
+
+    def __init__(self):
+        self.stack = [["top", False, 0]]  # frames: kind, in double quotes, paren depth
+        self.sq = False
+        self.ansic = False
+        self.prev = "\n"
+
+    def feed(self, s):
+        """Scan one physical line. True when it ends in a continuation."""
+        stack, n, j = self.stack, len(s), 0
+        while j < n:
+            c = s[j]
+            if self.sq:
+                k = s.find("'", j)
+                if k < 0:
+                    j = n
+                    break
+                self.sq, j, self.prev = False, k + 1, "'"
+                continue
+            if self.ansic:
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "'":
+                    self.ansic = False
+                j += 1
+                continue
+            if c == "\\":
+                if j + 1 >= n:
+                    return True
+                j, self.prev = j + 2, "x"
+                continue
+            fr, nxt = stack[-1], s[j + 1 : j + 2]
+            if c == "`":
+                if fr[0] == "bt":
+                    stack.pop()
+                else:
+                    stack.append(["bt", False, 0])
+            elif c == "$" and nxt in ("(", "{"):
+                stack.append(["cmd" if nxt == "(" else "brace", False, 0])
+                j += 1
+                c = nxt
+            elif fr[1]:
+                if c == '"':
+                    fr[1] = False
+            elif c == "'":
+                self.sq = True
+            elif c == '"':
+                fr[1] = True
+            elif c == "$" and nxt == "'":
+                self.ansic = True
+                j += 1
+            elif c == "#" and self.prev in " \t\n;&|(":
+                j = n
+                break  # a comment: its trailing backslash continues nothing
+            elif fr[0] == "cmd" and c == "(":
+                fr[2] += 1
+            elif fr[0] == "cmd" and c == ")":
+                if fr[2]:
+                    fr[2] -= 1
+                else:
+                    stack.pop()
+            elif fr[0] == "brace" and c == "}":
+                stack.pop()
+            self.prev = c
+            j += 1
+        self.prev = "\n"
+        return False
 
 
+def _odd_backslashes(line):
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
+@_fail_closed
 def cut_heredocs(command):
     """Move heredoc bodies out of the text (they are not shell), leaving a
     unique placeholder delimiter. Returns (text, {placeholder: body}).
-    A backslash-newline outside quotes is joined first, as bash does before it
-    reads the structure: `<<E\\⏎OF` is the delimiter `EOF`. One left inside
-    quotes next to a `<<` fails closed."""
+    A backslash-newline outside single quotes is joined first, as bash does
+    before it reads the structure: `<<E\\⏎OF` is the delimiter `EOF`. One left
+    in single quotes or a comment next to a `<<` fails closed. The end of a
+    body is the delimiter compared exactly (tabs stripped for `<<-` only); in
+    an unquoted body a backslash-newline joins lines first."""
     lines, out, bodies, i = command.split("\n"), [], {}, 0
+    scan = _LineScanner()
     while i < len(lines):
-        line = lines[i]
+        parts = [lines[i]]
         i += 1
+        while scan.feed(parts[-1]) and i < len(lines):
+            parts[-1] = parts[-1][:-1]
+            parts.append(lines[i])
+            i += 1
+        line = "".join(parts)
+        if line.endswith("\\") and i < len(lines) and "<<" in line:
+            raise ParseError("backslash-newline next to a heredoc operator")
         pend = []
 
-        before = "\n".join(out) + "\n" if out else ""
-        while line.endswith("\\") and i < len(lines):
-            if _in_continuation(before, line):
-                line = line[:-1] + lines[i]
-                i += 1
-            elif "<<" in line:
-                raise ParseError("backslash-newline next to a heredoc operator")
-            else:
-                break
-
-        res, last, pos = [], 0, 0
+        res, last, pos, before = [], 0, 0, None
         while True:
             m = HEREDOC_OP.search(line, pos)
             if not m:
                 break
+            if before is None:
+                before = "\n".join(out) + "\n" if out else ""
             if _in_quotes(before + line, len(before) + m.start()):
                 pos = m.end()
                 continue
-            delim, end = _hd_word(line, m.end())
+            delim, end, quoted = _hd_word(line, m.end())
             _HD_COUNTER[0] += 1
             key = "__HEREDOC%d__" % _HD_COUNTER[0]
-            pend.append((key, delim, m.group(1) == "-"))
+            pend.append((key, delim, m.group(1) == "-", quoted))
             res.append(line[last : m.start()])
             res.append("<<" + key)
             last = pos = end
         res.append(line[last:])
         out.append("".join(res))
-        for key, delim, dash in pend:
+        for key, delim, dash, quoted in pend:
             body = []
             while i < len(lines):
-                ln = lines[i]
+                bp = [lines[i]]
                 i += 1
-                if (ln.lstrip("\t") if dash else ln).rstrip() == delim:
+                while not quoted and _odd_backslashes(bp[-1]) and i < len(lines):
+                    bp[-1] = bp[-1][:-1]
+                    bp.append(lines[i])
+                    i += 1
+                ln = "".join(bp)
+                if (ln.lstrip("\t") if dash else ln) == delim:
                     break
                 body.append(ln)
             bodies[key] = "\n".join(body)
@@ -617,6 +741,20 @@ def _expand(value, vars_):
         return vars_.get(name, m.group(0))
 
     return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", rep, value)
+
+
+def _assign_val(w, m, vars_):
+    """Value of the assignment word `w` (match `m`). Unquoted `x==cmd` is kept
+    as an _EqWord so a later `$x` as the command word strips the `=` (#71)."""
+    val = _expand(m.group(3), vars_)
+    return _EqWord(val) if w.assign_eq and val.startswith("=") else val
+
+
+def _eq_var(value, vars_):
+    """True when `value` starts with `$name` / `${name}` and that variable was
+    assigned with an unquoted `==`."""
+    m = re.match(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", value)
+    return bool(m) and isinstance(vars_.get(m.group(1) or m.group(2)), _EqWord)
 
 
 def _raw_segments(toks, bodies):
@@ -675,6 +813,7 @@ def _raw_segments(toks, bodies):
     return segs
 
 
+@_fail_closed
 def walk(command, depth=0, vars_=None, bodies=None):
     """All simple commands `command` runs, in execution order (see module doc)."""
     if depth > MAX_DEPTH:
@@ -701,7 +840,7 @@ def walk(command, depth=0, vars_=None, bodies=None):
         i = 0
         while i < len(words) and ASSIGN.match(words[i].value) and not words[i].value.startswith("="):
             m = ASSIGN.match(words[i].value)
-            val = _expand(m.group(3), vars_)
+            val = _assign_val(words[i], m, vars_)
             c.assigns[m.group(1)] = val
             subs.extend((s, "assign") for s in words[i].subs)
             i += 1
@@ -712,7 +851,7 @@ def walk(command, depth=0, vars_=None, bodies=None):
             for w in rest[1:]:
                 m = ASSIGN.match(w.value)
                 if m:
-                    c.assigns[m.group(1)] = _expand(m.group(3), vars_)
+                    c.assigns[m.group(1)] = _assign_val(w, m, vars_)
                     subs.extend((s, "assign") for s in w.subs)
             rest = []
         for w in rest:  # `env T="$(…)" cmd`, `make T=$(…)`: still an assignment
@@ -720,9 +859,10 @@ def walk(command, depth=0, vars_=None, bodies=None):
         c.argv = []
         for w in rest:
             val = _expand(w.value, vars_)
-            # zsh EQUALS (#71): `=cmd` as written, or a variable assigned `x==cmd`
-            # (zsh expands the `=` at assignment) that ends up as the command word.
-            if w.lead_eq or (val.startswith("=") and not w.value.startswith("=")):
+            # zsh EQUALS (#71): `=cmd` as written, or a variable assigned with an
+            # unquoted `x==cmd` (zsh expands the `=` at assignment) that ends up
+            # as the command word. `x='=cmd'` keeps the literal `=`.
+            if w.lead_eq or (val.startswith("=") and _eq_var(w.value, vars_)):
                 val = _EqWord(val)
             c.argv.append(val)
         for op, fd, target in redirs:
@@ -866,6 +1006,7 @@ def _from_script(c, script, how, depth, vars_, bodies):
     return inner or [c]
 
 
+@_fail_closed
 def feed_shell_from_echo(cmds, depth=0, unparsable=None):
     """`echo 'cmd' | sh` and `printf … | bash`: the echoed text as commands.
     Text that does not parse raises ParseError (fail closed), unless
@@ -892,12 +1033,14 @@ def feed_shell_from_echo(cmds, depth=0, unparsable=None):
     return extra
 
 
+@_fail_closed
 def all_commands(command):
     """walk() plus commands fed to a shell through `echo … | sh`."""
     cmds = walk(command)
     return cmds + feed_shell_from_echo(cmds)
 
 
+@_fail_closed
 def all_commands_partial(command):
     """(commands, unparsable): like all_commands, but a ParseError in the
     nested `echo … | sh` text does not discard the commands parsed so far.

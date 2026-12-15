@@ -285,7 +285,7 @@ def evaluate(command, cwd):
         return "deny", MISSING_PARSER_MSG
     try:
         cmds, unparsable = shellparse.all_commands_partial(command)
-    except ValueError:
+    except Exception:  # ParseError, or any parser crash: fail closed
         # Fail closed on any line the parser cannot read, not only those that
         # name git/gh: `"g""it" add -A` or `$x add -A` need no literal `git`.
         return "deny", PARSE_ERROR_MSG
