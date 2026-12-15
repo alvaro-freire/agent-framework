@@ -1625,6 +1625,8 @@ def exec_value_ok(v, c, shell_vars):
     if not EXEC_VAR.match(v):
         return False
     name = re.match(r"\$\{?(\w+)", v).group(1)
+    if re.search(r"\$\{%s:?=" % re.escape(name), _EVAL_COMMAND):
+        return False  # `: ${P:='pod -- rm'}` rebinds the variable, and an unquoted $P splits
     if name in EXEC_SPECIAL_VARS or name.startswith("BASH"):
         return False
     if name in shell_vars or name in c.assigns:
@@ -1855,6 +1857,8 @@ def judge_http(name, args):
         elif o in ("-m", "--max-time", "--connect-timeout", "--timeout"):
             if not re.fullmatch(r"\d+", v):
                 return None
+    if name == "curl" and pos and re.search(r"[{}\[\]]", HTTP_URL.sub(lambda m: m.group("rest") or "", pos[0])):
+        return None  # curl globs `{a,b}` and `[1-3]` into several requests
     if len(pos) != 1 or not http_url_ok(pos[0]) or (name == "wget" and out is None):
         return None
     return name + " GET"
@@ -1885,7 +1889,54 @@ def ps_safe(args):
     return True
 
 
+# Per tool: clustered short flags, short flags with a numeric value, long flags
+# (bare, or `=<digits>` for those in the last set). Anything else is a finding.
+FIXED_OPTS = {
+    "ls": ("lahAd1trSFisknRLq", "", {"--all", "--almost-all", "--human-readable", "--recursive", "--reverse",
+                                     "--size", "--classify", "--directory", "--inode"}, ()),
+    "df": ("hkmPTiaHl", "", {"--human-readable", "--local", "--print-type", "--inodes", "--all"}, ()),
+    "du": ("hskmcaxL", "d", {"--human-readable", "--summarize", "--total", "--all", "--one-file-system"},
+           ("--max-depth",)),
+    "uname": ("asnrvmopi", "", {"--all", "--kernel-name", "--nodename", "--kernel-release", "--machine"}, ()),
+    "id": ("ugGnr", "", {"--user", "--group", "--groups", "--name", "--real"}, ()),
+    "pwd": ("LP", "", set(), ()),
+    "uptime": ("ps", "", {"--pretty", "--since"}, ()),
+    "wc": ("lwcmL", "", {"--lines", "--words", "--bytes", "--chars"}, ()),
+    "whoami": ("", "", set(), ()),
+}
+
+
+def fixed_opts_ok(name, args):
+    spec = FIXED_OPTS.get(name)
+    if spec is None:
+        return True
+    short, numval, longs, longnum = spec
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            return False
+        if a.startswith("--"):
+            n, eq, v = a.partition("=")
+            if not (n in longs and not eq) and not (n in longnum and re.fullmatch(r"\d+", v)):
+                return False
+        elif a.startswith("-") and len(a) > 1:
+            for k, ch in enumerate(a[1:], 1):
+                if ch in numval:
+                    v = a[k + 1:] or (args[i] if i < len(args) else "")
+                    if not re.fullmatch(r"\d+", v):
+                        return False
+                    i += 0 if a[k + 1:] else 1
+                    break
+                if ch not in short:
+                    return False
+    return True
+
+
 def judge_fixed(name, args):
+    if not fixed_opts_ok(name, args):
+        return None
     for a in args:
         if name == "date" and a.startswith("+") and re.fullmatch(r"\+[\w%:/ .-]*", a):
             continue
@@ -2011,10 +2062,36 @@ def judge_script(script):
     return "; ".join(labels) or None
 
 
+KUBECTL_REDEFINED = re.compile(
+    r"\bfunction\s+(?:kubectl|k)\b|(?<![\w./-])(?:kubectl|k)\s*\(\s*\)|\balias\s+(?:-\w+\s+)*(?:kubectl|k)\b")
+
+
+def script_expands(script):
+    """True when an `sh -c` script has an unquoted `{`, `*`, `?` or `[` (brace or
+    pathname expansion changes argv after the words were judged)."""
+    q, i, n = None, 0, len(script)
+    while i < n:
+        ch = script[i]
+        if q == "'":
+            q = None if ch == "'" else q
+        elif ch == "\\":
+            i += 1
+        elif q == '"':
+            q = None if ch == '"' else q
+        elif ch in "'\"":
+            q = ch
+        elif ch in "*?[" or (ch == "{" and script[i - 1:i] != "$"):
+            return True
+        i += 1
+    return False
+
+
 def exec_read_only(c, shell_vars=None):
     """A label such as "amtool alert query" when this `kubectl exec` provably runs
     only read-only in-pod commands, else None (see Design in issue #23)."""
     try:
+        if KUBECTL_REDEFINED.search(_EVAL_COMMAND):
+            return None  # the `kubectl` that runs may not be kubectl (general case: issue #64)
         remote = exec_kube_shape(c, shell_vars or {})
         if not remote or exec_leak(remote):
             return None
@@ -2024,7 +2101,7 @@ def exec_read_only(c, shell_vars=None):
             return None
         if remote[0] in ("sh", "bash") or os.path.basename(remote[0]) in shellparse.SHELLS:
             if remote[0] in ("sh", "bash") and len(remote) == 3 and remote[1] == "-c":
-                return judge_script(remote[2])
+                return None if script_expands(remote[2]) else judge_script(remote[2])
             return None
         if any("$" in a or "`" in a for a in remote):
             return None
