@@ -70,7 +70,9 @@ MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] s
 The auto hook records `readiness="not ready yet"` and starts watching immediately.
 A PM runs `merge-ask` to refine the same open line, refresh its timestamp and mark it ready.
 Automatic retries leave existing records alone. Manual calls after expiry start a fresh watch
-and preserve history. Use `--reopen` only after a closed PR reopens. Merged PRs stay terminal.
+and preserve history. If the watcher already marked the PR merged or closed, manual calls
+exit nonzero and leave history intact. Run post-merge steps immediately for a merged PR.
+For a closed PR, stop waiting and use `--reopen` only if the PR has reopened.
 
 `bin/merge-watch` (a launchd job, every 2 minutes) rewrites that line in place when the PR is merged or
 closed: `state=merged sha=<merge commit> by=<login> at=<UTC> woke=sent` (`state` is

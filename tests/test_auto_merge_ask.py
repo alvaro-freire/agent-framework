@@ -28,9 +28,15 @@ class AutoMergeAskTests(Base):
         self.assertEqual(result.stdout, "")
         return result.stderr
 
-    def manual(self, *args):
-        subprocess.run([sys.executable, "-I", ASK, URL, "--after", "verify sync", "--fallback", FALLBACK,
-                        "--thread", "pm", *args], env=self.env(), capture_output=True, check=True, timeout=15)
+    def manual(self, *args, error=None):
+        result = subprocess.run([sys.executable, "-I", ASK, URL, "--after", "verify sync", "--fallback", FALLBACK,
+                        "--thread", "pm", *args], env=self.env(), capture_output=True, text=True, timeout=15)
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            self.assertEqual(result.stdout, "")
 
     def test_create_once_and_wake_even_before_ready(self):
         self.assertEqual(self.hook("cd app && gh -R Innogando/k8s-infra pr create --draft",
@@ -45,6 +51,11 @@ class AutoMergeAskTests(Base):
         self.run_watch()
         self.assertIn("state=merged", self.read_inbox())
         self.assertTrue(self.calls("sent.log")[0].startswith(THREAD + "\t"))
+
+        history = self.read_inbox()
+        self.manual(error="already merged. Run post-merge steps now")
+        self.assertEqual(self.hook(), "")
+        self.assertEqual(self.read_inbox(), history)
 
     def test_successful_chain(self):
         self.assertEqual(self.hook("gh pr create --title 'check || text' && gh pr view"), "")
@@ -64,6 +75,16 @@ class AutoMergeAskTests(Base):
                        "( ! gh pr create )", "true || (gh pr create)", "gh pr create || true"):
             with self.subTest(suffix=suffix):
                 self.hook(f"echo {URL}; {suffix}", exitCode=0)
+                self.assertFalse(os.path.exists(self.inbox_file()))
+
+    def test_earlier_success_can_skip_create(self):
+        for prefix in ("gh pr view --json url -q .url && exit 0",
+                       *(f"echo {URL}; {cmd}" for cmd in (
+                           "exec true", "exit", "exit 256", "exit $status", "return 0",
+                           "command exit 0", "builtin exec true", "X=1 'exit' 0",
+                           "eval 'exit 0'", "$action 0", "source script.sh"))):
+            with self.subTest(prefix=prefix):
+                self.hook(f"{prefix}; gh pr create --fill", exitCode=0)
                 self.assertFalse(os.path.exists(self.inbox_file()))
 
     def test_select_last_standalone_url(self):
@@ -114,9 +135,11 @@ class AutoMergeAskTests(Base):
         for state in ("open", "closed", "merged", "expired"):
             text = refined.replace("state=open", "state=" + state)
             old.write_text(text)
-            self.hook()
-            if state in ("closed", "merged"):
-                self.manual()
+            self.assertEqual(self.hook(), "")
+            if state == "closed":
+                self.manual(error="closed. Do not wait. Use --reopen only if the PR has reopened")
+            elif state == "merged":
+                self.manual(error="already merged")
             self.assertEqual(old.read_text(), text)
             self.assertFalse(os.path.exists(self.inbox_file()))
 
@@ -135,7 +158,7 @@ class AutoMergeAskTests(Base):
         self.run_watch()
         self.assertIn("state=merged", self.read_inbox())
         self.assertEqual(len(self.calls("sent.log")), 1)
-        self.manual("--reopen")
+        self.manual("--reopen", error="already merged")
         self.assertNotIn("state=open", self.read_inbox())
 
     def test_expired_history(self):

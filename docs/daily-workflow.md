@@ -63,7 +63,10 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
   `bin/merge-ask <pr-url> --after "<next step>" [--fallback <thread>]` to refine
   that line and mark it ready, or create it if missing. The hook accepts the final
   command or a final `&&` chain. It skips ambiguous cases such as
-  `gh pr create; echo done` and `gh pr create | tee log`. Finish without polling.
+  `gh pr create; echo done`, `gh pr create | tee log` and possible early exits.
+  Finish without polling after a successful manual call. If it reports an earlier
+  merge, run post-merge steps now. If closed, stop waiting and use `--reopen`
+  only if the PR has reopened.
 
   ```
      MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] state=open after="<next step>" asked=<UTC ISO minutes> [readiness="not ready yet"|ready]

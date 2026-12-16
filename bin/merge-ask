@@ -6,7 +6,8 @@
 
 --thread defaults to $T3CODE_THREAD_ID (the thread that waits; `none` when unset).
 --auto creates a watched placeholder only if absent. Manual calls refine open asks
-or start a fresh watch after expiry. Use --reopen only after a closed PR reopens.
+or start a fresh watch after expiry. Manual calls fail for merged and closed PRs.
+Use --reopen only after a closed PR reopens.
 A new line is appended under `## <heading>` (default "Merge asks") in today's inbox
 (~/.claude/inbox/<date>.md) with the same O_APPEND + flock as the hooks, and printed.
 bin/merge-watch marks it and wakes the thread when the PR is merged. After writing it,
@@ -59,8 +60,14 @@ def record(w, inbox, a, after):
         path, raw, (indent, pairs) = found
         fields = dict(pairs)
         state = fields.get("state")
-        if a.auto or not (state in ("open", "expired") or (state == "closed" and a.reopen)):
+        if a.auto:
             return raw
+        if state == "merged":
+            sys.exit("merge-ask: PR already merged. Run post-merge steps now.")
+        if state == "closed" and not a.reopen:
+            sys.exit("merge-ask: PR closed. Do not wait. Use --reopen only if the PR has reopened.")
+        if state not in ("open", "expired", "closed"):
+            sys.exit("merge-ask: unknown state, check inbox")
     if found and state == "open":
         fields.update(after=after, readiness="ready", asked=w.iso_min(w.now_utc()))
         if a.thread:

@@ -11,6 +11,22 @@ ROOT = Path(__file__).resolve().parents[1]
 AFTER = "PR merged: run its post-merge steps (see report)"
 
 
+def may_end_shell(parser, words):
+    # Inspect before walk strips wrappers such as "exec" and "builtin".
+    # Dynamic commands and code evaluated in this shell may also exit early.
+    for i, word in enumerate(words):
+        name = word.value
+        if parser.ASSIGN.match(name):
+            continue
+        if name == "exit":
+            # "cd app || exit 1" cannot explain success. Larger codes can wrap.
+            return not (i + 2 == len(words) and re.fullmatch(r"[1-9][0-9]{0,2}", words[i + 1].value)
+                        and int(words[i + 1].value) <= 255)
+        return (not re.fullmatch(r"[a-zA-Z0-9_./+-]+", name)
+                or name in ("exec", "return", "logout", "builtin", "command", "eval", "source", ".", "trap"))
+    return False
+
+
 def created_pr(guard, command, urls):
     parser = guard["shellparse"]
     commands = [c for c in parser.walk(command) if not c.depth and not c.captured]
@@ -30,6 +46,8 @@ def created_pr(guard, command, urls):
            for words, _, _ in segments):
         return False
     if len(segments) != len(commands) or segments[-1][2] not in (None, ";"):
+        return False
+    if any(may_end_shell(parser, words) for words, _, _ in segments[:-1]):
         return False
     start = len(segments) - 1
     while start and segments[start - 1][2] == "&&":
