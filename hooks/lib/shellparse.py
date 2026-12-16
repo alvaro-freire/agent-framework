@@ -1314,7 +1314,8 @@ def _trap_line_code(cmds, bodies, command):
 # (never -u), `$!` (a pid) or `$?` (a status), optionally double-quoted.
 TRAP_VAR_VALUE = re.compile(r"(\"?)(?:" + TRAP_TEMP_PATH.pattern + r"|\$\(mktemp(?: (?:-[dqt]+|[A-Za-z0-9_.]+|"
                             + TRAP_TEMP_PATH.pattern + r"))*\)|\$!|\$\?)\1(?=$|[\s;&|)'\"])")
-TRAP_CMD_START = re.compile(r"(?:^|[;&|\n(){}'\"])\s*$")
+TRAP_CMD_CHARS = set(";&|\n(){}'\"")  # a word right after one of these is at command position
+TRAP_WORD = re.compile(r"(?<![\w/.\-$])[A-Za-z_][A-Za-z0-9_]*(?![\w])")
 
 
 def _trap_body_vars(bodies, command):
@@ -1331,18 +1332,25 @@ def _trap_body_vars(bodies, command):
     for name in sorted(names):
         if not TRAP_BODY_ASSIGN.fullmatch(name):
             return "the body reads %s (only lower-case script variables)" % name
-        sets = 0
-        # a word `name` (not part of a path `/tmp/x`, a file name `a.tmp` or an
-        # option `-d`); `$name` reads are skipped by the look-behind
-        for m in re.finditer(r"(?<![\w/.\-$])" + re.escape(name) + r"(?![\w])", command):
-            before, after = command[:m.start()], command[m.end():]
-            if before.endswith("$") or (before.endswith("${") and after.startswith("}")):
-                continue  # a plain read
-            if after.startswith("=") and TRAP_CMD_START.search(before) and TRAP_VAR_VALUE.match(after[1:]):
-                sets += 1
-                continue
-            return "%s is used other than as one plain assignment and plain reads" % name
-        if sets != 1:
+    sets = dict.fromkeys(names, 0)
+    # One pass over the line, whatever the number of names: each word `name`
+    # (not part of a path `/tmp/x`, a file name `a.tmp` or an option `-d`;
+    # `$name` reads are skipped by the look-behind).
+    for m in TRAP_WORD.finditer(command):
+        name = m.group(0)
+        if name not in sets:
+            continue
+        s, e = m.start(), m.end()
+        if command[s - 2:s] == "${" and command[e:e + 1] == "}":
+            continue  # a plain read `${name}`
+        prev = command[max(0, s - 200):s].rstrip(" \t")  # what comes before, blanks skipped (a newline counts)
+        at_start = prev[-1:] in TRAP_CMD_CHARS if prev else s <= 200  # 200 spaces and more: not counted
+        if command[e:e + 1] == "=" and at_start and TRAP_VAR_VALUE.match(command, e + 1):
+            sets[name] += 1
+            continue
+        return "%s is used other than as one plain assignment and plain reads" % name
+    for name in sorted(names):
+        if sets[name] != 1:
             return "%s is not assigned exactly once" % name
     return None
 
