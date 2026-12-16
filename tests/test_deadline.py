@@ -24,7 +24,7 @@ FUTURE = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
 LIMIT = 4.0  # wall clock, interpreter start-up included; the hook timeout is 5 s
 REASON = "guard deadline reached"
 WHY = {"deadline": REASON, "setup": "guard watchdog could not start",
-       "reply": "guard ended without a valid decision"}
+       "reply": "guard ended without a valid decision", "watchdog": "guard watchdog failed"}
 CATASTROPHIC = r"(a+)+$"  # exponential backtracking on "a"*40 + "b": one long C call
 
 # Loads a hook as a module, swaps one name on its decision path for a slow
@@ -32,6 +32,8 @@ CATASTROPHIC = r"(a+)+$"  # exponential backtracking on "a"*40 + "b": one long C
 RUNNER = textwrap.dedent(r"""
     import importlib.util, re, sys, time
     path, name, mode = sys.argv[1:4]
+    if mode == "noimport":  # the helper can't be imported
+        sys.modules["deadline"] = None
     spec = importlib.util.spec_from_file_location("hook_under_test", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -258,6 +260,20 @@ class Helper(Base):
         self.assertDeadline(p, took, "t", why="setup")
         self.assertLess(took, 1.5)
 
+    # Round 2 (2): an error in the watchdog itself still gives one fallback.
+    def test_deadline_watchdog_error_denies(self):
+        pre = """
+            _sel = deadline.select.select
+            def sel(rl, *a):
+                if rl and rl[0] != 0:  # the pipe, not stdin
+                    raise RuntimeError("watchdog broke")
+                return _sel(rl, *a)
+            deadline.select.select = sel
+        """
+        p, took = self.script("time.sleep(10)\n", pre=pre)
+        self.assertDeadline(p, took, "t", why="watchdog")
+        self.assertLess(took, 1.5)
+
     # C2: the fallback write can't be cut short by a timer: rc 0 and one object.
     def test_deadline_big_fallback_still_written(self):
         pre = """
@@ -313,13 +329,32 @@ class Guards(Base):
         p, took = self.director(slow="on_tool")
         self.assertDeadline(p, took, "director-guard")
 
-    def test_director_guard_other_events_only_log(self):
-        self.config({"director_guard": {"enforce_from": PAST}})
-        p, took = self.hook("director-guard.py", {"session_id": "d1", "hook_event_name": "UserPromptSubmit",
-                                                  "prompt": "/direct x"}, slow="on_prompt")
-        self.assertEqual(p.stdout, "")
-        self.assertLess(took, LIMIT)
-        self.assertEqual([e["effect"] for e in self.events() if e["event"] == "deadline"], ["observe"])
+    def test_director_guard_bookkeeping_is_not_killed(self):
+        # Round 2 (4): UserPromptSubmit only writes the /direct marker; a kill at
+        # the deadline would lose it and let later own work through.
+        import fcntl
+        self.config({"director_guard": {"enforce_from": PAST, "budget": 0}})
+        lock_dir = os.path.join(self.claude, "state", "director")
+        os.makedirs(lock_dir)
+        with open(os.path.join(lock_dir, ".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = subprocess.Popen([sys.executable, "-I", os.path.join(HOOKS, "director-guard.py")],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=self.env)
+            proc.stdin.write(json.dumps({"session_id": "d1", "hook_event_name": "UserPromptSubmit",
+                                         "prompt": "/direct ship"}))
+            proc.stdin.close()
+            time.sleep(3.6)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        out, err = proc.communicate(timeout=8)
+        self.assertEqual((proc.returncode, out), (0, ""), err)
+        call = {"session_id": "d1", "hook_event_name": "PreToolUse", "tool_name": "Read",
+                "tool_input": {"file_path": "/repo/src/app.py"}, "cwd": "/repo"}
+        p, _ = self.hook("director-guard.py", call)
+        objs = objects(p.stdout)
+        self.assertEqual(len(objs), 1, p.stdout)
+        self.assertEqual(objs[0]["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertNotIn(REASON, p.stdout)
 
     def effort(self):
         return {"tool_name": "Agent", "session_id": "s", "cwd": "/x", "hook_event_name": "PreToolUse",
@@ -398,6 +433,43 @@ class ReviewRound1(Base):
                 open(self.log, "w").close()
                 p, took = self.hook(name, payload, slow="x", mode="nofork")
                 self.assertDeadline(p, took, name[:-3], key=key, why="setup")
+
+    def test_r2_helper_import_fails(self):
+        # Round 2 (1): no helper means no deadline, so deny (block) at once,
+        # without the slow work.
+        for name, payload, key in self.payloads():
+            with self.subTest(hook=name):
+                slow = {"guard-git.py": "evaluate", "prod-guard.py": "evaluate", "director-guard.py": "on_tool",
+                        "effort-guard.py": "decide", "ask-guard.py": "classify"}[name]
+                p, took = self.hook(name, payload, slow=slow, mode="noimport")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                objs = objects(p.stdout)
+                self.assertEqual(len(objs), 1, p.stdout)
+                text = objs[0]["reason"] if key == "stop" else objs[0]["hookSpecificOutput"]["permissionDecisionReason"]
+                if key == "stop":
+                    self.assertEqual(objs[0]["decision"], "block")
+                else:
+                    self.assertEqual(objs[0]["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn(name[:-3] + ": guard deadline unavailable", text)
+                self.assertLess(took, 1.5)
+
+    def test_r2_ask_guard_big_config_same_policy(self):
+        # Round 2 (3): a valid config over 1 MiB enforces in the fallback too.
+        payload = self.payloads()[-1][1]
+        with open(self.cfg, "w") as f:
+            json.dump({"pad": "x" * (2 << 20), "internal_repos": ["agent-framework"],
+                       "guards": {"ask_guard": {"enforce_from": PAST}}}, f)
+        p, took = self.hook("ask-guard.py", payload, slow="classify")
+        self.assertDeadline(p, took, "ask-guard", key="stop")
+
+    def test_r2_decisions_go_through_sys_stdout(self):
+        # Round 2 (5): the watchdog only sees sys.stdout as start() leaves it.
+        import re
+        bad = re.compile(r"sys\.__stdout__|os\.write\(\s*1\b|os\.fdopen\(\s*1\b|sys\.stdout\s*=[^=]|open\(\s*1\b")
+        for name in ("guard-git.py", "prod-guard.py", "director-guard.py", "effort-guard.py", "ask-guard.py"):
+            with open(os.path.join(HOOKS, name)) as f:
+                hits = [line for line in f if bad.search(line)]
+            self.assertEqual(hits, [], name)
 
     def test_a2_ask_guard_fallback_does_no_io(self):
         # The config turns into a FIFO after start(): the fallback must not read it.

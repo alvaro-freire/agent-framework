@@ -23,6 +23,7 @@ and the only writer of stdout; the guard runs on in a forked child:
 
 The fallback (`on_expire(data, why)`) must be pure: no I/O, so it can't run
 out of time itself. A guard that needs config for it reads it before start().
+A guard whose helper import or start() fails denies on its own (issue #81).
 
 One process reads the pipe and one writes stdout, so stdout carries at most one
 decision whichever side gets there first. The roles are this way round (the
@@ -50,6 +51,7 @@ WHY = {
     "deadline": "guard deadline reached",
     "setup": "guard watchdog could not start",
     "reply": "guard ended without a valid decision",
+    "watchdog": "guard watchdog failed",
 }
 REASON = "{hook}: {what}; command denied to fail closed. Split or shorten the command."
 
@@ -72,25 +74,6 @@ def deny_pretooluse(hook):
             "permissionDecisionReason": reason(hook, why),
         }}
     return payload
-
-
-def read_json(path, limit=1 << 20):
-    """A JSON object from `path`, read without blocking (a FIFO reads as empty),
-    or {}. For guards that need config to build their fallback before start()."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
-        return {}
-    try:
-        import stat
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return {}
-        d = json.loads(os.read(fd, limit) or b"{}")
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
-    finally:
-        os.close(fd)
 
 
 def _read_stdin(deadline):
@@ -195,14 +178,21 @@ def _fallback(hook, raw, on_expire, log_path, seconds, why):
     os._exit(0)
 
 
-def start(hook, log_path=None, on_expire=None, seconds=GUARD_DEADLINE):
+def start(hook, log_path=None, on_expire=None, seconds=GUARD_DEADLINE, events=None):
     """Put the rest of the hook under a wall-clock deadline.
 
     Returns only in the forked child, which carries on with the guard as
     before: it reads its input from `sys.stdin` and prints its decision to
-    `sys.stdout`. `on_expire(data, why)` builds the fallback decision (None:
-    write nothing, only log); the default is a PreToolUse deny. It must do no
-    I/O. `data` is {} when stdin never arrived.
+    `sys.stdout`. The decision must go through `sys.stdout` as it is at
+    return: fd 1, `sys.__stdout__` or a `sys.stdout` the guard reassigns do
+    not reach the watchdog, so the call would be an allow
+    (tests/test_deadline.py greps the guards for these).
+
+    `on_expire(data, why)` builds the fallback decision (None: write nothing,
+    only log); the default is a PreToolUse deny. It must do no I/O. `data` is
+    {} when stdin never arrived. With `events`, an input whose
+    `hook_event_name` is another event runs on in this process without a
+    deadline (bookkeeping a kill would cut short).
     """
     deadline = time.monotonic() + seconds
     log_path = log_path or default_log()
@@ -214,6 +204,14 @@ def start(hook, log_path=None, on_expire=None, seconds=GUARD_DEADLINE):
         if got_in is None:
             _fallback(hook, b"", expire, log_path, seconds, "deadline")
         raw = got_in
+        if events is not None:
+            try:
+                event = json.loads(raw).get("hook_event_name")
+            except Exception:
+                event = None
+            if event is not None and event not in events:
+                sys.stdin = io.StringIO(raw.decode("utf-8", "replace"))
+                return
         sys.stdout.flush()
         sys.stderr.flush()
         r, w = os.pipe()
@@ -227,8 +225,23 @@ def start(hook, log_path=None, on_expire=None, seconds=GUARD_DEADLINE):
                     pass
         _fallback(hook, raw, expire, log_path, seconds, "setup")
     if pid == 0:
-        _child(raw, r, w, seconds)
+        try:
+            _child(raw, r, w, seconds)
+        except BaseException:  # never let the guard's own fallback write too
+            os._exit(1)  # no reply: the watchdog denies
         return
+    try:
+        _watch(hook, raw, expire, log_path, seconds, deadline, pid, r, w)
+    except BaseException:  # the watchdog itself failed: still one decision
+        try:
+            _kill(pid)
+        except BaseException:
+            pass
+        _fallback(hook, raw, expire, log_path, seconds, "watchdog")
+
+
+def _watch(hook, raw, expire, log_path, seconds, deadline, pid, r, w):
+    """The parent side: wait for the child's reply, then exit. Never returns."""
     os.close(w)
     try:
         os.setpgid(pid, pid)  # also set in the child; whichever runs first

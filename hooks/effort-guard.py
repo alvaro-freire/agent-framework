@@ -218,8 +218,15 @@ def decide(data, cfg):
 
 
 def main():
-    if deadline:
+    try:
         deadline.start("effort-guard", OBSERVE_LOG)
+    except Exception:  # no helper, or it failed: deny without the slow work (#81)
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "effort-guard: guard deadline unavailable; command denied to fail closed. Reinstall the agent-framework hooks.",
+        }}) + "\n")
+        return
     try:
         data = json.loads(sys.stdin.read())
         if not isinstance(data, dict):

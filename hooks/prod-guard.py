@@ -4607,8 +4607,11 @@ def deny(reason):
 
 
 def main():
-    if deadline:
+    try:
         deadline.start("prod-guard", OBSERVE_LOG)
+    except Exception:  # no helper, or it failed: deny without the slow work (#81)
+        deny("prod-guard: guard deadline unavailable; command denied to fail closed. Reinstall the agent-framework hooks.")
+        return
     try:
         data = json.load(sys.stdin)
     except Exception:

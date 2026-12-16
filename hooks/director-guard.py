@@ -770,28 +770,47 @@ def deadline_deny(data, why="deadline"):
     return deadline.deny_pretooluse("director-guard")(data, why)
 
 
+NO_DEADLINE = "director-guard: guard deadline unavailable; command denied to fail closed. Reinstall the agent-framework hooks."
+
+
+def run(data):
+    """The deny reason for one hook call, or None."""
+    if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):
+        return None
+    cfg = load_config()
+    if cfg.get("enabled") is False:
+        return None
+    event = data.get("hook_event_name")
+    if event == "UserPromptSubmit":
+        on_prompt(data, cfg)
+        return None
+    if event == "PostToolUse":
+        on_post(data, cfg)
+        return None
+    if event != "PreToolUse":
+        return None
+    return on_tool(data, cfg)
+
+
 def main():
-    if deadline:
-        deadline.start("director-guard", OBSERVE_LOG, deadline_deny)
+    # Only PreToolUse runs under the deadline: the other events are state-only
+    # bookkeeping (the /direct marker), which a kill would lose.
+    try:
+        deadline.start("director-guard", OBSERVE_LOG, deadline_deny, events={"PreToolUse"})
+        no_deadline = False
+    except Exception:  # no helper, or it failed: a PreToolUse call is denied
+        no_deadline = True
     try:
         data = json.load(sys.stdin)
-        if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):
-            return
-        cfg = load_config()
-        if cfg.get("enabled") is False:
-            return
-        event = data.get("hook_event_name")
-        if event == "UserPromptSubmit":
-            on_prompt(data, cfg)
-            return
-        if event == "PostToolUse":
-            on_post(data, cfg)
-            return
-        if event != "PreToolUse":
-            return
-        reason = on_tool(data, cfg)
     except Exception:
-        return
+        data = None
+    if no_deadline and (not isinstance(data, dict) or data.get("hook_event_name") in (None, "PreToolUse")):
+        reason = NO_DEADLINE
+    else:
+        try:
+            reason = run(data)
+        except Exception:
+            return
     if reason:
         sys.stdout.write(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
