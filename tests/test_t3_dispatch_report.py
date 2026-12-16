@@ -1,0 +1,74 @@
+"""T3 telemetry fixture, including an isolated shadow store."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = Path(__file__).resolve().parents[1] / "tools/dispatch/t3-dispatch-report"
+START = "2026-12-10T00:00:00.000Z"
+END = "2026-12-10T00:00:10.000Z"
+
+
+class T3DispatchReport(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.db = self.home / "db?#.sqlite"
+        self.store = self.home / ".claude/dispatch/shadow.sqlite3"
+        self.args = [sys.executable, "-I", str(TOOL), "--db", str(self.db),
+                     "--since", "2026-12-10T01:00:00+01:00", "--until", END]
+        db = sqlite3.connect(self.db)
+        db.executescript("""
+            CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,provider,
+                provider_instance_id,requested_at,completed_at,payload_json);
+            CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,provider,
+                provider_instance_id,started_at,completed_at,payload_json,origin,child_thread_id);
+            CREATE TABLE orchestration_v2_projection_turn_items(run_id,type,status,updated_at,payload_json);
+        """)
+        opts = json.dumps({"modelSelection": {"model": "private",
+                          "options": [{"id": "reasoningEffort", "value": "medium"}]}})
+        db.executemany("INSERT INTO orchestration_v2_projection_runs VALUES(?,?,?,?,?,?,?)", [
+            ("private1", "root1", "codex_private", "private", START, END, "{}"),
+            ("private2", "thread:delegated1", "codex_private", "private", START,
+             "2026-12-10T00:00:03Z", opts),
+            ("private3", "thread:delegated1", "codex_private", "private", END, None, opts)])
+        db.executemany("INSERT INTO orchestration_v2_projection_subagents VALUES(?,?,?,?,?,?,?,?,?)", [
+            ("a", "root1", "codex_private", "private", START, END,
+             '{"prompt":"Act as the review sub-agent for private"}', "app_owned", "thread:delegated1"),
+            ("b", "root1", "claudeAgent", None, START, None, "{}", "provider_native", "native")])
+        db.executemany("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,?,?,?,?)", [
+            ("private1", "error", "failed", ts, json.dumps({"failure": {"message": msg}}))
+            for ts, msg in [(START, "rate limit"), (START, "RATE LIMIT"), (END, "out of credits")]])
+        db.commit()
+        db.close()
+
+    def report(self, *args):
+        return subprocess.check_output(self.args + list(args), env=dict(os.environ, HOME=str(self.home)))
+
+    def test_boundaries_privacy_and_distinct_runs(self):
+        before = self.db.read_bytes()
+        output = self.report()
+        self.assertNotIn(b"private", output)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertFalse(self.store.exists())
+        native, codex = json.loads(output)["instances"]
+        self.assertEqual(native["launches"], {"native": 1})
+        self.assertEqual(codex["launches"], {"root": 1, "t3": 1})
+        self.assertEqual(codex["effort"], {"medium": 1, "unknown": 1})
+        self.assertEqual(codex["roles"], {"review": 1, "unknown": 1})
+        self.assertEqual(codex["errors"], {"throttle": 1})
+        self.assertEqual(codex["elapsed_ms"], 3000)
+
+    def test_shadow_idempotent_and_no_capacity_writes(self):
+        self.report("--shadow")
+        self.report("--shadow")
+        db = sqlite3.connect(self.store)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT count(*) FROM routes").fetchone()[0], 3)
+        self.assertEqual(db.execute("SELECT count(*) FROM limits").fetchone()[0], 0)
+        self.assertNotIn("private", str(db.execute("SELECT * FROM routes").fetchall()))

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Aggregate T3 requests in [since, until). Optional local shadow observations."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import ExitStack, closing
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dispatch
+
+PREFIX = "orchestration_v2_projection_"
+
+
+def utc(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None or dt.microsecond % 1000:
+        raise ValueError("specify an offset and at most millisecond precision")
+    return dt.astimezone(timezone.utc)
+
+
+def effort(options):
+    if isinstance(options, list):
+        options = {o.get("id"): o.get("value") for o in options
+                   if isinstance(o, dict) and isinstance(o.get("id"), str)}
+    if isinstance(options, dict):
+        for key in ("effort", "reasoningEffort", "reasoning_effort"):
+            value = options.get(key)
+            if value in dispatch.EFFORT:
+                return value
+    return "unknown"
+
+
+def report(source, since, until, shadow):
+    # Never export prompt text, tool contents or assistant replies.
+    bounds = (since.isoformat(), until.isoformat())
+    window = "julianday({}) >= julianday(?) AND julianday({}) < julianday(?)"
+    instances = {}
+
+    def bucket(row):
+        vendor = {"claudeAgent": "claude", "codex": "codex"}.get(row["provider"].split("_")[0])
+        if not vendor:
+            return None
+        instance = row["provider_instance_id"]
+        key = (vendor, dispatch._id(instance) if instance else "unknown")
+        return instances.setdefault(key, dict(vendor=vendor, instance=key[1], launches=Counter(),
+                                               effort=Counter(), roles=Counter(), errors=Counter(),
+                                               finished=0, elapsed_ms=0))
+
+    # T3 can reuse child threads. Match only one unambiguous launch, never later turns.
+    children = defaultdict(list)
+    for child, parent, stamp, prefix in source.execute(f"""
+        SELECT child_thread_id,thread_id,started_at,
+          CASE WHEN json_valid(payload_json) THEN substr(json_extract(payload_json,'$.prompt'),1,48) END
+        FROM {PREFIX}subagents WHERE origin='app_owned' AND {window.format('started_at','started_at')}""",
+            ((since - timedelta(seconds=1)).isoformat(), (until + timedelta(seconds=1)).isoformat())):
+        match = re.match(r"Act as the (review|implementation|design) sub-agent for ", prefix or "", re.I)
+        role = match[1].lower() if match else "unknown"
+        children[child].append((utc(stamp), parent, "implement" if role == "implementation" else role))
+    for table, ident, stamp, condition in (
+            ("runs", "run_id", "requested_at", "1"),
+            ("subagents", "subagent_id", "started_at", "origin='provider_native'")):
+        rows = source.execute(f"""
+            SELECT {ident} AS id,thread_id,provider,provider_instance_id,{stamp} AS ts,completed_at,
+                CASE WHEN json_valid(payload_json) THEN
+                    json_quote(json_extract(payload_json,'$.modelSelection.options')) END AS options
+            FROM {PREFIX}{table} WHERE {condition} AND {window.format(stamp, stamp)}""", bounds)
+        for row in rows:
+            stats = bucket(row)
+            if not stats:
+                continue
+            start = utc(row["ts"])
+            thread = row["thread_id"]
+            native = table == "subagents"
+            surface = "native" if native else (
+                "t3" if thread in children or thread.startswith("thread:delegated") else "root")
+            launches = [(parent, role) for stamp, parent, role in children.get(thread, ())
+                        if abs((start - stamp).total_seconds()) < 1]
+            parent, role = launches[0] if not native and len(launches) == 1 else (None, "unknown")
+            options = row["options"]
+            level = effort(json.loads(options)) if options else "unknown"
+            stats["roles"][role] += 1
+            stats["launches"][surface] += 1
+            stats["effort"][level] += 1
+            if row["completed_at"]:
+                end = utc(row["completed_at"])
+                if start <= end < until:
+                    stats["finished"] += 1
+                    stats["elapsed_ms"] += round((end - start).total_seconds() * 1000)
+            if shadow is not None:
+                dispatch.decide(shadow, dict(
+                    request_id=("native:" if native else "t3:") + row["id"],
+                    parent_id=thread if native else parent,
+                    surface=surface, vendor=stats["vendor"], role=role,
+                    instance=row["provider_instance_id"], effort=level), now=start.timestamp())
+
+    # Error events are timed separately. One count per run, exhaustion takes priority.
+    for row in source.execute(f"""
+        WITH failures AS MATERIALIZED (
+          SELECT run_id, lower(json_extract(payload_json,'$.failure.message')) AS msg
+          FROM {PREFIX}turn_items WHERE type='error' AND status='failed'
+            AND {window.format('updated_at', 'updated_at')} AND json_valid(payload_json)
+        )
+        SELECT provider,provider_instance_id,
+          max(CASE WHEN msg LIKE '%out of credits%' THEN 2
+                   WHEN msg LIKE '%rate limit%' THEN 1 ELSE 0 END) AS severity
+        FROM failures JOIN {PREFIX}runs USING(run_id) GROUP BY run_id""", bounds):
+        stats = bucket(row)
+        if stats:
+            stats["errors"][("other", "throttle", "exhausted")[row["severity"]]] += 1
+    return dict(since=bounds[0], until=bounds[1], shadow=shadow is not None,
+                instances=[instances[key] for key in sorted(instances)])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--since", required=True, type=utc)
+    parser.add_argument("--until", type=utc, default=datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
+    parser.add_argument("--db", type=Path, default=Path.home()/".t3/userdata/statev2.sqlite")
+    parser.add_argument("--shadow", action="store_true", help="record observations in local dispatch DB")
+    args = parser.parse_args()
+    if args.until <= args.since:
+        parser.error("--until must follow --since")
+    with ExitStack() as stack:
+        source = stack.enter_context(closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)))
+        source.row_factory = sqlite3.Row
+        source.execute("BEGIN")
+        shadow = stack.enter_context(closing(dispatch.open_db())) if args.shadow else None
+        print(json.dumps(report(source, args.since, args.until, shadow), sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (sqlite3.Error, ValueError, OSError):
+        sys.exit("Unable to read T3 projections or record shadow observations. Check schema, paths and timestamps.")
