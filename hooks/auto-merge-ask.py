@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 AFTER = "PR merged: run its post-merge steps (see report)"
 
 
-def created_pr(guard, command):
+def created_pr(guard, command, urls):
     parser = guard["shellparse"]
     commands = [c for c in parser.walk(command) if not c.depth and not c.captured]
     if not commands:
@@ -20,7 +20,15 @@ def created_pr(guard, command):
     # An OR in that chain may have skipped create. Earlier statements are
     # independent. Skip ambiguous control flow and expanded shell wrappers.
     text, bodies = parser.cut_heredocs(command)
-    segments = parser._raw_segments(parser.lex(text), bodies)
+    # walk strips ! and other leading keywords, and _raw_segments turns
+    # parentheses into statement boundaries. Neither preserves group status.
+    tokens = parser.lex(text)
+    if any(t[0] == "op" and t[1] in ("(", ")") for t in tokens):
+        return False
+    segments = parser._raw_segments(tokens, bodies)
+    if any(words and not words[0].quoted and words[0].value in parser.KEYWORDS_LEAD
+           for words, _, _ in segments):
+        return False
     if len(segments) != len(commands) or segments[-1][2] not in (None, ";"):
         return False
     start = len(segments) - 1
@@ -28,14 +36,16 @@ def created_pr(guard, command):
         start -= 1
     if start and segments[start - 1][2] != ";":
         return False
-    for cmd in commands[start:]:
-        if cmd.name != "gh" or cmd.stdout_to() or cmd.pipe_next:
-            continue
-        args, _ = guard["gh_args"](cmd.argv)
-        skip = ("--dry-run", "--help", "-h", "--web", "-w")
-        if args[:2] == ["pr", "create"] and not any(a.split("=")[0] in skip for a in args):
-            return True
-    return False
+    # Only trust the last command's output. A plain follow-up view is
+    # supported when there is exactly one candidate across both commands.
+    cmd = commands[-1]
+    if cmd.argv == ["gh", "pr", "view"] and start < len(commands) - 1 and len(urls) == 1:
+        cmd = commands[-2]
+    if cmd.name != "gh" or cmd.stdout_to() or cmd.pipe_next:
+        return False
+    args, _ = guard["gh_args"](cmd.argv)
+    skip = ("--dry-run", "--help", "-h", "--web", "-w")
+    return args[:2] == ["pr", "create"] and not any(a.split("=")[0] in skip for a in args)
 
 
 def main(event):
@@ -53,11 +63,9 @@ def main(event):
 
     # Load definitions only. Reuse the guard's parser and exact config path policy.
     guard = runpy.run_path(str(ROOT / "hooks" / "guard-git.py"))
-    if not created_pr(guard, command):
-        return
-    # Match a whole output token, never a URL embedded in another link or path.
-    urls = re.findall(r"(?<!\S)https://github\.com/[\w.-]+/[\w.-]+/pull/[0-9]+(?!\S)", stdout, re.ASCII)
-    if not urls:
+    urls = re.findall(r"^[ \t]*(https://github\.com/[\w.-]+/[\w.-]+/pull/[0-9]+)[ \t]*\r?$",
+                      stdout, re.ASCII | re.MULTILINE)
+    if not urls or not created_pr(guard, command, urls):
         return
     url = urls[-1]
     if url.split("/")[-3].lower() in {r.lower() for r in guard["internal_repos"]()}:

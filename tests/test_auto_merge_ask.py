@@ -59,6 +59,23 @@ class AutoMergeAskTests(Base):
                 self.assertIn("pr=" + URL, self.read_inbox())
                 Path(self.inbox_file()).unlink()
 
+    def test_negated_or_skipped_create_with_earlier_url(self):
+        for suffix in ("! gh pr create", "! (gh pr create)", "! { gh pr create; }",
+                       "( ! gh pr create )", "true || (gh pr create)", "gh pr create || true"):
+            with self.subTest(suffix=suffix):
+                self.hook(f"echo {URL}; {suffix}", exitCode=0)
+                self.assertFalse(os.path.exists(self.inbox_file()))
+
+    def test_select_last_standalone_url(self):
+        self.hook(stdout=f"{PR}\n  {URL}\r\nsee also {PR2}\n")
+        self.assertIn("pr=" + URL, self.read_inbox())
+
+    def test_ambiguous_trailing_output(self):
+        for suffix in (f"echo {PR}", "gh pr view --json url -q .url", "gh pr view"):
+            with self.subTest(suffix=suffix):
+                self.hook(f"gh pr create && {suffix}", stdout=f"{URL}\n{PR}\n")
+                self.assertFalse(os.path.exists(self.inbox_file()))
+
     def test_internal_skipped(self):
         config = Path(self.tmp) / ".claude" / "agent-framework.local.json"
         config.parent.mkdir()
@@ -68,7 +85,7 @@ class AutoMergeAskTests(Base):
 
     def test_ignore_unrelated_failed_or_ambiguous_commands(self):
         for kwargs in (dict(exit_code=1), dict(exitCode=2), dict(interrupted=True), dict(is_error=True),
-                       dict(event="PostToolUseFailure"), dict(tool="Read"), dict(stdout=URL + "/files"),
+                       dict(event="PostToolUseFailure"), dict(tool="Read"), dict(stdout=URL + "/files"), dict(stdout="see " + URL),
                        dict(stdout="https://example.org/" + URL), dict(stdout="", stderr=URL),
                        dict(command="gh pr create --dry-run"), dict(command="echo 'gh pr create'"),
                        dict(command="true || gh pr create"), dict(command="gh pr create || echo failed"), dict(command="gh pr create > file"),
