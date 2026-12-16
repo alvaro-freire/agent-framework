@@ -328,7 +328,7 @@ def log(data, event, **extra):
     rec.update(extra)
     try:
         os.makedirs(os.path.dirname(OBSERVE_LOG), exist_ok=True)
-        with open(OBSERVE_LOG, "a") as f:
+        with open(OBSERVE_LOG, "a", errors="backslashreplace") as f:  # a lone surrogate must not crash the hook
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
@@ -572,6 +572,25 @@ def gh_kind(argv):
     return None
 
 
+def work_kind(c):
+    """The kind of delegable work one simple command does, or None. Parsing
+    only: no file access, no subprocess (#70: also used on trap bodies)."""
+    if not c.argv:
+        return None
+    if c.name == "gh":
+        return gh_kind(c.argv)
+    if c.name == "git":
+        pos = shellparse.positional(c.argv[1:], GIT_VALUE_FLAGS)
+        kind = "git-write" if pos and pos[0] in GIT_WRITE_SUB else None
+        if kind and pos[0] == "tag":
+            rest = c.argv[1:]
+            kind = "git-write" if tag_is_write(rest[rest.index("tag") + 1:]) else None
+        return kind
+    if c.name in ("kubectl", "curl", "wget"):
+        return "curl" if c.name == "wget" else c.name
+    return None
+
+
 def direct_work(tool, inp, cwd=None):
     """[(kind, what)] of the work a director should have delegated to a PM."""
     inp = inp if isinstance(inp, dict) else {}
@@ -590,22 +609,32 @@ def direct_work(tool, inp, cwd=None):
             cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
         except ValueError:
             cmds = []
+        # #70 option (b): trap bodies by parsing only. A body that cannot be
+        # checked, or a body command outside shellparse's static table that no
+        # kind below names, is reported as `unparsable-trap` (own work).
+        try:
+            bodies, trap_bad = shellparse.trap_bodies(cmds, cmd)
+        except Exception:
+            bodies, trap_bad = [], ["unparsable-trap"]
+        for text in trap_bad:
+            found.append(("unparsable-trap", text[:200]))
         for c in cmds:
-            if not c.argv:
-                continue
-            kind = None
-            if c.name == "gh":
-                kind = gh_kind(c.argv)
-            elif c.name == "git":
-                pos = shellparse.positional(c.argv[1:], GIT_VALUE_FLAGS)
-                kind = "git-write" if pos and pos[0] in GIT_WRITE_SUB else None
-                if kind and pos[0] == "tag":
-                    rest = c.argv[1:]
-                    kind = "git-write" if tag_is_write(rest[rest.index("tag") + 1:]) else None
-            elif c.name in ("kubectl", "curl", "wget"):
-                kind = "curl" if c.name == "wget" else c.name
+            kind = work_kind(c)
             if kind:
                 found.append((kind, " ".join(c.argv)[:200]))
+        for c in (x for _t, b in bodies for x in b):
+            try:
+                kind = work_kind(c)
+            except Exception:  # fail closed: a body command that cannot be classified
+                kind = "unparsable-trap"
+            if kind:
+                found.append((kind, (" ".join(c.argv) or c.text or "?")[:200]))
+        # round b2: shellparse's verdict on the bodies (the static table, an
+        # alias, PATH/IFS, a function, a body variable set by `read`/`for`, a
+        # standalone mktemp), the same as guard-git and prod-guard: own work
+        if bodies and not any(k == "unparsable-trap" for k, _w in found):
+            for why in shellparse.trap_findings(cmds, cmd)[:1]:
+                found.append(("unparsable-trap", why[:200]))
     seen, out = set(), []
     for item in found:
         if item not in seen:

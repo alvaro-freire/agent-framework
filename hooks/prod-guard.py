@@ -4286,6 +4286,11 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     cmds = shellparse.all_commands(command)
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
+    # #70 option (b): trap bodies are judged by parsing alone, never with the
+    # checks below (no glob, file read or stat, no kubectl lookup, no taint
+    # change). A body command outside shellparse's static table, or a body
+    # that cannot be parsed, is a `trap` finding, always enforced.
+    found.extend(("trap", r) for r in shellparse.trap_findings(cmds, command))
     line = {"ro_wrapper": any(re.search(r"(^|[/\s;&|(])" + re.escape(w) + r"\b", command)
                               for w in setting(cfg, "read_only_wrappers"))}
     if tainted_files is None:
@@ -4493,7 +4498,7 @@ def record(data, rec):
     base.update(rec)
     try:
         os.makedirs(os.path.dirname(OBSERVE_LOG), exist_ok=True)
-        with open(OBSERVE_LOG, "a") as f:
+        with open(OBSERVE_LOG, "a", errors="backslashreplace") as f:  # a lone surrogate must not crash the hook
             f.write(json.dumps(base, ensure_ascii=False) + "\n")
     except OSError:
         pass
@@ -4560,8 +4565,8 @@ def decide(data, cfg, findings):
     enforced = []
     gates = {}
     for kind, reason in findings:
-        if kind == "self":
-            on = True
+        if kind in ("self", "trap"):
+            on = True  # a trap body that is not allowed always denies (#70)
         elif kind in ("secret", "store", "prod"):
             on = gates.setdefault("main", gate(cfg, "enforce_from", DEFAULT_ENFORCE_FROM, data))
         elif kind == "prod-exec":
@@ -4578,6 +4583,8 @@ def decide(data, cfg, findings):
     reason = "; ".join(r for _, r in enforced)
     if "self" in kinds:
         hint = SELF_HINT
+    elif "trap" in kinds:
+        hint = TRAP_HINT
     elif "secret" in kinds:
         hint = "Never tier: this prints a secret. " + SECRET_HINT
     elif "store" in kinds:
@@ -4589,6 +4596,10 @@ def decide(data, cfg, findings):
     return "prod-guard: " + reason + ". " + hint
 
 
+TRAP_HINT = ("Trap bodies are checked by parsing only: each body command must be one of `:`, "
+             "true, false, exit, return, echo/printf of plain text, kill/wait of a pid, rm of a "
+             "temp path (/tmp/..., $(mktemp), a lower-case $var) or a nested trap, written "
+             "literally in single quotes. Run any other command directly.")
 UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
                "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
                "program; put code in a file or a quoted heredoc) and run the pieces separately.")
@@ -4656,8 +4667,8 @@ def main():
     try:
         msg = decide(data, cfg, findings)
     except Exception:
-        msg = "prod-guard: " + "; ".join(r for k, r in findings if k == "self") + ". " + SELF_HINT if any(
-            k == "self" for k, _ in findings) else None
+        msg = "prod-guard: " + "; ".join(r for k, r in findings if k in ("self", "trap")) + ". " + SELF_HINT if any(
+            k in ("self", "trap") for k, _ in findings) else None
     if msg:
         deny(msg)
 

@@ -260,6 +260,13 @@ UNPARSABLE_PIPED_MSG = (
     "parse, so it cannot tell what that shell would run. Write the commands "
     "out directly instead of piping them to a shell."
 )
+UNPARSABLE_TRAP_MSG = (
+    "guard-git: a `trap` body on this line is not allowed. Trap bodies are "
+    "checked by parsing only: each body command must be one of `:`, true, false, "
+    "exit, return, echo/printf of plain text, kill/wait of a pid, rm of a temp "
+    "path (/tmp/..., $(mktemp), a lower-case $var) or a nested trap, written "
+    "literally in single quotes. Run any other command (git, gh, ...) directly."
+)
 
 
 def evaluate(command, cwd):
@@ -288,6 +295,11 @@ def evaluate(command, cwd):
         v = check_segment(c.argv, cwd)
         if v:
             verdicts.append(v)
+    # #70 option (b): trap bodies are judged by parsing alone, never with
+    # check_segment (no git or gh lookup, no file access): a body command
+    # outside shellparse's static table, or a body that cannot be parsed, denies.
+    if shellparse.trap_findings(cmds, command):
+        verdicts.append(("deny", UNPARSABLE_TRAP_MSG))
     for want in ("deny", "ask"):
         for v in verdicts:
             if v[0] == want:
