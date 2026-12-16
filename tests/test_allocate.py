@@ -52,6 +52,77 @@ class Allocate(unittest.TestCase):
         self.assertEqual(route["target"]["model"], "live-choice")
         self.assertNotIn(b"live-choice", self.state.read_bytes())
 
+    def test_duplicate_constraints_never_claim(self):
+        for flag, first, last in [
+            ("risk", "risky", "small"), ("instance", "claudeAgent_2", "codex_private"),
+            ("vendor", "claude", "codex"), ("head", "a"*40, "b"*40),
+            ("author", "claude", "codex"), ("slot", "primary", "adversarial")]:
+            with self.subTest(flag=flag):
+                review = flag in ("author", "slot")
+                opts = ["review" if review else "implement", flag]
+                if review:
+                    opts += ["--fresh", "--head", "a"*40]
+                    opts += ["--author", "codex"] if flag == "slot" else ["--slot", "primary"]
+                if flag != "risk":
+                    opts += ["--risk", "risky" if review else "small"]
+                result = self.cli(*opts, "--"+flag, first, "--"+flag+"="+last)
+                self.assertEqual(result["action"], "manual")
+        payload = '{"codex_private":{"normal":"first","normal":"second"}}'
+        cmd = [sys.executable, "-IB", TOOL, "implement", "cat", "--risk", "small", "--catalog"]
+        result = subprocess.check_output(cmd, input=payload.encode(), env=self.env)
+        self.assertEqual(json.loads(result)["action"], "manual")
+        self.pool.write_text('{"instances":[],' + self.pool.read_text()[1:])
+        self.assertEqual(self.cli("implement","pool","--risk","small")["action"], "manual")
+        db = sqlite3.connect(self.state)
+        self.addCleanup(db.close)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='leases'").fetchone():
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone(), (0,))
+
+    def test_option_looking_values_and_redaction(self):
+        for args in (["--risk", "--vendor", "codex"], ["--", "--risk=small"],
+                     ["--risk", "small", "--fresh", "--fresh"], ["--risk", "private"]):
+            result = subprocess.run([sys.executable, "-IB", TOOL, "design", "private", *args],
+                                    env=self.env, capture_output=True, check=True)
+            self.assertNotIn(b"private", result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["action"], "manual")
+        route = self.cli("--available", "codex_private", "--available=claudeAgent_2",
+                         "--risk=small", "design", "--", "--risk=risky")
+        self.assertEqual(route["action"], "spawn")
+
+    def test_legacy_lease_schema(self):
+        self.sql(self.state, """CREATE TABLE leases(work TEXT PRIMARY KEY, token TEXT UNIQUE,
+            instance TEXT, vendor TEXT, expires INTEGER)""")
+        args = ["design", "task", "--risk", "small"]
+        response = self.cli(*args)
+        self.assertEqual(self.cli(*args)["action"], "join")
+        self.assertTrue(self.cli("release", response["lease"])["released"])
+
+    def test_inflight_conflicts_cannot_retry_or_rebind(self):
+        def choose(*flags, model="live-choice"):
+            cmd = [sys.executable, "-IB", TOOL, "implement", "same", "--risk", "small",
+                   "--catalog", *flags]
+            data = {"codex_private":{"normal":model}, "claudeAgent_2":{"normal":"alternative"}}
+            return json.loads(subprocess.check_output(cmd, input=json.dumps(data).encode(), env=self.env))
+        first = choose()
+        self.assertEqual(first["vendor"], "codex")
+        self.assertEqual(choose()["action"], "join")
+        for r in [choose("--instance", "claudeAgent_2", "--retry"),
+                  choose("--vendor", "claude"), choose("--available", "claudeAgent_2"),
+                  choose(model="other")]:
+            self.assertEqual(r, {"action":"manual", "reason":"existing-lease"})
+        self.assertTrue(self.cli("release", first["lease"])["released"])
+        self.assertEqual(choose("--instance", "codex_private", "--retry")["action"], "spawn")
+
+    def test_review_edges_and_missing_instance(self):
+        opts = ["review", "pr", "--author", "cursor", "--fresh", "--risk", "small"]
+        self.assertEqual(self.cli(*opts, "--slot", "adversarial", "--head", "A"*64)["action"],
+                         "manual")
+        primary = opts + ["--slot", "primary", "--head"]
+        self.assertEqual(self.cli(*primary, "A"*64)["vendor"], "codex")
+        self.assertEqual(self.cli(*primary, "a"*64)["action"], "join")
+        self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs VALUES(NULL,'running')")
+        self.assertEqual(self.cli("implement","safe","--risk","small")["action"], "manual")
+
     def test_safety_and_pins(self):
         for args, action in [
             (["status", "a"], "tool"), (["news", "a", "--risk", "small"], "manual"),

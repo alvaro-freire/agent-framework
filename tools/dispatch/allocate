@@ -20,11 +20,31 @@ MANUAL = {"action": "manual"}
 QUEUE = {"action": "queue"}
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Never echo supplied values or identifiers.
+        raise ValueError
+
+
+class Singleton(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise ValueError
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
 def instances():
     path = Path.home() / ".claude/dispatch/pool.json"
     if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
         raise ValueError
-    config = json.loads(path.read_text())
+    config = json.loads(path.read_text(), object_pairs_hook=unique_object)
     if not isinstance(config, dict) or set(config) != {"instances"} or not isinstance(config["instances"], list):
         raise ValueError
     pool = {}
@@ -63,7 +83,9 @@ def allocate(db, args):
     db.execute("PRAGMA busy_timeout=2000")
     db.execute("BEGIN IMMEDIATE")
     db.execute("""CREATE TABLE IF NOT EXISTS leases(
-        work TEXT PRIMARY KEY, token TEXT UNIQUE, instance TEXT, vendor TEXT, expires INTEGER)""")
+        work TEXT PRIMARY KEY, token TEXT UNIQUE, instance TEXT, vendor TEXT, expires INTEGER, model_hash TEXT)""")
+    if "model_hash" not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
+        db.execute("ALTER TABLE leases ADD COLUMN model_hash TEXT")
     if args.role == "release":
         changed = db.execute("DELETE FROM leases WHERE token=?", (dispatch._id(args.key),))
         return dict(released=bool(changed.rowcount))
@@ -101,7 +123,7 @@ def allocate(db, args):
     if not args.key.strip():
         return MANUAL
     work = dispatch._id(json.dumps([args.key, args.role, (args.head or "").lower(), args.slot]))
-    existing = db.execute("SELECT instance FROM leases WHERE work=?", (work,)).fetchone()
+    existing = db.execute("SELECT instance,model_hash FROM leases WHERE work=?", (work,)).fetchone()
     pending = list(db.execute("SELECT instance,vendor FROM leases"))
     reserved = Counter(instance for instance, _ in pending)
     claude = (sum(n for name, n in load.items() if name.startswith("claudeAgent"))
@@ -116,7 +138,7 @@ def allocate(db, args):
             continue
         key = dispatch._id(name)
         if existing:
-            if key == existing[0]:
+            if existing == (key, dispatch._id(model) if model else None):
                 return {"action": "join"}
             continue
         row = db.execute("SELECT state FROM limits WHERE instance=?", (key,)).fetchone()
@@ -131,14 +153,17 @@ def allocate(db, args):
             continue
         prefer = "codex" if args.role == "implement" else "claude"
         options.append((count / slots, kind != prefer, name))
+    if existing:
+        return {"action": "manual", "reason": "existing-lease"}
     if not options:
         return QUEUE
     name = min(options)[2]
     kind = pool[name][0]
     token = secrets.token_hex(16)
     expires = now + 120
-    db.execute("INSERT INTO leases VALUES(?,?,?,?,?)",
-               (work, dispatch._id(token), dispatch._id(name), kind, expires))
+    fingerprint = dispatch._id(catalog[name][tier]) if catalog else None
+    db.execute("INSERT INTO leases(work,token,instance,vendor,expires,model_hash) VALUES(?,?,?,?,?,?)",
+               (work, dispatch._id(token), dispatch._id(name), kind, expires, fingerprint))
     option = "effort" if kind == "claude" else "reasoningEffort"
     target = dict(providerInstanceId=name, options={option: "medium"})
     if catalog is not None:
@@ -148,23 +173,22 @@ def allocate(db, args):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("role")
     parser.add_argument("key")
-    parser.add_argument("--risk", choices=["small", "risky"])
-    parser.add_argument("--vendor", choices=VENDORS)
-    parser.add_argument("--instance")
+    parser.add_argument("--risk", action=Singleton, choices=["small", "risky"])
+    parser.add_argument("--vendor", action=Singleton, choices=VENDORS)
+    parser.add_argument("--instance", action=Singleton)
     parser.add_argument("--available", action="append")
-    parser.add_argument("--head")
-    parser.add_argument("--author", choices=(*VENDORS, "cursor"))
-    parser.add_argument("--slot", choices=["primary", "adversarial"])
-    parser.add_argument("--catalog", action="store_true", default=None)
-    for flag in ["warm", "fresh", "retry"]:
-        parser.add_argument("--" + flag, action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--head", action=Singleton)
+    parser.add_argument("--author", action=Singleton, choices=(*VENDORS, "cursor"))
+    parser.add_argument("--slot", action=Singleton, choices=["primary", "adversarial"])
+    for flag in ["warm", "fresh", "retry", "catalog"]:
+        parser.add_argument("--" + flag, action=Singleton, nargs=0)
     try:
+        args = parser.parse_args()
         if args.catalog:
-            args.catalog = json.load(sys.stdin)
+            args.catalog = json.load(sys.stdin, object_pairs_hook=unique_object)
             if not isinstance(args.catalog, dict) or any(not isinstance(m, dict) for m in args.catalog.values()):
                 raise ValueError
         with dispatch.open_db() as db:

@@ -37,7 +37,9 @@ run this check, keep its existing rules and let PMs preflight their workers.
    required. Use a stable opaque work key covering repo, task, base, scope,
    criteria and policy version. Do not send briefs, tokens or secrets.
 2. Run the preflight. Pass the head on revision-specific work. For a known
-   failed launch reconcile any partial writes before retry, then supply
+   failed launch confirm it is terminal, reconcile partial writes and release
+   the original lease before retry. Never cancel or expire a running lease to
+   bypass a conflicting pin. For an authorized same-instance retry supply
    `--retry --instance ORIGINAL_ID`. A switch needs explicit authorization.
    The following examples reserve real slots. Substitute verified IDs.
 
@@ -69,6 +71,8 @@ a="$HOME/.claude/agent-framework/tools/dispatch/allocate"
    A launch lease expires in 120 seconds. It covers concurrent dispatch, not
    the whole task. Check existing work before allocating again. For `join`,
    locate the in-flight task, verify scope and follow host wait instructions.
+   A conflicting pin, filter or catalog on the same live lease gives
+   `manual` with `existing-lease`. Reconcile that launch before doing more work.
    For `queue`, save a handoff and wake condition. For `manual` or an error,
    check the constraints under [routing policy](model-routing.md). No
    automatic launch on any of these results.
@@ -85,8 +89,10 @@ The allocator prefers the least occupied eligible instance, then Codex for
 implementation and Claude otherwise. It reads local T3 running/queued runs
 and native subagents only, plus outstanding reservations. One slot per
 multi-slot instance and the sixth shared Claude slot are reserved for reviews.
+Repeated flags (except `--available`) and duplicate JSON keys are rejected.
+A missing active instance ID makes accounting unreliable and returns manual.
 Queued jobs count until reconciled. This snapshot cannot account for
 external clients or measure quota. Unknown
 headroom remains unknown. Blocked instances stay excluded until a confirmed
 `available` signal. The private shadow database holds temporary hashed lease,
-instance and work IDs, vendor and expiry. Expired records clear on allocation.
+model, instance and work IDs, vendor and expiry. Expired records clear on allocation.
