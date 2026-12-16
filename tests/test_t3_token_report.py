@@ -162,3 +162,18 @@ class TokenReport(unittest.TestCase):
         self.assertTrue(row["reused_thread"])
         for field in ("trials", "head_hash", "slot"):
             self.assertIsNone(row[field])
+
+    def test_extra_homes_and_missing_session_summary(self):
+        self.db.execute(f"""INSERT INTO {PREFIX}subagents VALUES('private-other','private-root',
+            ?,NULL,'provider_native','claudeAgent','{{"nativeTaskRef":{{"nativeId":"task:secret"}}}}')""", (START,))
+        msg = dict(id="private-message", usage=dict(input_tokens=10, cache_read_input_tokens=8,
+                                                   cache_creation_input_tokens=4, output_tokens=2))
+        self.log(".claude-second/projects/agent-secret.jsonl", [dict(type="assistant", message=msg, timestamp=START)])
+        self.log(f".codex-second/archived_sessions/rollout-{SESSION}.jsonl", [event(START, 23)])
+        self.assertEqual(self.report()["diagnostics"]["sessions_without_files"], 2)
+        alias = self.home / "other"
+        alias.symlink_to(self.home / ".claude-second")
+        result = self.report("--claude-dir", self.home / ".claude-second", "--claude-dir", alias,
+                             "--codex-dir", self.home / ".codex-second", "--codex-dir", self.home / ".codex-second")
+        self.assertEqual(result["diagnostics"]["sessions_without_files"], 0)
+        self.assertEqual(result["usage"]["total"], 47)

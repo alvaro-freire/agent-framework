@@ -59,12 +59,17 @@ def read_catalog():
         raise InvalidInput("invalid-catalog-json")
     if not raw.strip():
         raise InvalidInput("empty-catalog")
-    if isinstance(catalog, list) or (isinstance(catalog, dict) and any(
-            isinstance(catalog.get(field), list) for field in ("providers", "models"))):
+    def raw_provider(value):
+        return isinstance(value, dict) and any(
+            isinstance(value.get(field), list) for field in ("providers", "models"))
+
+    if isinstance(catalog, list) or raw_provider(catalog):
         raise InvalidInput("raw-provider-catalog")
     if not isinstance(catalog, dict):
         raise InvalidInput("invalid-tier-map")
     for name, mapping in catalog.items():
+        if raw_provider(mapping):
+            raise InvalidInput("raw-provider-catalog")
         if not name.strip() or not isinstance(mapping, dict) or set(mapping) - set(TIERS.values()):
             raise InvalidInput("invalid-tier-map")
         for model in mapping.values():
@@ -293,5 +298,6 @@ allocate release LEASE""")
     try:
         observe(args, result)
     except (OSError, sqlite3.Error, ValueError):
+        result.pop("request_id", None)  # No unbound samples after a failed candidate insert.
         print("allocate: local counts unavailable", file=sys.stderr)
     print(json.dumps(result))

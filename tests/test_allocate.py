@@ -90,7 +90,7 @@ class Allocate(unittest.TestCase):
     def test_observation_failure_cannot_change_release(self):
         self.pool.with_name("decisions.sqlite3").mkdir()
         spawn = self.cli("implement", "job", "--risk", "small")
-        self.assertRegex(spawn["request_id"], "^[a-f0-9]{32}$")
+        self.assertNotIn("request_id", spawn)
         lease = spawn["lease"]
         self.assertTrue(self.cli("release", lease)["released"])
 
@@ -99,6 +99,7 @@ class Allocate(unittest.TestCase):
         for data, reason in [
                 (json.dumps({"providers":raw}), "raw-provider-catalog"),
                 (json.dumps(raw), "raw-provider-catalog"),
+                (json.dumps({"result":{"providers":raw}}), "raw-provider-catalog"),
                 (" ", "empty-catalog"), ("private", "invalid-catalog-json"),
                 ('{"private":{"top":["private"]}}', "invalid-tier-map"),
                 ('{"private":{"unknown":"private"}}', "invalid-tier-map")]:

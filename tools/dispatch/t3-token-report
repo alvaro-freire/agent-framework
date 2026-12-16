@@ -157,22 +157,22 @@ def measure(paths, vendor, since, until, diagnostics):
     return result
 
 
-def report(home, since, until, details, shadow_db):
+def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()):
     trials, panels = trial_links(shadow_db)
     path = home / ".t3/userdata/statev2.sqlite"
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         parents, owners, counts, roles = index(db, since, until)
 
-    files = defaultdict(list)
-    for folder in (".claude/projects", ".codex/sessions", ".codex/archived_sessions"):
-        for path in (home / folder).rglob("*.jsonl"):
-            if folder == ".claude/projects":
-                ref = "claudeAgent", path.stem.removeprefix("agent-")
-            else:
-                ref = "codex", path.stem[-36:]
+    files = defaultdict(set)
+    folders = {("claudeAgent", (root / "projects").resolve()) for root in (home / ".claude", *claude_dirs)}
+    folders.update(("codex", (root / folder).resolve()) for root in (home / ".codex", *codex_dirs)
+                   for folder in ("sessions", "archived_sessions"))
+    for vendor, folder in folders:
+        for path in folder.rglob("*.jsonl"):
+            ref = vendor, path.stem.removeprefix("agent-") if vendor == "claudeAgent" else path.stem[-36:]
             if ref in owners:
-                files[ref].append(path)
+                files[ref].add(path.resolve())
 
     diagnostics = Counter()
     usage = defaultdict(Counter)
@@ -201,6 +201,8 @@ def report(home, since, until, details, shadow_db):
     activity = Counter()
     rows = []
     active = counts.keys() | usage.keys()
+    diagnostics["sessions_without_files"] = len({
+        ref for child in active for ref in linked[child] if ref not in files})
     for child in sorted(active):
         totals.update(usage[child])
         activity.update(counts[child])
@@ -251,10 +253,14 @@ def main():
     parser.add_argument("--until", type=utc, default=datetime.now(timezone.utc))
     parser.add_argument("--details", action="store_true")
     parser.add_argument("--shadow-db", type=Path, help="join shadow trials and review heads")
+    for vendor in ("claude", "codex"):
+        parser.add_argument(f"--{vendor}-dir", type=Path, action="append", default=[],
+                            help=f"additional {vendor} home directory (repeatable)")
     args = parser.parse_args()
     if args.until <= args.since:
         parser.error("--until must follow --since")
-    print(json.dumps(report(Path.home(), args.since, args.until, args.details, args.shadow_db), sort_keys=True))
+    print(json.dumps(report(Path.home(), args.since, args.until, args.details, args.shadow_db,
+                            args.claude_dir, args.codex_dir), sort_keys=True))
 
 
 if __name__ == "__main__":

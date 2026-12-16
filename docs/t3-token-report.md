@@ -16,6 +16,13 @@ are stable and linkable. Keep reports private.
 
 The tool opens local SQLite databases read-only and scans matching JSONL files
 under `~/.claude/projects`, `~/.codex/sessions` and `~/.codex/archived_sessions`.
+To include other authorized local homes, append repeatable flags such as
+`--claude-dir "$HOME/.claude-second" --codex-dir "$HOME/.codex-second"`.
+Use the home containing `projects` or `sessions`. The report deduplicates
+resolved paths and counts distinct linked sessions lacking matching files
+for active children in `diagnostics.sessions_without_files`. This excludes
+children without a known session link.
+
 It makes no network requests. Times require offsets. The window includes the
 start and excludes the end, which defaults to now. Event time determines
 usage, even for an older delegation. SQLite and live logs can change between

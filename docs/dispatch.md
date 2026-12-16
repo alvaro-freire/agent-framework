@@ -127,7 +127,10 @@ experiment with no network or credentials, run the following in a scratch home.
   role and risk. Review reservations also store the slot and a hash of
   the lowercase head locally for grouping usage by revision. Neither
   field goes to providers. Existing candidates migrate as small risk
-  with unknown revision and slot.
+  with unknown revision and slot. The migration adds columns in place.
+  On rollback an old allocator's positional candidate insert fails, so
+  coverage and sampling are unavailable until upgraded again. Keep the
+  database to preserve spend reservations.
 - Before outcome, `import` a normalized choice from clef or jev, or run
   `predict` with just `request_id` and `source` to call the provider.
   One prediction per source per child. Identical records replay, conflicts

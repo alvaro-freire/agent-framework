@@ -142,6 +142,8 @@ Keep code pins reviewed and current. Before preflight note your own proposed
 tier and effort. For **every non-sensitive managed launch** including routine
 tasks, pins, retries with a new launch, PMs, directors and each review slot,
 after confirmed handoff and lease release send the wrapper one JSON line.
+If local tracking fails the spawn has no `request_id`. Skip sampling in
+that case, never invent a replacement, and release the lease as usual.
 Use the random `request_id` from that spawn, canonical role (`implement` for
 `implementer`) and exact classified risk. Keep the ID with the private handoff
 until completion. Include the optional child thread ID locally when known.
