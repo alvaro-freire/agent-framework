@@ -140,6 +140,22 @@ entry is a second floor under guard-git for the GitHub MCP server's merge tool
 `limits.py` reads the context size from the transcript (hook input carries no
 token count) and keeps its state in `~/.claude/state/`. Tests: `python3 -m unittest discover -s tests`.
 
+**Guard deadline (3 s).** Claude Code treats a hook that runs past its `timeout`
+as a non-blocking error and lets the tool call go ahead, so a slow guard would
+allow. Each guard (guard-git, prod-guard, director-guard, effort-guard,
+ask-guard) therefore gives itself 3 s of wall clock (`hooks/lib/deadline.py`)
+and, when they run out, denies the call with "`<hook>: guard deadline reached;
+command denied to fail closed`" (ask-guard blocks the stop when enforcing and
+only logs while observing) and logs a `deadline` event to
+`~/.claude/hook-observe.jsonl`. The guard runs in a forked child that the hook
+process SIGKILLs at the deadline, so a long regex, glob or a blocking read on a
+FIFO is cut off too. It fails closed the same way (reason "guard watchdog
+could not start" or "guard ended without a valid decision") when the fork
+fails or the guard crashes, exits early or prints anything but one JSON
+object. 3 s sits below the 5 s `timeout` to leave room for Python start-up and
+a loaded machine; keep each guard's `timeout` at 5 s or more (10 s for
+ask-guard). A fast decision is unchanged and logs nothing.
+
 `effort-guard.py` is one more PreToolUse entry. Claude agents run at medium; a higher
 effort needs the brief to say why (`Effort: high because <15+ characters>` on its own line).
 It only logs until `guards.effort_guard.enforce_from` (default 2026-12-06), then denies:
