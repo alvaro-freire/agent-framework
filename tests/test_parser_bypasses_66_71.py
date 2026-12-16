@@ -138,7 +138,9 @@ class NestedEchoSh(unittest.TestCase):
     def test_fails_closed_at_depth_limit(self):  # mutation: feed_shell_from_echo recursion hunk
         with self.assertRaises(sp.ParseError):
             sp.all_commands(self.nest(sp.MAX_DEPTH + 3))
-        self.assertTrue(sp.all_commands_partial(self.nest(sp.MAX_DEPTH + 3))[1])
+        self.assertTrue(sp.all_commands_partial(self.nest(sp.MAX_DEPTH + 2))[1])
+        with self.assertRaises(sp.TooLarge):  # the quoting grows 3x per level: 39 KB of shell text
+            sp.all_commands_partial(self.nest(sp.MAX_DEPTH + 3))
 
     def test_bad_nested_text_is_unparsable(self):
         _cmds, bad = sp.all_commands_partial(self.nest(2, inner="echo 'x"))
@@ -1379,18 +1381,19 @@ class RareAllowedHooks(R2Base):
 # A hook that runs past Claude Code's 5 s timeout counts as allow. The heredoc
 # cut rescans the text before each `<<` (cost ~ number of `<<` x length), and
 # every pass runs per character, so `_too_large` denies (TooLarge, a
-# ParseError) before any of it: more than 64 `<<`, (`<<` count x length) over
-# 1M characters, more than 512 KiB in all, or more than 64 KiB of shell text
-# outside heredoc bodies. `{}` is the hidden command.
+# ParseError) before any of it: more than 64 `<<`, more than 128 KiB rescanned
+# for heredoc operators, more than 512 KiB in all, or more than 32 KiB of shell
+# text outside heredoc bodies. `{}` is the hidden command.
 TOO_LARGE_FORMS = {
     "heredocs_1000": "cat <<E\nx\nE\n" * 1000 + "{}",                   # 5.5 s in director-guard before
     "heredocs_65": "cat <<E\nx\nE\n" * 65 + "{}",
-    "heredoc_rescan": "echo " + "a " * 30000 + "\n" + "cat <<E\nx\nE\n" * 20 + "{}",  # 60 KB x 20
+    "heredoc_rescan": "echo " + "a " * 15000 + "\n" + "cat <<E\nx\nE\n" * 5 + "{}",  # 30 KB x 5
     "raw_over_512k": "{}\ncat > f <<'EOF'\n" + "line\n" * 110000 + "EOF",           # 550 KB body
-    "shell_text_over_64k": "{}\necho " + "a " * 34000,                               # 68 KB, no `<<`
+    "shell_text_over_32k": "{}\necho " + "a " * 17000,                               # 34 KB, no `<<`
 }
 TOO_LARGE_OK = [
     "cat <<E\nx\nE\n" * 64 + "ls",
+    "cat > a <<'EOF'\n" + "x" * 100000 + "\nEOF\ncat > b <<'EOF'\n" + "y" * 100000 + "\nEOF\nls",  # big bodies
     "cat > f <<'EOF'\n" + "line of text\n" * 30000 + "EOF\nls",      # 390 KB body, 13 B of shell
     "git add " + " \\\n".join("f%d.txt" % i for i in range(1400)),
 ]

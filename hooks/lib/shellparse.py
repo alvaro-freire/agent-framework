@@ -801,28 +801,27 @@ class TooLarge(ParseError):
 
 
 # Bounds for the passes whose cost grows faster than the text:
-# - `_cut_heredocs` rescans everything before each heredoc operator with
-#   `_in_quotes` (and maps every join of a line through its operators), so its
-#   cost is about (number of `<<`) x (length): both are bounded;
+# - `_cut_heredocs` rescans all the shell text before each heredoc operator
+#   with `_in_quotes` (and maps every join of a line through its operators):
+#   at most 64 `<<` in the line, and at most `_MAX_HEREDOC_SCAN` characters
+#   rescanned in all (counted before each rescan);
 # - every pass is linear, but `lex` runs twice when the line has a join or a
-#   heredoc (`_check_scanner`), so the shell text itself is bounded too.
+#   heredoc (`_check_scanner`) and `walk` re-lexes each substitution level, so
+#   the shell text outside heredoc bodies is bounded too, and the whole input
+#   (bodies included) so that the cut itself stays short.
 _MAX_HEREDOC_OPS = 64
-_MAX_HEREDOC_SCAN = 1_000_000
+_MAX_HEREDOC_SCAN = 128 << 10
 _MAX_TEXT = 512 << 10
-_MAX_SHELL_TEXT = 64 << 10
+_MAX_SHELL_TEXT = 32 << 10
 
 
 def _too_large(command):
-    n = len(command)
-    if n > _MAX_TEXT:
+    if len(command) > _MAX_TEXT:
         raise TooLarge("too large to check in time: over %d KiB" % (_MAX_TEXT >> 10))
     ops = command.count("<<")
     if ops > _MAX_HEREDOC_OPS:
         raise TooLarge("too large to check in time: %d `<<` (heredoc operators; at most %d)"
                        % (ops, _MAX_HEREDOC_OPS))
-    if ops * n > _MAX_HEREDOC_SCAN:
-        raise TooLarge("too large to check in time: %d `<<` in %d KiB (each heredoc rescans the "
-                       "text before it)" % (ops, n >> 10))
 
 
 def _cut_heredocs(command):
@@ -839,6 +838,7 @@ def _cut_heredocs(command):
     # returned of each join, of each trailing backslash it left (and why), and
     # of each heredoc operator it cut.
     joins, kept, cuts, base = [], [], [], 0
+    rescanned = 0  # characters `_in_quotes` rescans for heredoc operators (`_MAX_HEREDOC_SCAN`)
     while i < len(lines):
         parts = [lines[i]]
         i += 1
@@ -869,6 +869,10 @@ def _cut_heredocs(command):
                 break
             if before is None:
                 before = "\n".join(out) + "\n" if out else ""
+            rescanned += len(before) + m.start()
+            if rescanned > _MAX_HEREDOC_SCAN:
+                raise TooLarge("too large to check in time: its heredoc operators would rescan over "
+                               "%d KiB of shell text" % (_MAX_HEREDOC_SCAN >> 10))
             if _in_quotes(before + line, len(before) + m.start()):
                 pos = m.end()
                 continue
