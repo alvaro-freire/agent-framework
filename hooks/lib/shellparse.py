@@ -781,15 +781,48 @@ def cut_heredocs(command):
     """See `_cut_heredocs`. Rare constructs (`_rare_joins`, `_rare_shapes`) are
     checked first: on the raw text for joins, on the text outside quoted
     heredoc bodies for the rest. When the cut itself fails, the line is denied
-    anyway, so the raw text is checked to name the rare construct if it has one."""
+    anyway, so the raw text is checked to name the rare construct if it has one.
+    Lines too large to read in time (`_too_large`) are denied before anything."""
+    _too_large(command)
     _rare_joins(command)
     try:
         return _cut_heredocs(command)
-    except RareConstruct:
+    except (RareConstruct, TooLarge):
         raise
     except Exception:
         _rare_shapes(command)
         raise
+
+
+class TooLarge(ParseError):
+    """The line is too large for the parser to read well inside the hook's
+    5 s timeout (Claude Code treats a timed-out hook as allow), so it is
+    denied before any superlinear pass. See `_too_large`."""
+
+
+# Bounds for the passes whose cost grows faster than the text:
+# - `_cut_heredocs` rescans everything before each heredoc operator with
+#   `_in_quotes` (and maps every join of a line through its operators), so its
+#   cost is about (number of `<<`) x (length): both are bounded;
+# - every pass is linear, but `lex` runs twice when the line has a join or a
+#   heredoc (`_check_scanner`), so the shell text itself is bounded too.
+_MAX_HEREDOC_OPS = 64
+_MAX_HEREDOC_SCAN = 1_000_000
+_MAX_TEXT = 512 << 10
+_MAX_SHELL_TEXT = 64 << 10
+
+
+def _too_large(command):
+    n = len(command)
+    if n > _MAX_TEXT:
+        raise TooLarge("too large to check in time: over %d KiB" % (_MAX_TEXT >> 10))
+    ops = command.count("<<")
+    if ops > _MAX_HEREDOC_OPS:
+        raise TooLarge("too large to check in time: %d `<<` (heredoc operators; at most %d)"
+                       % (ops, _MAX_HEREDOC_OPS))
+    if ops * n > _MAX_HEREDOC_SCAN:
+        raise TooLarge("too large to check in time: %d `<<` in %d KiB (each heredoc rescans the "
+                       "text before it)" % (ops, n >> 10))
 
 
 def _cut_heredocs(command):
@@ -891,6 +924,9 @@ def _cut_heredocs(command):
             if not quoted and re.search(r"\$[({[]|`", bodies[key]):
                 _rare_shapes(bodies[key])  # an unquoted body expands these
     text = "\n".join(out)
+    if len(text) > _MAX_SHELL_TEXT:
+        raise TooLarge("too large to check in time: over %d KiB of shell text outside heredoc bodies"
+                       % (_MAX_SHELL_TEXT >> 10))
     _rare_shapes(text)
     if joins or kept or cuts:
         _check_scanner(text, joins, kept, cuts)

@@ -1278,10 +1278,10 @@ RARE_NEW_DENIES = [
 ]
 
 
-def _rare_raises(self, cmd):
+def _rare_raises(self, cmd, exc=None):
     """`cmd` fails closed with RareConstruct at every parser entry point."""
     for fn in (sp.all_commands, sp.all_commands_partial, sp.walk):
-        with self.assertRaises(sp.RareConstruct, msg="%s %r" % (fn.__name__, cmd[:80])):
+        with self.assertRaises(exc or sp.RareConstruct, msg="%s %r" % (fn.__name__, cmd[:80])):
             fn(cmd)
 
 
@@ -1319,17 +1319,21 @@ def _form_test(key, kind):
         hidden = {"parser": "cat .env", "guard-git.py": "git add -A", "prod-guard.py": "cat .env",
                   "director-guard.py": "gh pr merge 1 --admin"}[kind]
         cmd = template.format(hidden)
-        _rare_raises(self, cmd)
+        # the timeout shapes (r7_slow) are larger than `_too_large` allows: denied before the rare check
+        slow = key.startswith("r7_slow")
+        _rare_raises(self, cmd, (sp.RareConstruct, sp.TooLarge) if slow else None)
         if kind == "parser":
             return
         before = len(self.observed())
         out = self.sh(cmd)
         self.assertDeny(out, repr(cmd))
         if kind == "guard-git.py":
-            self.assertIn("rare shell construct", out["permissionDecisionReason"], repr(cmd))
+            self.assertRegex(out["permissionDecisionReason"],
+                             "rare shell construct|hook timeout" if slow else "rare shell construct", repr(cmd))
         elif kind == "prod-guard.py":
             errs = [r.get("reason", "") for r in self.observed()[before:] if r.get("kind") == "error"]
-            self.assertTrue(any(e.startswith("RareConstruct(") for e in errs), repr(cmd))
+            self.assertTrue(any(e.startswith(("RareConstruct(", "TooLarge(") if slow else "RareConstruct(")
+                                for e in errs), repr(cmd))
 
     test.__name__ = "test_%s" % key
     return test
@@ -1360,6 +1364,7 @@ for _key in RARE_FORMS:
     for _cls, _kind in ((RareFormsParser, "parser"), (RareFormsGuardGit, "guard-git.py"),
                         (RareFormsProdGuard, "prod-guard.py"), (RareFormsDirectorGuard, "director-guard.py")):
         setattr(_cls, "test_%s" % _key, _form_test(_key, _kind))
+del _key, _cls, _kind  # a module-level TestCase alias would be discovered and run twice
 
 
 class RareAllowedHooks(R2Base):
@@ -1367,6 +1372,105 @@ class RareAllowedHooks(R2Base):
         for hook in ("guard-git.py", "prod-guard.py"):
             for cmd in RARE_OK:
                 self.assertNoDeny(self.sh(cmd, hook=hook), "%s %r" % (hook, cmd))
+
+
+# ---------------------------------------------------------------- option (b): lines too large to check in time
+#
+# A hook that runs past Claude Code's 5 s timeout counts as allow. The heredoc
+# cut rescans the text before each `<<` (cost ~ number of `<<` x length), and
+# every pass runs per character, so `_too_large` denies (TooLarge, a
+# ParseError) before any of it: more than 64 `<<`, (`<<` count x length) over
+# 1M characters, more than 512 KiB in all, or more than 64 KiB of shell text
+# outside heredoc bodies. `{}` is the hidden command.
+TOO_LARGE_FORMS = {
+    "heredocs_1000": "cat <<E\nx\nE\n" * 1000 + "{}",                   # 5.5 s in director-guard before
+    "heredocs_65": "cat <<E\nx\nE\n" * 65 + "{}",
+    "heredoc_rescan": "echo " + "a " * 30000 + "\n" + "cat <<E\nx\nE\n" * 20 + "{}",  # 60 KB x 20
+    "raw_over_512k": "{}\ncat > f <<'EOF'\n" + "line\n" * 110000 + "EOF",           # 550 KB body
+    "shell_text_over_64k": "{}\necho " + "a " * 34000,                               # 68 KB, no `<<`
+}
+TOO_LARGE_OK = [
+    "cat <<E\nx\nE\n" * 64 + "ls",
+    "cat > f <<'EOF'\n" + "line of text\n" * 30000 + "EOF\nls",      # 390 KB body, 13 B of shell
+    "git add " + " \\\n".join("f%d.txt" % i for i in range(1400)),
+]
+
+
+class TooLargeParser(unittest.TestCase):
+    """Mutation: `_too_large` a no-op, or the shell-text bound removed."""
+
+    def test_forms_raise_too_large_fast(self):
+        import time
+        for key, tmpl in TOO_LARGE_FORMS.items():
+            cmd = tmpl.format("cat .env")
+            for fn in (sp.all_commands, sp.all_commands_partial, sp.walk):
+                t = time.time()
+                with self.assertRaises(sp.TooLarge, msg="%s %s" % (key, fn.__name__)):
+                    fn(cmd)
+                self.assertLess(time.time() - t, 0.5, key)
+
+    def test_large_but_cheap_lines_parse(self):
+        for cmd in TOO_LARGE_OK:
+            sp.all_commands(cmd)
+
+
+def _too_large_test(key):
+    tmpl = TOO_LARGE_FORMS[key]
+
+    def test(self):
+        import time
+        hidden = {"guard-git.py": "git add -A", "prod-guard.py": "cat .env",
+                  "director-guard.py": "gh pr merge 1 --admin"}[self.hook]
+        cmd = tmpl.format(hidden)
+        t = time.time()
+        self.sh("true")
+        base = time.time() - t
+        before = len(self.observed())
+        t = time.time()
+        out = self.sh(cmd)
+        self.assertLess(time.time() - t - base, 1.0, key)
+        self.assertDeny(out, key)
+        if self.hook == "guard-git.py":
+            self.assertIn("cannot be checked inside the hook timeout", out["permissionDecisionReason"], key)
+        elif self.hook == "prod-guard.py":
+            errs = [r.get("reason", "") for r in self.observed()[before:] if r.get("kind") == "error"]
+            self.assertTrue(any(e.startswith("TooLarge(") for e in errs), key)
+        else:
+            with self.assertRaises(sp.TooLarge, msg=key):
+                sp.all_commands(cmd)
+
+    test.__name__ = "test_%s" % key
+    return test
+
+
+class TooLargeGuardGit(R2Base):
+    hook = "guard-git.py"
+
+
+class TooLargeProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+
+class TooLargeDirectorGuard(R2Base):
+    hook = "director-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.write_config({"director_guard": {"enforce_from": PAST, "budget": 0}})
+        self.run_hook({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "/direct x"})
+
+
+for _key in TOO_LARGE_FORMS:
+    for _cls in (TooLargeGuardGit, TooLargeProdGuard, TooLargeDirectorGuard):
+        setattr(_cls, "test_%s" % _key, _too_large_test(_key))
+del _key, _cls
+
+
+class TooLargeAllowedHooks(R2Base):
+    def test_large_but_cheap_lines_stay_allowed(self):
+        for hook in ("guard-git.py", "prod-guard.py"):
+            for cmd in TOO_LARGE_OK:
+                self.assertNoDeny(self.sh(cmd, hook=hook), "%s %r" % (hook, cmd[:40]))
 
 
 if __name__ == "__main__":

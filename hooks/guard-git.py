@@ -276,6 +276,12 @@ DISAGREE_MSG = (
 )
 
 
+TOO_LARGE_MSG = (
+    "guard-git: this command is {}, so it cannot be checked inside the hook timeout. "
+    "Split it into smaller commands or write the long part to a file first, then retry."
+)
+
+
 RARE_MSG = (
     "guard-git: this command uses a rare shell construct that bash 3.2, bash 5 and zsh read "
     "differently ({}), so a hidden command cannot be ruled out. Rewrite it without that "
@@ -302,6 +308,8 @@ def evaluate(command, cwd):
     except Exception as exc:  # ParseError, or any parser crash: fail closed
         # Fail closed on any line the parser cannot read, not only those that
         # name git/gh: `"g""it" add -A` or `$x add -A` need no literal `git`.
+        if type(exc).__name__ == "TooLarge":
+            return "deny", TOO_LARGE_MSG.format(str(exc))
         if type(exc).__name__ == "RareConstruct":
             return "deny", RARE_MSG.format(str(exc).split(": ", 1)[-1])
         if type(exc).__name__ == "ParseDisagreement":
