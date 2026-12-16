@@ -72,6 +72,32 @@ class AutoMergeAskTests(Base):
                 self.assertIn("pr=" + URL, self.read_inbox())
                 Path(self.inbox_file()).unlink()
 
+    def test_static_body_path_after_push(self):
+        command = """S=/tmp/work
+cd $S/k8s-apply && git push -q -u origin fix/1176-drop-main-rumi2-wif 2>&1 | grep -v '^remote:'
+git rev-parse HEAD
+cat > $S/k-body.md <<'EOF'
+Markdown *text* and `code`
+EOF
+cd /tmp
+gh pr create -R Innogando/k8s-infra --base main --head fix/1176-drop-main-rumi2-wif --title "fix(rumi-app): drop the main-rumi2 WIF clause" --body-file $S/k-body.md --assignee @me"""
+        self.assertEqual(self.hook(command), "")
+        self.assertIn("pr=" + URL, self.read_inbox())
+
+    def test_unsupported_prefix_or_expansion(self):
+        for prefix in ("set -n", "set -en", "set -o noexec", f"echo {URL}",
+                       f"printf '%s' {URL}", "gh pr view", "title='foo --help'"):
+            for lead in ("", f"echo {URL}; "):
+                with self.subTest(prefix=prefix, lead=lead):
+                    suffix = " -t $title" if prefix.startswith("title") else ""
+                    self.hook(f"{lead}{prefix}; gh pr create{suffix}", exitCode=0)
+                    self.assertFalse(os.path.exists(self.inbox_file()))
+        for value in ("$title", "$S/body", "${title}", "$(echo title)", "`echo title`",
+                      "a*", "a?", "[abc]", "{title,--help}", "<(echo title)"):
+            with self.subTest(value=value):
+                self.hook(f"gh pr create -t {value}", exitCode=0)
+                self.assertFalse(os.path.exists(self.inbox_file()))
+
     def test_negated_or_skipped_create_with_earlier_url(self):
         for suffix in ("! gh pr create", "! (gh pr create)", "! { gh pr create; }",
                        "( ! gh pr create )", "true || (gh pr create)", "gh pr create || true"):

@@ -11,20 +11,58 @@ ROOT = Path(__file__).resolve().parents[1]
 AFTER = "PR merged: run its post-merge steps (see report)"
 
 
-def may_end_shell(parser, words):
-    # Inspect before walk strips wrappers such as "exec" and "builtin".
-    # Dynamic commands and code evaluated in this shell may also exit early.
-    for i, word in enumerate(words):
-        name = word.value
-        if parser.ASSIGN.match(name):
+PATH_CHARS = r"[a-zA-Z0-9_./+-]+"
+
+
+def static_words(text, tokens):
+    # Check before quote removal can hide a non-assignment or special syntax.
+    # Only an unconditional literal path assignment makes $S/file one word.
+    assigned = re.match(r"\s*S=/" + PATH_CHARS + r"[ \t]*[;\n]", text)
+    if any(c in text for c in ("\r", "((", "$'", '$"', "`")):
+        return False
+    for token in tokens:
+        if token[0] != "w":
             continue
-        if name == "exit":
-            # "cd app || exit 1" cannot explain success. Larger codes can wrap.
-            return not (i + 2 == len(words) and re.fullmatch(r"[1-9][0-9]{0,2}", words[i + 1].value)
-                        and int(words[i + 1].value) <= 255)
-        return (not re.fullmatch(r"[a-zA-Z0-9_./+-]+", name)
-                or name in ("exec", "return", "logout", "builtin", "command", "eval", "source", ".", "trap"))
-    return False
+        word = token[1]
+        if word.subs or any(c in word.value for c in "*?[]{}~"):
+            return False
+        if "$" in word.value and not (assigned and re.fullmatch(r"\$S/" + PATH_CHARS, word.value)):
+            return False
+    return True
+
+
+def setup_only(prefix):
+    # Earlier arbitrary commands can print a PR URL, change shell semantics,
+    # or exit successfully before create. Recognize only known setup steps.
+    for i, (words, redirs, sep) in enumerate(prefix):
+        argv = [w.value for w in words]
+        previous = prefix[i - 1][2] if i else None
+        if sep not in (";", "&&", "||", "|"):
+            return False
+        if sep == "|":
+            if not (argv[:5] == ["git", "push", "-q", "-u", "origin"] and len(argv) == 6
+                    and re.fullmatch(PATH_CHARS, argv[5]) and not argv[5].startswith("-")
+                    and [(op, fd, w.value) for op, fd, w in redirs] == [(">&", "2", "1")]):
+                return False
+        elif previous == "|":
+            if argv != ["grep", "-v", "^remote:"] or redirs or sep != ";":
+                return False
+        elif previous == "||":
+            if argv not in (["true"], ["exit", "1"]) or redirs or sep != ";":
+                return False
+        elif argv == ["cat"]:
+            if ([(op, fd) for op, fd, _ in redirs] != [(">", ""), ("<<", "")]
+                    or not re.fullmatch(r"(?:\$S/)?" + PATH_CHARS, redirs[0][2].value)):
+                return False
+        elif redirs:
+            return False
+        elif i == 0 and len(argv) == 1 and re.fullmatch("S=/" + PATH_CHARS, argv[0]):
+            continue
+        elif len(argv) == 2 and argv[0] == "cd" and re.fullmatch(r"(?:\$S/)?" + PATH_CHARS, argv[1]):
+            continue
+        elif argv not in (["git", "status"], ["git", "rev-parse", "HEAD"], ["set", "-eu"]):
+            return False
+    return True
 
 
 REPO_FLAGS = {"-R", "--repo"}
@@ -80,15 +118,13 @@ def created_pr(guard, command, urls):
     # walk strips ! and other leading keywords, and _raw_segments turns
     # parentheses into statement boundaries. Neither preserves group status.
     tokens = parser.lex(text)
-    if any(t[0] == "op" and t[1] in ("(", ")") for t in tokens):
+    if not static_words(text, tokens) or any(t[0] == "op" and t[1] in ("(", ")") for t in tokens):
         return False
     segments = parser._raw_segments(tokens, bodies)
     if any(words and not words[0].quoted and words[0].value in parser.KEYWORDS_LEAD
            for words, _, _ in segments):
         return False
     if len(segments) != len(commands) or segments[-1][2] not in (None, ";"):
-        return False
-    if any(may_end_shell(parser, words) for words, _, _ in segments[:-1]):
         return False
     start = len(segments) - 1
     while start and segments[start - 1][2] == "&&":
@@ -97,10 +133,12 @@ def created_pr(guard, command, urls):
         return False
     # Only trust the last command's output. A plain follow-up view is
     # supported when there is exactly one candidate across both commands.
-    argv = direct_gh(segments[-1])
+    index = len(segments) - 1
+    argv = direct_gh(segments[index])
     if argv == ["gh", "pr", "view"] and start < len(segments) - 1 and len(urls) == 1:
-        argv = direct_gh(segments[-2])
-    return direct_create(argv)
+        index -= 1
+        argv = direct_gh(segments[index])
+    return direct_create(argv) and setup_only(segments[:index])
 
 
 def main(event):

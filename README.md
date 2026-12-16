@@ -69,7 +69,10 @@ MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] s
 
 The auto hook records `readiness="not ready yet"` and starts watching immediately.
 It recognizes direct `gh pr create` calls with separate, known flags and intact stdout.
-Use `merge-ask` manually for wrappers, clustered flags, or output redirection.
+For reliable detection, run `gh pr create --body-file note.md` on its own with literal
+argument values. The hook accepts limited setup steps such as `cd` and a leading
+`S=/tmp/work` assignment for `$S/file` paths. Use `merge-ask` manually for other
+scripts, shell expansions, wrappers, clustered flags, or output redirection.
 A PM runs `merge-ask` to refine the same open line, refresh its timestamp and mark it ready.
 Automatic retries leave existing records alone. Manual calls after expiry start a fresh watch
 and preserve history. If the watcher already marked the PR merged or closed, manual calls
