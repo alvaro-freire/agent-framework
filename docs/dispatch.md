@@ -124,7 +124,10 @@ experiment with no network or credentials, run the following in a scratch home.
   request to link [measured usage](t3-token-report.md). Only its hash is
   saved in a separate table. Neither the ID nor its hash goes to providers.
   Keep the same fields on replay. Linked allocator IDs must match both
-  role and risk. Existing candidates migrate as small risk.
+  role and risk. Review reservations also store the slot and a hash of
+  the lowercase head locally for grouping usage by revision. Neither
+  field goes to providers. Existing candidates migrate as small risk
+  with unknown revision and slot.
 - Before outcome, `import` a normalized choice from clef or jev, or run
   `predict` with just `request_id` and `source` to call the provider.
   One prediction per source per child. Identical records replay, conflicts

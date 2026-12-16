@@ -1,5 +1,6 @@
 """Offline allocation tests. All providers and T3 data are synthetic."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -113,7 +114,7 @@ class Allocate(unittest.TestCase):
 
     def test_risky_review_and_pinned_pm(self):
         for role, risk, flags in [
-                ("review", "risky", ["--slot","primary","--author","codex","--fresh","--head","b"*40]),
+                ("review", "risky", ["--slot","primary","--author","codex","--fresh","--head","B"*40]),
                 ("pm", "small", ["--instance","codex_private"])]:
             row = self.cli(role, role, "--risk", risk, *flags)
             self.assertNotIn("request_id", self.cli(role, role, "--risk", risk, *flags))
@@ -126,6 +127,13 @@ class Allocate(unittest.TestCase):
             self.shadow("request", **sample)
             self.shadow("outcome", request_id=row["request_id"], result="rework")
         self.assertEqual(self.shadow()["by_source"]["parent"]["agree"]["rework"], 2)
+        path = self.pool.with_name("decisions.sqlite3")
+        self.assertNotIn(b"B"*40, path.read_bytes())
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        self.assertCountEqual(db.execute("SELECT role,head_hash,slot FROM candidates").fetchall(),
+                              [("review", hashlib.sha256(b"b"*40).hexdigest()[:32], "primary"),
+                               ("pm", None, None)])
 
     def test_live_catalog(self):
         def choose(data):

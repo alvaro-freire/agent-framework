@@ -250,8 +250,9 @@ def observe(args, result):
             db.execute("""INSERT INTO allocations VALUES(?,?,?,?,1)
                 ON CONFLICT(day,role,action,reason) DO UPDATE SET n=n+1""", (day, role, action, reason))
             if request_id:
-                db.execute("INSERT INTO candidates(id,day,role,risk) VALUES(?,?,?,?)",
-                           (dispatch._id(request_id), day, role, args.risk))
+                head_hash = dispatch._id(args.head.lower()) if role == "review" else None
+                db.execute("INSERT INTO candidates(id,day,role,risk,head_hash,slot) VALUES(?,?,?,?,?,?)",
+                           (dispatch._id(request_id), day, role, args.risk, head_hash, args.slot))
 
 
 if __name__ == "__main__":
