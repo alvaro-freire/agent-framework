@@ -1668,7 +1668,8 @@ EXEC_PLAIN = re.compile(r"^[\w./-]+$")
 EXEC_VAR = re.compile(r"^\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})$")   # $P, ${P}: no operators
 _CONN_NAME = r"(?:POSTGRES|PG|MYSQL|MARIADB|DB)_?(?:USER|DB|DATABASE|HOST|NAME)"
 CONN_VAR = re.compile(r"^\$(?:%s|\{%s(?::-[\w.-]*)?\})$" % (_CONN_NAME, _CONN_NAME))   # $PGUSER, ${POSTGRES_DB:-app}
-CONN_PLAIN = re.compile(r"^[\w.:-]+$")
+CONN_VAR_DEFAULT = re.compile(r"^\$\{%s(?::-([\w.-]+))?\}$" % _CONN_NAME)   # default in ${DB:-app}
+CONN_PLAIN = re.compile(r"^[\w.:-]+$")   # a leading `-` is rejected separately in judge_db
 INPUT_REDIRECTS = {"<", "<<", "<<-", "<<<", "<&", "<>"}
 POD_BIN = re.compile(r"^/(?:usr/)?(?:local/)?s?bin/([\w.-]+)$")
 
@@ -1787,7 +1788,8 @@ def exec_kube_shape(c, shell_vars):
 # One read-only statement. Allow-list: it must start like a query and carry no
 # write verb (DB_WRITE) and none of the extras below (DB_WRITE stays as it is).
 RO_SQL_START = re.compile(r"^(select|with|show|explain)\b", re.I)
-PSQL_META_RO = re.compile(r"^\\(?:d[A-Za-z+]{0,3}|l\+?)(?:\s+[\w.\"*?]+)?$")
+PSQL_META_RO = re.compile(
+    r"^\\(?:l\+?|du|dt\+?|di|dn|dv|ds|df|dT|d\+|d)(?:\s+[\w.\"*?]+)?$")
 RO_SQL_EXTRAS = re.compile(
     r"\binto\b|\bfor\s+(?:update|share|no\s+key\s+update|key\s+share)\b"
     r"|\b(?:pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_read_file"
@@ -1797,9 +1799,10 @@ RO_SQL_EXTRAS = re.compile(
     r"|pg_advisory\w*|pg_backup\w*|pg_start_backup|pg_stop_backup|pg_wal_replay\w*|pg_import_\w+"
     r"|pg_logical_\w+|txid_\w+|pg_file_\w+|brin_\w*summarize\w*|gin_clean_pending_list"
     r"|pg_stat_statements_reset|pg_try_advisory\w*|pg_(?:clear|restore|set)_\w*stats"
-    r"|pg_authid|pg_shadow|pg_user_mappings?|authentication_string|global_priv|slave_master_info"
+    r"|pg_authid|pg_shadow|(?<![A-Za-z0-9])_?pg_user_mappings?|authentication_string|global_priv|slave_master_info"
     r"|(?:master|replica|slave)_\w*info|pg_subscription|subconninfo|user_mapping_options|srvoptions)\b"
-    r"|\bmysql\b\s*`?\s*\."
+    r"|\bquery_to_xml(?:_and_xmlschema)?\b|\bcursor_to_xml\b"
+    r"|\bmysql\b\s*[`\"]?\s*\."
     r"|\bset\s+(?:session\s+|local\s+)?(?:characteristics\s+as\s+)?transaction\s+read\s+write",
     re.I)
 DB_RO = {
@@ -1833,14 +1836,67 @@ SQL_JSON_READ = re.compile(r"jsonb?_(?:array_length|array_elements|array_element
                            r"extract_path|extract_path_text|object_keys|typeof|pretty|path_query\w*|path_exists)")
 
 
-def sql_calls_ok(t):
+def sql_quote_body(t, mysql=False):
+    """Strip string/identifier quotes before call scanning; fail closed on confusion."""
+    if mysql and '"' in t:
+        return None
+    out, i = [], 0
+    while i < len(t):
+        ch = t[i]
+        if ch == "'":
+            j = i + 1
+            while j < len(t):
+                if t[j] == "'":
+                    if j + 1 < len(t) and t[j + 1] == "'":
+                        j += 2
+                    else:
+                        break
+                else:
+                    j += 1
+            else:
+                return None
+            out.append(" ")
+            i = j + 1
+        elif ch == '"':
+            j = i + 1
+            inner = []
+            while j < len(t):
+                if t[j] == '"':
+                    if j + 1 < len(t) and t[j + 1] == '"':
+                        inner.append('"')
+                        j += 2
+                    else:
+                        break
+                else:
+                    inner.append(t[j])
+                    j += 1
+            else:
+                return None
+            if "'" in inner:
+                return None
+            k = j + 1
+            while k < len(t) and t[k].isspace():
+                k += 1
+            if k < len(t) and t[k] == "(":
+                return None  # quoted call `"f"(`: never allowed (linear, no regex)
+            out.append(" ")
+            i = j + 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def sql_calls_ok(t, mysql=False):
     """Function calls are an allow-list: every `name(` must be a keyword or a known
     pure function; qualified (`s.f(`) and quoted (`"f"(`) calls never pass."""
     if "$" in t or "`" in t or re.search(r"\banaly[sz]e\b|^explain\s*\(", t, re.I):
         return False
-    body = SQL_STRING.sub("''", t).replace("''", "")
-    if "'" in body:
-        return False  # an unbalanced quote
+    body = sql_quote_body(t, mysql=mysql)
+    if body is None:
+        return False
+    if "'" in body or '"' in body:
+        return False
     for m in SQL_CALL.finditer(body):
         dot, ident = m.groups()
         n = ident.lower()
@@ -1849,28 +1905,89 @@ def sql_calls_ok(t):
     return True
 
 
-def read_only_sql(s):
+def conn_var_default_literal(text):
+    """Literal default from ${NAME:-x}, ${NAME-x}, ${NAME:=x}, ${NAME=x}, else None."""
+    m = re.match(r"^\$\{%s(.*)\}$" % _CONN_NAME, text, re.I)
+    if not m:
+        return None
+    tail = m.group(1)
+    if tail.startswith(":-"):
+        return tail[2:]
+    if tail.startswith(":="):
+        return tail[2:]
+    if tail.startswith("="):
+        return tail[1:]
+    if tail.startswith("-"):
+        return tail[1:]
+    return None
+
+
+def read_only_sql(s, db="psql"):
     """True for exactly one plain read statement (a query, or a psql \\d / \\l)."""
+    mysql = db in ("mysql", "mariadb")
     t = s.strip()
     if t.endswith(";"):
         t = t[:-1].rstrip()
     if not t or ";" in t or "--" in t or "/*" in t or "\x00" in t:
         return False
+    if mysql and ("#" in t or "\n" in t or "\r" in t):
+        return False
+    if db == "psql" and (re.search(r"U&\s*[\"']", t, re.I) or re.search(r"\bUESCAPE\b", t, re.I)):
+        return False
     if t.startswith("\\"):
         return bool(PSQL_META_RO.match(t))
     if "\\" in t or not RO_SQL_START.match(t):
         return False
-    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t)) and sql_calls_ok(t)
+    if DB_WRITE.search(t) or RO_SQL_EXTRAS.search(t):
+        return False  # cheap deny first, as on main: the call scans below cost more
+    # main's sql_calls_ok runs once, inside judge_db_main (judge_db's parity gate).
+    return sql_calls_ok(t, mysql=mysql)
+
+
+# Hard cap on the text the DB route analyses (PR #78 round 6). The SQL scans
+# below (and main's, in judge_db_main) are regex-based and some are quadratic
+# on long runs (issue #75); a hook that runs past its 5 s timeout lets the
+# command through. Above the cap the DB route denies before any scan. Checked
+# on every argument of the client (the statement is one of them), so it holds
+# for direct exec and for `sh -c` / `bash -c` scripts alike. Real read queries
+# typed in a session are far below both limits; just under them the worst
+# inputs we found (runs of `""`, long identifiers after `"f("`) judge in about
+# 0.3 s, most of it in judge_db_main, against 6 s and more without the cap.
+SQL_MAX_CHARS = 4000   # total characters across the client's arguments
+SQL_MAX_WORD = 1000    # longest whitespace-free run in any argument
+SQL_TOO_LONG = ("SQL text too long to analyse safely (over %d characters, or a word over %d); "
+                "split the query or use the read-only wrapper" % (SQL_MAX_CHARS, SQL_MAX_WORD))
+_SQL_TOO_LONG_HIT = [False]  # set by judge_db, read by the prod-exec finding
+
+
+def sql_text_too_long(texts):
+    """True when the DB client's arguments exceed SQL_MAX_CHARS / SQL_MAX_WORD (linear)."""
+    if sum(len(t) for t in texts) > SQL_MAX_CHARS:
+        return True
+    return any(len(w) > SQL_MAX_WORD for t in texts for w in t.split())
 
 
 def judge_db(name, words, allow_vars):
     """psql/mysql/mariadb: one -c/-e read statement and connection options only."""
     spec = DB_RO[name]
+    if sql_text_too_long([t for t, _q in words[1:]]):
+        _SQL_TOO_LONG_HIT[0] = True
+        return None  # before opt_parse, the SQL scans and judge_db_main
     args = []
+    db_defaults = []
     for j, (text, quoted) in enumerate(words[1:], 1):
         if "$" in text:
             if not (allow_vars and quoted and CONN_VAR.match(text) and words[j - 1][0] in spec["var"]):
                 return None
+            lit = conn_var_default_literal(text)
+            if lit is not None and lit.startswith("-"):
+                return None  # `-h "${DB_HOST:--e}"`: a default that reads like an option
+            if name in ("mysql", "mariadb") and lit is not None and lit.lower() == "mysql":
+                return None
+            if words[j - 1][0] in ("-D", "-d", "--database", "--dbname"):
+                m = CONN_VAR_DEFAULT.match(text)
+                if m and m.group(1):
+                    db_defaults.append(m.group(1))
             text = "VAR"  # a connection value taken from the pod's own environment
         args.append(text)
     r = opt_parse(args, spec["noval"], spec["val"], spec["nolong"], spec["vallong"])
@@ -1878,15 +1995,140 @@ def judge_db(name, words, allow_vars):
         return None
     opts, pos = r
     stmts = [v for o, v in opts if o in spec["stmt"]]
-    if len(stmts) != 1 or not read_only_sql(stmts[0]):
+    if len(stmts) != 1 or not read_only_sql(stmts[0], name):
+        return None
+    if any(v is not None and v.startswith("-") for o, v in opts if o not in spec["stmt"]):
         return None
     if any(not CONN_PLAIN.match(v) for o, v in opts if o not in spec["stmt"] and v is not None):
         return None
     if any(not re.fullmatch(r"[\w.-]+", p) for p in pos):
         return None
-    dbs = [v for o, v in opts if o in ("-D", "-d", "--database", "--dbname")] + pos
+    dbs = [v for o, v in opts if o in ("-D", "-d", "--database", "--dbname")] + pos + db_defaults
     if any(d.lower() == "mysql" for d in dbs):
         return None  # the `mysql` schema holds the credential tables
+    probe = shellparse.Simple()
+    probe.argv = [name] + args
+    if db_write(probe, "/"):
+        return None
+    if judge_db_main(name, words, allow_vars) is None:
+        return None  # parity gate: never allow what origin/main 7b10bc4 denies
+    return name + " read statement"
+
+
+# ---------------------------------------------------------------------------
+# Main-branch DB judgement, pinned to origin/main 7b10bc4 (PR #78 round 4).
+# Verbatim copies of main's judge_db / read_only_sql / sql_calls_ok and the
+# tables they read, renamed *_MAIN / *_main. judge_db() above requires
+# judge_db_main() as an extra AND at its single exit, and main_judge_command()
+# calls judge_db_main() directly, so every allow path out of the DB route
+# (direct exec, `sh -c` / `bash -c` scripts) can only allow what main allows.
+# Do not edit these to match head changes: they are the reference, not the rule.
+# Shared helpers not copied (unchanged since 7b10bc4): opt_parse, DB_WRITE,
+# db_write, shellparse.
+# ---------------------------------------------------------------------------
+CONN_VAR_MAIN = re.compile(r"^\$(?:%s|\{%s(?::-[\w.-]*)?\})$" % (_CONN_NAME, _CONN_NAME))
+CONN_PLAIN_MAIN = re.compile(r"^[\w.:-]+$")
+RO_SQL_START_MAIN = re.compile(r"^(select|with|show|explain)\b", re.I)
+PSQL_META_RO_MAIN = re.compile(r"^\\(?:d[A-Za-z+]{0,3}|l\+?)(?:\s+[\w.\"*?]+)?$")
+RO_SQL_EXTRAS_MAIN = re.compile(
+    r"\binto\b|\bfor\s+(?:update|share|no\s+key\s+update|key\s+share)\b"
+    r"|\b(?:pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_read_file"
+    r"|pg_read_binary_file|pg_stat_file|pg_ls_\w+|pg_notify|pg_sleep|set_config|nextval|setval"
+    r"|dblink\w*|lo_\w+|copy|do|call|execute|lock|listen|notify|load_file|sleep|benchmark|get_lock"
+    r"|pg_stat_reset\w*|pg_switch_wal|pg_create_\w+|pg_drop_\w+|pg_promote|pg_replication_\w+"
+    r"|pg_advisory\w*|pg_backup\w*|pg_start_backup|pg_stop_backup|pg_wal_replay\w*|pg_import_\w+"
+    r"|pg_logical_\w+|txid_\w+|pg_file_\w+|brin_\w*summarize\w*|gin_clean_pending_list"
+    r"|pg_stat_statements_reset|pg_try_advisory\w*|pg_(?:clear|restore|set)_\w*stats"
+    r"|pg_authid|pg_shadow|pg_user_mappings?|authentication_string|global_priv|slave_master_info"
+    r"|(?:master|replica|slave)_\w*info|pg_subscription|subconninfo|user_mapping_options|srvoptions)\b"
+    r"|\bmysql\b\s*`?\s*\."
+    r"|\bset\s+(?:session\s+|local\s+)?(?:characteristics\s+as\s+)?transaction\s+read\s+write",
+    re.I)
+DB_RO_MAIN = {
+    "psql": {"noval": "AtqxXwn", "val": "cdhpU",
+             "nolong": {"--no-align", "--tuples-only", "--quiet", "--expanded", "--no-psqlrc", "--no-password"},
+             "vallong": {"--command", "--dbname", "--host", "--port", "--username"},
+             "stmt": {"-c", "--command"}, "var": {"-U", "-d", "-h", "--username", "--dbname", "--host"}},
+    "mysql": {"noval": "NBstrE", "val": "euhPD",
+              "nolong": {"--batch", "--skip-column-names", "--silent", "--table", "--vertical", "--raw"},
+              "vallong": {"--execute", "--user", "--host", "--port", "--database"},
+              "stmt": {"-e", "--execute"}, "var": {"-u", "-h", "-D", "--user", "--host", "--database"}},
+}
+DB_RO_MAIN["mariadb"] = DB_RO_MAIN["mysql"]
+SQL_STRING_MAIN = re.compile(r"'(?:[^']|'')*'")
+SQL_CALL_MAIN = re.compile(r'(\.\s*)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z_0-9]*)\s*\(')
+SQL_PAREN_WORDS_MAIN = frozenset({
+    "in", "from", "and", "or", "not", "where", "select", "as", "on", "using", "exists", "any", "all", "some",
+    "over", "by", "values", "union", "intersect", "except", "join", "when", "then", "else", "case", "having",
+    "limit", "offset", "between", "like", "ilike", "is", "distinct", "filter", "group", "order", "lateral",
+    "array", "cast", "with", "partition",
+})
+SQL_PURE_MAIN = frozenset({
+    "count", "sum", "min", "max", "avg", "coalesce", "nullif", "lower", "upper", "length", "now", "date_trunc",
+    "to_char", "extract", "round", "array_agg", "string_agg", "greatest", "least", "pg_size_pretty",
+    "pg_database_size", "pg_relation_size", "pg_total_relation_size", "version", "current_user", "current_date",
+    "date_part", "abs", "substring", "trim", "concat",
+})
+SQL_JSON_READ_MAIN = re.compile(r"jsonb?_(?:array_length|array_elements|array_elements_text|each|each_text|"
+                                r"extract_path|extract_path_text|object_keys|typeof|pretty|path_query\w*|path_exists)")
+
+
+def sql_calls_ok_main(t):
+    """origin/main 7b10bc4 sql_calls_ok (dual-gate: must agree with sql_calls_ok)."""
+    if "$" in t or "`" in t or re.search(r"\banaly[sz]e\b|^explain\s*\(", t, re.I):
+        return False
+    body = SQL_STRING_MAIN.sub("''", t).replace("''", "")
+    if "'" in body:
+        return False
+    for m in SQL_CALL_MAIN.finditer(body):
+        dot, ident = m.groups()
+        n = ident.lower()
+        if dot or ident.startswith('"') or not (
+                n in SQL_PAREN_WORDS_MAIN or n in SQL_PURE_MAIN or SQL_JSON_READ_MAIN.fullmatch(n)):
+            return False
+    return True
+
+
+def read_only_sql_main(s):
+    """origin/main 7b10bc4 read_only_sql."""
+    t = s.strip()
+    if t.endswith(";"):
+        t = t[:-1].rstrip()
+    if not t or ";" in t or "--" in t or "/*" in t or "\x00" in t:
+        return False
+    if t.startswith("\\"):
+        return bool(PSQL_META_RO_MAIN.match(t))
+    if "\\" in t or not RO_SQL_START_MAIN.match(t):
+        return False
+    return not (DB_WRITE.search(t) or RO_SQL_EXTRAS_MAIN.search(t)) and sql_calls_ok_main(t)
+
+
+def judge_db_main(name, words, allow_vars):
+    """origin/main 7b10bc4 judge_db (parity gate for the DB route)."""
+    if name not in DB_RO_MAIN:
+        return None
+    spec = DB_RO_MAIN[name]
+    args = []
+    for j, (text, quoted) in enumerate(words[1:], 1):
+        if "$" in text:
+            if not (allow_vars and quoted and CONN_VAR_MAIN.match(text) and words[j - 1][0] in spec["var"]):
+                return None
+            text = "VAR"
+        args.append(text)
+    r = opt_parse(args, spec["noval"], spec["val"], spec["nolong"], spec["vallong"])
+    if r is None:
+        return None
+    opts, pos = r
+    stmts = [v for o, v in opts if o in spec["stmt"]]
+    if len(stmts) != 1 or not read_only_sql_main(stmts[0]):
+        return None
+    if any(not CONN_PLAIN_MAIN.match(v) for o, v in opts if o not in spec["stmt"] and v is not None):
+        return None
+    if any(not re.fullmatch(r"[\w.-]+", p) for p in pos):
+        return None
+    dbs = [v for o, v in opts if o in ("-D", "-d", "--database", "--dbname")] + pos
+    if any(d.lower() == "mysql" for d in dbs):
+        return None
     probe = shellparse.Simple()
     probe.argv = [name] + args
     if db_write(probe, "/"):
@@ -2113,8 +2355,8 @@ def main_judge_command(words, piped, allow_vars):
     name = m.group(1) if m else first
     if not re.fullmatch(r"[A-Za-z][\w.-]*", name):
         return None
-    if name in DB_RO:
-        return judge_db(name, words, allow_vars)
+    if name in DB_RO_MAIN:
+        return judge_db_main(name, words, allow_vars)
     args = [t for t, _q in words[1:]]
     if any("$" in a or "`" in a for a in args):
         return None
@@ -2695,6 +2937,7 @@ def script_expands(script):
 def exec_read_only(c, shell_vars=None):
     """A label such as "amtool alert query" when this `kubectl exec` provably runs
     only read-only in-pod commands, else None (see Design in issue #23)."""
+    _SQL_TOO_LONG_HIT[0] = False
     try:
         if not _OUTER_LINE_OK:
             return None  # the `kubectl` that runs may not be kubectl (general case: issue #64)
@@ -3601,6 +3844,8 @@ def prod_reason(c, cfg, cwd, shell_vars, tf, line=None, upstream=()):
             ro = exec_read_only(c, shell_vars)
             if ro:  # logged only: the observe log shows what the route lets through
                 return "exec-allowed", "read-only: " + ro
+            if _SQL_TOO_LONG_HIT[0]:
+                return kind, "kubectl exec in " + why + ": " + SQL_TOO_LONG
         return (kind, "kubectl " + verb + " in " + why) if hit else None
     if name == "helm":
         pos = shellparse.positional(args, {"-n", "--namespace", "--kube-context", "-f", "--values", "--set",
