@@ -4275,35 +4275,6 @@ def sets_xtrace(c):
 
 
 def evaluate(command, cfg, cwd=None, tainted_files=None):
-    """evaluate_reading() under both readings of `coproc` (lib/shellparse.py):
-    the findings of either, so no line is judged looser than with `coproc` as
-    a plain command name. Each reading starts from the same tainted files; the
-    result keeps what either added and drops only what both dropped."""
-    if "coproc" not in command:
-        return evaluate_reading(command, cfg, cwd, tainted_files)
-    if tainted_files is None:
-        tainted_files = Taint()
-    elif not isinstance(tainted_files, Taint):
-        tainted_files = Taint(tainted_files)
-    copies = []
-
-    def judge():
-        t = Taint(tainted_files)
-        copies.append(t)
-        return evaluate_reading(command, cfg, cwd, t)
-
-    found = []
-    for findings in shellparse.both_readings(command, judge):
-        found += [f for f in findings if f not in found]
-    keep = set().union(*(t.d for t in copies))
-    for k in [k for k in tainted_files.d if k not in keep]:
-        tainted_files.discard(k)
-    for k in [k for t in copies for k in t.d if k not in tainted_files.d]:
-        tainted_files.add(k)
-    return found
-
-
-def evaluate_reading(command, cfg, cwd=None, tainted_files=None):
     global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
     _EVAL_COMMAND = command
     _OUTER_LINE_OK = outer_line_ok(command)
@@ -4311,7 +4282,11 @@ def evaluate_reading(command, cfg, cwd=None, tainted_files=None):
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
-    it deletes or overwrites with something else are dropped from it."""
+    it deletes or overwrites with something else are dropped from it.
+    A `coproc` word in any spelling is one `coproc` finding, before any parse
+    (#77): the line is denied, so it changes no tainted file."""
+    if shellparse.mentions_coproc(command):
+        return [("coproc", "the line has a `coproc` word, which this guard does not model (#77)")]
     cmds = shellparse.all_commands(command)
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
@@ -4336,15 +4311,13 @@ def evaluate_reading(command, cfg, cwd=None, tainted_files=None):
             upstream.setdefault(id(p), []).append(c)
     for c in cmds:
         if not c.argv:
-            if not c.subshell:  # a coprocess keeps its assignments
-                shell_vars.update(c.assigns)
+            shell_vars.update(c.assigns)
             for _fd, t in c.out_targets():
                 if relates(shellparse.resolve(t, cwd)):
                     found.append(("self", "writes " + t))
             continue
         if c.name in ("cd", "pushd"):
-            if not c.subshell:  # a coprocess's cd does not move the line
-                cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
+            cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
             moved = True
             continue
         if sets_xtrace(c):
@@ -4591,7 +4564,7 @@ def decide(data, cfg, findings):
     enforced = []
     gates = {}
     for kind, reason in findings:
-        if kind == "self":
+        if kind in ("self", "coproc"):
             on = True
         elif kind in ("secret", "store", "prod"):
             on = gates.setdefault("main", gate(cfg, "enforce_from", DEFAULT_ENFORCE_FROM, data))
@@ -4615,11 +4588,15 @@ def decide(data, cfg, findings):
         hint = STORE_HINT
     elif kinds == {"prod-exec"}:
         hint = EXEC_HINT
+    elif kinds == {"coproc"}:
+        hint = COPROC_HINT
     else:
         hint = PROD_HINT
     return "prod-guard: " + reason + ". " + hint
 
 
+COPROC_HINT = ("It cannot tell what the line runs. Run the command without `coproc`, "
+               "e.g. in the background with `&`.")
 UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
                "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
                "program; put code in a file or a quoted heredoc) and run the pieces separately.")

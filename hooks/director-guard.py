@@ -473,14 +473,10 @@ def free_command(c, cwd, moved=False):
 
 def free_bash(command, cwd=None):
     """True when every simple command in the line is bookkeeping. The cwd
-    never makes a command free; it only resolves relative paths. A line that
-    mentions `coproc` is free only under both readings (lib/shellparse.py)."""
-    if shellparse is None:
+    never makes a command free; it only resolves relative paths. A `coproc`
+    word in any spelling is own work, before any parse (#77)."""
+    if shellparse is None or shellparse.mentions_coproc(command):
         return False
-    return all(shellparse.both_readings(command, lambda: free_bash_reading(command, cwd)))
-
-
-def free_bash_reading(command, cwd=None):
     cwd = cwd or "/"
     try:
         cmds = shellparse.all_commands(command)
@@ -489,8 +485,7 @@ def free_bash_reading(command, cwd=None):
     moved = False  # a cd or an assignment earlier in the line
     for c in cmds:
         if c.argv and c.name == "cd":
-            if not c.subshell:  # a coprocess's cd does not move the line
-                cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
+            cwd = shellparse.resolve(c.argv[1] if len(c.argv) > 1 else "~", cwd)
             moved = True
             continue
         if c.assigns or (c.argv and c.name in ("pushd", "popd")):
@@ -591,13 +586,13 @@ def direct_work(tool, inp, cwd=None):
             elif not PM_BRIEF.match(b):
                 found.append(("non-pm-launch", b[:200]))
     cmd = inp.get("command")
+    if isinstance(cmd, str) and shellparse is not None and shellparse.mentions_coproc(cmd):
+        found.append(("coproc", cmd[:200]))  # #77: a coprocess is not modelled
     if isinstance(cmd, str) and shellparse is not None:
-        def parse():
-            try:
-                return shellparse.all_commands_partial(cmd)[0]  # keeps commands parsed before a bad `echo … | sh`
-            except ValueError:
-                return []
-        cmds = [c for r in shellparse.both_readings(cmd, parse) for c in r]
+        try:
+            cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
+        except ValueError:
+            cmds = []
         for c in cmds:
             if not c.argv:
                 continue

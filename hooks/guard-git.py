@@ -262,25 +262,24 @@ UNPARSABLE_PIPED_MSG = (
 )
 
 
+COPROC_MSG = (
+    "This line has a `coproc` word (in some spelling). The guard does not model "
+    "coprocesses, so it cannot tell what the line runs (#77). Run the command "
+    "without `coproc`, e.g. in the background with `&`."
+)
+
+
 def evaluate(command, cwd):
-    """The strongest verdict over every simple command: deny beats ask. A line
-    that mentions `coproc` gets the stronger verdict of both readings
-    (lib/shellparse.py)."""
+    """The strongest verdict over every simple command: deny beats ask. A
+    `coproc` word in any spelling denies before any parse (#77)."""
     cwd = cwd or os.getcwd()
     hit = never_tier(command)
     if hit:
         return hit
     if shellparse is None:
         return None
-    verdicts = [v for v in shellparse.both_readings(command, lambda: evaluate_reading(command, cwd)) if v]
-    for want in ("deny", "ask"):
-        for v in verdicts:
-            if v[0] == want:
-                return v
-    return None
-
-
-def evaluate_reading(command, cwd):
+    if shellparse.mentions_coproc(command):
+        return "deny", COPROC_MSG
     try:
         cmds, unparsable = shellparse.all_commands_partial(command)
     except ValueError:
@@ -294,8 +293,7 @@ def evaluate_reading(command, cwd):
         if not c.argv:
             continue
         if c.name == "cd" and len(c.argv) > 1:
-            if not c.subshell:  # a coprocess's cd does not move the line
-                cwd = os.path.join(cwd, c.argv[1])
+            cwd = os.path.join(cwd, c.argv[1])
             continue
         v = check_segment(c.argv, cwd)
         if v:

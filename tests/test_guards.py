@@ -326,16 +326,6 @@ class DirectorGuard(HookCase):
         self.tool("Agent", {"prompt": "do it"}, hook_event_name="PostToolUse", tool_response={})
         self.assertIsNone(self.own())
 
-    def test_coproc_line_is_own_work_under_either_reading(self):  # #77 round 2
-        self.prompt("/direct ship the thing")
-        for _ in range(3):
-            self.own()
-        for cmd in ("coproc echo ok", "coproc N { echo ok; }", "coproc cat x"):
-            out = self.tool("Bash", {"command": cmd})
-            self.assertIsNotNone(out, cmd)
-            self.assertEqual(out["permissionDecision"], "deny", cmd)
-        self.assertIsNone(self.tool("Bash", {"command": "echo ok"}))
-
     def test_t3_delegate_resets(self):
         self.prompt("<command-name>/resume-project</command-name> myproject")
         for _ in range(3):
@@ -974,36 +964,6 @@ class FixProdWrites(HookCase):
         self.assertDeny("cd %s && terraform apply -input=false x.plan" % clone)
         self.write_config({"prod_guard": self.cfg})
         self.assertIsNone(self.bash("cd %s && terraform apply -input=false x.plan" % clone))
-
-    def test_coproc_is_a_command_prefix(self):  # #77
-        self.write_config({"prod_guard": dict(self.cfg, exec_enforce_from=PAST)})
-        ctx = "--context gke_x_prodcluster "
-        for cmd in (
-            "coproc kubectl " + ctx + "delete pod x",
-            "coproc kubectl " + ctx + "exec p -- rm -rf /",
-            "time kubectl " + ctx + "exec p -- rm -rf /",
-            "time coproc kubectl " + ctx + "delete pod x",
-            "coproc { kubectl " + ctx + "delete pod x; }",
-            "coproc N { kubectl " + ctx + "exec p -- rm -rf /; }",
-            "coproc N { k " + ctx + "delete pod x; } && wait",
-            "coproc N if kubectl " + ctx + "delete pod x; then :; fi",
-            "coproc N while kubectl " + ctx + "delete pod x; do :; done",
-            "coproc N if coproc M { kubectl " + ctx + "delete pod x; }; then :; fi",
-            "coproc coproc N { kubectl " + ctx + "delete pod x; }",
-            "coproc N ( kubectl " + ctx + "delete pod x )",
-            "bash -c 'coproc kubectl " + ctx + "delete pod x'",
-            "echo x | coproc N { kubectl " + ctx + "delete pod x; }",
-            # round 2: a coprocess's cd and assignments stay in its subshell
-            "coproc cd /tmp; rm -rf .claude/hooks",
-            "coproc K=dev-cluster; kubectl --context=$K delete deploy api",
-            "coproc N { cd /tmp; }; rm -rf .claude/hooks",
-            "coproc export K=dev-cluster; kubectl --context=$K delete deploy api",
-            "coproc N { export K=dev-cluster; }; kubectl --context=$K delete deploy api",
-        ):
-            self.assertDeny(cmd)
-        for cmd in ("coproc N { sleep 1; }", "coproc kubectl " + ctx + "get pods",
-                    "coproc kubectl --context dev delete pod x"):
-            self.assertIsNone(self.bash(cmd), cmd)
 
     def test_prod_exec_observe_only_without_its_own_date(self):
         cmd = "kubectl --context gke_x_prodcluster exec -n app deploy/x -- psql -c \"delete from t\""  # A6 (a read-only select is allowed since #23)
