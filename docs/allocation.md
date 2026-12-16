@@ -126,7 +126,9 @@ model, instance and work IDs, vendor and expiry. Expired records clear on alloca
 
 A `manual` response blocks launch. Fix the cause before trying again.
 `raw-provider-catalog` and `invalid-tier-map` require rebuilding the verified
-map above. For `empty-catalog` or `invalid-catalog-json`, check stdin,
+map above. For `unknown-catalog-instance`, intersect live choices with the
+configured pool and verify each ID. Even a single unknown key blocks the
+whole map. For `empty-catalog` or `invalid-catalog-json`, check stdin,
 file contents and duplicate keys. Use `{}` only for confirmed lack of eligible
 choices. For `invalid-arguments` or `duplicate-flag`, check `allocate --help`.
 Check pool file access and schema for `pool-unavailable` or `invalid-pool`,

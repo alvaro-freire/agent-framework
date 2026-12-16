@@ -178,6 +178,8 @@ def allocate(db, args):
     catalog = args.catalog
     tier = TIERS[args.role]
     pool = instances()
+    if catalog and catalog.keys() - pool.keys():
+        raise InvalidInput("unknown-catalog-instance")
     if args.instance and (args.instance not in pool or
                           (vendor and vendor != pool[args.instance][0])):
         return PIN_CONFLICT
@@ -291,7 +293,9 @@ allocate release LEASE""")
             result = allocate(db, args)
     except InvalidInput as error:
         result = manual(str(error))
-        if str(error) in ("empty-catalog", "invalid-catalog-json", "invalid-tier-map", "raw-provider-catalog"):
+        if str(error) == "unknown-catalog-instance":
+            result["hint"] = "Use only configured pool instance IDs. " + CATALOG_HELP
+        elif str(error) in ("empty-catalog", "invalid-catalog-json", "invalid-tier-map", "raw-provider-catalog"):
             result["hint"] = CATALOG_HELP
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
         result = manual("dispatch-state-unavailable")

@@ -18,10 +18,15 @@ PREFIX = "orchestration_v2_projection_"
 
 
 def utc(value):
+    if not isinstance(value, str):
+        raise ValueError("timestamp required")
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if dt.tzinfo is None:
         raise ValueError("offset required")
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError as error:
+        raise ValueError("timestamp out of range") from error
 
 
 def trial_links(path):
@@ -42,7 +47,7 @@ def trial_links(path):
     return trials, panels
 
 
-def index(db, since, until):
+def index(db, since, until, diagnostics):
     parents = defaultdict(set)
     roles = defaultdict(Counter)
     owners = defaultdict(set)
@@ -55,7 +60,14 @@ def index(db, since, until):
                 owners[vendor, ref].add(thread)
 
     def overlaps(start, end):
-        return utc(start) < until and (not end or utc(end) > since)
+        if start is None:
+            diagnostics["unstarted_intervals"] += 1
+            return False
+        try:
+            return utc(start) < until and (end is None or utc(end) > since)
+        except ValueError:
+            diagnostics["invalid_timestamps"] += 1
+            return False
 
     for child, parent, start, end, origin, provider, ref, prompt in db.execute(f"""
         SELECT child_thread_id,thread_id,started_at,completed_at,origin,provider,
@@ -90,8 +102,12 @@ def index(db, since, until):
         SELECT thread_id,CASE WHEN json_valid(payload_json)
             THEN json_extract(payload_json,'$.startedAt') END
         FROM {PREFIX}run_attempts WHERE attempt_ordinal > 1"""):
-        if thread in parents and stamp and since <= utc(stamp) < until:
-            counts[thread]["repeat_attempts"] += 1
+        if thread in parents and stamp is not None:
+            try:
+                if since <= utc(stamp) < until:
+                    counts[thread]["repeat_attempts"] += 1
+            except ValueError:
+                diagnostics["invalid_timestamps"] += 1
     return parents, owners, counts, roles
 
 
@@ -158,11 +174,18 @@ def measure(paths, vendor, since, until, diagnostics):
 
 
 def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()):
-    trials, panels = trial_links(shadow_db)
+    try:
+        trials, panels = trial_links(shadow_db)
+    except (OSError, sqlite3.Error):
+        sys.exit("Unable to read --shadow-db. Check the path and shadow schema.")
+    diagnostics = Counter()
+    extras = {("claude", root.resolve()) for root in claude_dirs}
+    extras.update(("codex", root.resolve()) for root in codex_dirs)
+    diagnostics["missing_extra_homes"] = sum(not root.is_dir() for _, root in extras)
     path = home / ".t3/userdata/statev2.sqlite"
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        parents, owners, counts, roles = index(db, since, until)
+        parents, owners, counts, roles = index(db, since, until, diagnostics)
 
     files = defaultdict(set)
     folders = {("claudeAgent", (root / "projects").resolve()) for root in (home / ".claude", *claude_dirs)}
@@ -174,7 +197,6 @@ def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()
             if ref in owners:
                 files[ref].add(path.resolve())
 
-    diagnostics = Counter()
     usage = defaultdict(Counter)
     ambiguous = Counter()
     linked = defaultdict(set)

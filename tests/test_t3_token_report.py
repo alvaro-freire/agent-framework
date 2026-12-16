@@ -177,3 +177,25 @@ class TokenReport(unittest.TestCase):
                              "--codex-dir", self.home / ".codex-second", "--codex-dir", self.home / ".codex-second")
         self.assertEqual(result["diagnostics"]["sessions_without_files"], 0)
         self.assertEqual(result["usage"]["total"], 47)
+
+    def test_unstarted_and_malformed_projection_times(self):
+        self.db.execute(f"UPDATE {PREFIX}subagents SET started_at=NULL")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at='private-invalid'")
+        self.db.execute(f"UPDATE {PREFIX}run_attempts SET payload_json=?", (json.dumps({"startedAt":42}),))
+        self.log(f".codex/sessions/{SESSION}.jsonl", [event(START, 23)])
+        result = self.report("--details")
+        self.assertEqual((result["delegations"], result["runs"], result["repeat_attempts"]), (0, 0, 0))
+        self.assertEqual(result["diagnostics"]["unstarted_intervals"], 1)
+        self.assertEqual(result["diagnostics"]["invalid_timestamps"], 2)
+        self.assertEqual(result["usage"]["total"], 23)
+
+    def test_missing_optional_paths(self):
+        missing = self.home / "private-missing"
+        result = self.report("--claude-dir", missing, "--codex-dir", missing)
+        self.assertEqual(result["diagnostics"]["missing_extra_homes"], 2)
+        run = subprocess.run([sys.executable, TOOL, "--since", START, "--shadow-db", missing],
+                             env=dict(os.environ, HOME=str(self.home)), capture_output=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(b"--shadow-db", run.stderr)
+        self.assertNotIn(b"private-missing", run.stderr)
+        self.assertFalse(missing.exists())

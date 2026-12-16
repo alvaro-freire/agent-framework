@@ -141,6 +141,12 @@ class Allocate(unittest.TestCase):
             return json.loads(subprocess.check_output([sys.executable, "-IB", TOOL, "design", "a",
                 "--risk", "small", "--catalog"], input=json.dumps(data).encode(), env=self.env))
         self.assertEqual(choose(None)["action"], "manual")
+        self.assertEqual(choose({})["action"], "queue")
+        for extra in ({}, {"codex_private":{"top":"live-choice"}}):
+            row = choose({"private-unknown":{"top":"private-model"}, **extra})
+            self.assertEqual((row["action"], row["reason"]), ("manual", "unknown-catalog-instance"))
+            self.assertIn("INSTANCE_ID", row["hint"])
+            self.assertNotIn("private", json.dumps(row))
         self.assertEqual(choose({"codex_private":{"small":"other"}})["action"], "queue")
         route = choose({"codex_private":{"top":"live-choice"}})
         self.assertEqual(route["target"]["model"], "live-choice")

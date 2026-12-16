@@ -21,7 +21,8 @@ To include other authorized local homes, append repeatable flags such as
 Use the home containing `projects` or `sessions`. The report deduplicates
 resolved paths and counts distinct linked sessions lacking matching files
 for active children in `diagnostics.sessions_without_files`. This excludes
-children without a known session link.
+children without a known session link. `missing_extra_homes` counts
+explicitly requested home directories missing per provider.
 
 It makes no network requests. Times require offsets. The window includes the
 start and excludes the end, which defaults to now. Event time determines
@@ -33,6 +34,9 @@ reads.
 - T3 subagents identify children. Provider threads and native task references
   link them to sessions. The report counts overlapping delegations and runs,
   including open ones. Work completed exactly at the start is excluded.
+  A null start skips interval counting and increments `unstarted_intervals`.
+  Malformed projection timestamps skip the affected interval or attempt
+  and increment `invalid_timestamps`. Independently timed usage still counts.
   Follow-up runs have ordinal greater than one. Repeat attempts have
   attempt ordinal greater than one and start in the window.
   Neither count identifies the reason, provider-internal retries or rework
