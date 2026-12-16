@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Measure local T3 child usage by event timestamp in [since, until)."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+import re
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dispatch
+
+PREFIX = "orchestration_v2_projection_"
+
+
+def utc(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError("offset required")
+    return dt.astimezone(timezone.utc)
+
+
+def trial_links(path):
+    trials = defaultdict(list)
+    if path:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for trial, child in db.execute("SELECT id,child_hash FROM child_links ORDER BY id"):
+                if isinstance(trial, str) and re.fullmatch("[0-9a-f]{32}", trial):
+                    trials[child].append(trial)
+    return trials
+
+
+def index(db, since, until):
+    parents = defaultdict(set)
+    roles = defaultdict(set)
+    owners = defaultdict(set)
+    counts = defaultdict(Counter)
+
+    def link(provider, ref, thread):
+        if isinstance(ref, str) and ref:
+            vendor = provider.split("_")[0]
+            if vendor in ("claudeAgent", "codex"):
+                owners[vendor, ref].add(thread)
+
+    def overlaps(start, end):
+        return utc(start) < until and (not end or utc(end) >= since)
+
+    for child, parent, start, end, origin, provider, ref, prompt in db.execute(f"""
+        SELECT child_thread_id,thread_id,started_at,completed_at,origin,provider,
+            CASE WHEN json_valid(payload_json)
+                 THEN json_extract(payload_json,'$.nativeTaskRef.nativeId') END,
+            CASE WHEN json_valid(payload_json)
+                 THEN substr(json_extract(payload_json,'$.prompt'),1,48) END
+        FROM {PREFIX}subagents WHERE child_thread_id IS NOT NULL"""):
+        parents[child].add(parent)
+        review = isinstance(prompt, str) and prompt.lower().startswith("act as the review sub-agent for ")
+        roles[child].add(review)
+        if overlaps(start, end):
+            counts[child]["review_delegations"] += int(review)
+            counts[child]["delegations"] += 1
+        if origin == "provider_native" and isinstance(ref, str):
+            link(provider, ref.split(":")[-1], child)
+
+    # Keep root owners too, so shared IDs never silently transfer parent usage.
+    for thread, provider, ref in db.execute(f"""
+        SELECT thread_id,provider,CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json,'$.nativeThreadRef.nativeId') END
+        FROM {PREFIX}provider_threads"""):
+        link(provider, ref, thread)
+
+    for thread, start, end, ordinal in db.execute(f"""
+        SELECT thread_id,requested_at,completed_at,ordinal FROM {PREFIX}runs"""):
+        if thread in parents and overlaps(start, end):
+            counts[thread]["runs"] += 1
+            counts[thread]["followup_runs"] += int(ordinal > 1)
+
+    for thread, stamp in db.execute(f"""
+        SELECT thread_id,CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json,'$.startedAt') END
+        FROM {PREFIX}run_attempts WHERE attempt_ordinal > 1"""):
+        if thread in parents and stamp and since <= utc(stamp) < until:
+            counts[thread]["repeat_attempts"] += 1
+    return parents, owners, counts, roles
+
+
+def tokens(vendor, row):
+    claude = vendor == "claudeAgent"
+    if claude:
+        msg = row.get("message") or {}
+        if row.get("type") != "assistant" or not msg.get("usage"):
+            return
+        usage = msg["usage"]
+        key = msg["id"]
+        if not isinstance(key, str) or not key:
+            raise ValueError
+        reads = usage["cache_read_input_tokens"]
+        writes = usage["cache_creation_input_tokens"]
+    else:
+        payload = row.get("payload") or {}
+        if payload.get("type") != "token_count" or not payload.get("info"):
+            return
+        info = payload["info"]
+        key = info["total_token_usage"]["total_tokens"]
+        if type(key) is not int or key <= 0:
+            raise ValueError
+        usage = info["last_token_usage"]
+        reads = usage["cached_input_tokens"]
+        writes = 0
+
+    inputs, outputs = usage["input_tokens"], usage["output_tokens"]
+    if any(type(n) is not int or n < 0 for n in (inputs, outputs, reads, writes)):
+        raise ValueError
+    context = inputs + reads + writes if claude else inputs
+    if context < reads:
+        raise ValueError
+    return utc(row["timestamp"]), key, Counter(
+        events=1, context=context, uncached=context-reads-writes, cache_read=reads,
+        known_cache_write=writes, events_without_write_metric=int(not claude),
+        output=outputs, total=context+outputs)
+
+
+def measure(paths, vendor, since, until, diagnostics):
+    # Include pre-window records in deduplication, including mirrored archives.
+    first = {}
+    for path in sorted(paths):
+        try:
+            with path.open("rb") as stream:
+                for line in stream:
+                    if b'"usage"' not in line and b'"token_count"' not in line:
+                        continue
+                    try:
+                        event = tokens(vendor, json.loads(line))
+                        if event:
+                            stamp, key, values = event
+                            if key not in first or stamp < first[key][0]:
+                                first[key] = stamp, values
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        diagnostics["invalid_records"] += 1
+        except OSError:
+            diagnostics["unreadable_files"] += 1
+    result = Counter()
+    for stamp, values in first.values():
+        if since <= stamp < until:
+            result.update(values)
+    return result
+
+
+def report(home, since, until, details, shadow_db):
+    trials = trial_links(shadow_db)
+    path = home / ".t3/userdata/statev2.sqlite"
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        parents, owners, counts, roles = index(db, since, until)
+
+    files = defaultdict(list)
+    for folder in (".claude/projects", ".codex/sessions", ".codex/archived_sessions"):
+        for path in (home / folder).rglob("*.jsonl"):
+            if folder == ".claude/projects":
+                ref = "claudeAgent", path.stem.removeprefix("agent-")
+            else:
+                ref = "codex", path.stem[-36:]
+            if ref in owners:
+                files[ref].append(path)
+
+    diagnostics = Counter()
+    usage = defaultdict(Counter)
+    ambiguous = Counter()
+    linked = defaultdict(set)
+    for ref, threads in owners.items():
+        children = threads.intersection(parents.keys())
+        if not children:
+            continue
+        for child in children:
+            linked[child].add(ref)
+        values = measure(files.get(ref, []), ref[0], since, until, diagnostics)
+        if not values:
+            continue
+        if len(threads) > 1:
+            ambiguous.update(values)
+            diagnostics["ambiguous_sessions_with_usage"] += 1
+        else:
+            usage[next(iter(children))].update(values)
+
+    totals = Counter()
+    review_usage = Counter()
+    review_children = 0
+    activity = Counter()
+    rows = []
+    active = counts.keys() | usage.keys()
+    for child in sorted(active):
+        totals.update(usage[child])
+        activity.update(counts[child])
+        review_only = roles[child] == {True}
+        if review_only:
+            review_children += 1
+            review_usage.update(usage[child])
+        if details:
+            ident = dispatch._id(child)
+            rows.append(dict(child=ident, review_only=review_only,
+                             parents=sorted(map(dispatch._id, parents[child])),
+                             trials=trials.get(ident, []) if shadow_db else None,
+                             sessions=len(linked[child]),
+                             missing_files=sum(ref not in files for ref in linked[child]),
+                             shared_sessions=sum(len(owners[ref]) > 1 for ref in linked[child]),
+                             usage=usage[child] or None,
+                             runs=counts[child]["runs"], delegations=counts[child]["delegations"],
+                             followup_runs=counts[child]["followup_runs"],
+                             repeat_attempts=counts[child]["repeat_attempts"]))
+    result = dict(since=since.isoformat(), until=until.isoformat(), children=len(active),
+                  measured_children=sum(bool(v) for v in usage.values()),
+                  delegations=activity["delegations"], runs=activity["runs"],
+                  followup_runs=activity["followup_runs"], repeat_attempts=activity["repeat_attempts"],
+                  review_delegations=activity["review_delegations"], review_children=review_children,
+                  review_usage=review_usage or None, review_rounds=None,
+                  usage=totals or None, unattributed_shared=ambiguous or None,
+                  diagnostics=diagnostics)
+    if details:
+        result["details"] = rows
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--since", type=utc, required=True)
+    parser.add_argument("--until", type=utc, default=datetime.now(timezone.utc))
+    parser.add_argument("--details", action="store_true")
+    parser.add_argument("--shadow-db", type=Path, help="join child_links in --details")
+    args = parser.parse_args()
+    if args.shadow_db and not args.details:
+        parser.error("--shadow-db requires --details")
+    if args.until <= args.since:
+        parser.error("--until must follow --since")
+    print(json.dumps(report(Path.home(), args.since, args.until, args.details, args.shadow_db), sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (sqlite3.Error, ValueError, OSError):
+        sys.exit("Unable to read local T3 projections. Check schema, paths and timestamps.")
