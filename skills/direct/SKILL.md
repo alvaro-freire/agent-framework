@@ -29,15 +29,16 @@ hook flags that phrase and yes/no permission questions on Do-tier work.
 Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
 `limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context. Pick each PM's model yourself.
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
-Subscription headroom: run `~/.claude/bin/claude-inflight` before starting a Claude PM; stagger PM starts.
-A child killed by a usage limit is re-dispatched without asking (model-routing § Rules, Rate limits).
+Local concurrency only: run `~/.claude/bin/claude-inflight` before starting a Claude PM; stagger PM starts.
+Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
 Effort: every Claude agent runs at medium. High only for hard debugging, security review or design, and the
 brief then has a line `Effort: high because <reason>`; the `effort-guard` hook denies high without it.
 `delegate_task` always gets `target.options` `effort: medium` (unset inherits the parent's or the model
 default, and the hook denies it). Never put the keyword that maximises reasoning in a brief: it raises effort.
-A provider at its limit is never waited out: switch at once to the next model in the routing table
-(model-routing § Rules, Effort and Provider at its limit); the PM adds the switch to the inbox's "Limits hit" section.
-Wait on all in-flight PMs with one `t3_background_wait` (list of ids), or have them write to a report file.
+Persist blocked work and its wake condition. Never spend another member's allowance or silently enable paid API fallback.
+Follow the delegation host's returned wait instruction. Top-level T3 alone registers `watch_pull_request`
+for outstanding checks or review, then ends its turn. On wake, verify the remote head and changed check
+or review before acting. Ignore duplicate notifications and discard stale verdicts.
 A `[merge-watch]` message is a normal wake: read its inbox line, then act on its `after`; ignore it if already handled.
 Never reply "Waiting." to a notification that changes nothing; end the turn silently.
 When a choice turns out wrong (model, chunk size, brief), correct it and save the lesson to memory.
@@ -50,7 +51,8 @@ that line as direct work). Put these lines in it:
 
 - Goal, scope, context (handoff, issues), done predicate, what the PM must not do, where its report goes.
 - Workers are the PM's: `implementer` for one well-defined unit of work with a full brief, `reviewer` for every
-  `review-panel` reviewer, `scout` for live checks and greps (gh/CI state, a kubectl get, a log tail). With
+  `review-panel` reviewer, `scout` for independent read-only discovery. Use one permitted tool call for a
+  simple status lookup. Return the first useful diagnostic and a log path, truncating noise only. With
   `Agent` use the pinned `subagent_type` and no `model` (it overrides the pinned one); through `delegate_task`
   start the brief with "Act as the `<type>` agent in `~/.claude/agents/<type>.md`".
 - Pick worker models by the work, not by price: well-defined, mechanical work on the normal tier; ill-defined
@@ -63,6 +65,9 @@ that line as direct work). Put these lines in it:
   fired in one line (for example `RISKY: (b) hooks/`): one reviewer on SMALL, two on RISKY. Reviewer 1 (or the single reviewer) is never
   the author's vendor; the adversarial reviewer 2 may be, with a fresh context. Docs, skill text and schemas with no runtime enforcement are SMALL. Routing is in `review-panel` and `docs/model-routing.md`. A new
   commit voids the verdicts. After two fix rounds, stop and escalate. The PM merges when the tiers allow.
+- For pending checks/reviews return the PR URL, exact head, pending checks, evidence paths and next action
+  to the top-level T3 thread and exit. Delegated workers never watch or poll. Outside T3 use the host's
+  prescribed background wait. Preserve the exit code and report only new failures on resume.
 - A merge that needs the person: write the ask with `~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <director thread id>`
   (the director's `$T3CODE_THREAD_ID`, which you put in this brief; the PM's own thread is recorded by default),
   then finish; do not wait or poll. The same line goes in every worker brief.

@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Read one JSON request from stdin. Observer mode always returns silently."""
+import json
+from pathlib import Path
+import sys
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) == 2 else ""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import dispatch
+        with dispatch.open_db() as db:
+            if mode == "observer":
+                dispatch.observer(db, json.load(sys.stdin))
+                return 0
+            if mode == "summary":
+                response = dispatch.summary(db)
+            else:
+                handler = {"decide": dispatch.decide, "capacity": dispatch.capacity,
+                           "outcome": dispatch.outcome}[mode]
+                response = handler(db, json.load(sys.stdin))
+            print(json.dumps(response))
+        return 0
+    except Exception:
+        if mode == "observer":
+            return 0
+        print("agent-dispatch: invalid request or unavailable private database", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

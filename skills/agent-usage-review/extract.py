@@ -7,12 +7,14 @@ KEY METRICS block. Reads ~/.claude/projects/**/*.jsonl; prints no raw transcript
 The prompt regexes match English and Spanish phrasings; adapt them to yours.
 """
 import json, os, sys, time, glob, collections, re
+from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import filters
 
 ROOT = os.path.expanduser('~/.claude/projects')
 OUT = sys.argv[1]
-cut = time.time() - 14*86400
+end = time.time()
+cut = end - 14*86400
 
 sessions = []
 prompts_out = open(os.path.join(OUT, 'prompts.txt'), 'w')
@@ -35,8 +37,16 @@ def text_of(content):
             out.append(c.get('text', ''))
     return '\n'.join(out)
 
-files = [f for f in glob.glob(ROOT + '/**/*.jsonl', recursive=True) if os.path.getmtime(f) > cut]
-for f in files:
+seen_files = set()
+for f in glob.iglob(ROOT + '/**/*.jsonl', recursive=True):
+    try:
+        stat = os.stat(f)
+    except OSError:
+        continue
+    identity = (stat.st_dev, stat.st_ino)
+    if identity in seen_files:
+        continue
+    seen_files.add(identity)
     is_sub = '/subagents/' in f
     proj = re.sub(r'^-(Users|home)-[^-]+-', '', f[len(ROOT)+1:].split('/')[0])
     s = dict(file=f, proj=proj, sub=is_sub, prompts=0, interrupts=0, rejects=0, compacts=0,
@@ -45,17 +55,34 @@ for f in files:
              entrypoint=None, prompt_chars=0)
     seen_msg = set()
     file_prompts = []
+    child = None
     try:
         for line in open(f):
             try:
                 d = json.loads(line)
             except Exception:
                 continue
+            if not isinstance(d, dict):
+                continue
             t = d.get('type')
             ts = d.get('timestamp')
-            if ts:
-                s['first'] = s['first'] or ts
-                s['last'] = ts
+            try:
+                instant = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+                if instant.tzinfo is None or instant.timestamp() >= end:
+                    continue
+            except (TypeError, ValueError, AttributeError, OverflowError, OSError):
+                continue
+            # A delegated session may start before the reporting window.
+            if t == 'user' and child is None and not d.get('isMeta') and not d.get('isCompactSummary'):
+                content = (d.get('message') or {}).get('content')
+                if isinstance(content, (str, list)):
+                    text = text_of(content)
+                    if text.strip() and not text.startswith(('<', '[Request interrupted')):
+                        child = filters.child_session(d, text)
+            if instant.timestamp() < cut:
+                continue
+            s['first'] = s['first'] or ts
+            s['last'] = ts
             if d.get('entrypoint'):
                 s['entrypoint'] = d['entrypoint']
             if t == 'ai-title':
@@ -103,7 +130,7 @@ for f in files:
                 mid = m.get('id')
                 model = m.get('model', '?')
                 u = m.get('usage') or {}
-                if mid not in seen_msg:
+                if not mid or mid not in seen_msg:
                     seen_msg.add(mid)
                     s['models'][model] += 1
                     for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
@@ -134,8 +161,9 @@ for f in files:
                                 bash_first[k] += 1
     except Exception as e:
         print('ERR', f, e)
-    first = file_prompts[0] if file_prompts else None
-    child = bool(first) and filters.child_session(first[1], first[2])
+    if not s["first"]:
+        continue
+    child = bool(child)
     s['child'] = child
     for ts, d, txt in file_prompts:
         rule = filters.drop_rule(d, txt, child)
