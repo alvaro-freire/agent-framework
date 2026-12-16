@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from test_merge_watch import ASK, Base, FALLBACK, PR, THREAD, ask_line
+from test_merge_watch import ASK, Base, FALLBACK, PR, PR2, THREAD, ask_line
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks" / "auto-merge-ask.py"
 URL = "https://github.com/Innogando/k8s-infra/pull/1181"
@@ -49,6 +49,15 @@ class AutoMergeAskTests(Base):
     def test_successful_chain(self):
         self.assertEqual(self.hook("gh pr create --title 'check || text' && gh pr view"), "")
         self.assertIn("pr=" + URL, self.read_inbox())
+
+    def test_multiline_chain_after_independent_statements(self):
+        for command in ("cd app && gh pr create &&\n gh pr view",
+                        "set -eu\ncd app || exit 1\ngh pr create --body-file note.md &&\n gh pr view",
+                        "git status || true; gh pr create --body-file - <<EOF\nbody\nEOF"):
+            with self.subTest(command=command):
+                self.assertEqual(self.hook(command), "")
+                self.assertIn("pr=" + URL, self.read_inbox())
+                Path(self.inbox_file()).unlink()
 
     def test_internal_skipped(self):
         config = Path(self.tmp) / ".claude" / "agent-framework.local.json"
@@ -120,15 +129,22 @@ class AutoMergeAskTests(Base):
 
     def check_renewal(self, age):
         name = (datetime.date.today() - datetime.timedelta(days=age)).isoformat()
-        original = ask_line(pr=URL, days=age)
-        self.write_inbox(original + "\n", name)
+        neighbors = ""
+        if age == 365:
+            neighbors = (ask_line(pr=PR, state="merged", days=age) + " woke=pending\n"
+                         + ask_line(pr=PR2, days=age) + "\n")
+        original = ask_line(pr=URL, days=age) + "\n" + neighbors
+        self.write_inbox(original, name)
         self.hook()
-        self.assertEqual(self.read_inbox(name), original + "\n")
+        self.assertEqual(self.read_inbox(name), original)
         self.manual()
         self.set_pr(URL)
         self.run_watch()
-        self.assertIn("state=merged", self.read_inbox(name))
-        self.assertIn("verify sync", self.calls("sent.log")[0])
+        self.assertIn("state=merged", self.read_inbox(name).splitlines()[0])
+        self.assertEqual(Path(self.inbox_file(name)).read_bytes().split(b"\n", 1)[1], neighbors.encode())
+        sent = self.calls("sent.log")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("verify sync", sent[0])
 
     def test_manual_refinement_before_expiry_tick(self):
         self.check_renewal(15)

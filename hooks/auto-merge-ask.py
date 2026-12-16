@@ -16,16 +16,19 @@ def created_pr(guard, command):
     commands = [c for c in parser.walk(command) if not c.depth and not c.captured]
     if not commands:
         return False
-    # Overall success covers a simple && chain. An OR may have skipped the
-    # create entirely. After independent statements only trust the last status.
-    text, _ = parser.cut_heredocs(command)
-    tokens = parser.lex(text.strip())
-    ops = [t[1] for t in tokens if t[0] == "op"]
-    if "||" in ops or "&" in ops:
+    # Success covers the final && chain, including continuation newlines.
+    # An OR in that chain may have skipped create. Earlier statements are
+    # independent. Skip ambiguous control flow and expanded shell wrappers.
+    text, bodies = parser.cut_heredocs(command)
+    segments = parser._raw_segments(parser.lex(text), bodies)
+    if len(segments) != len(commands) or segments[-1][2] not in (None, ";"):
         return False
-    if any(op != "&&" for op in ops) or any(t[0] == "nl" for t in tokens):
-        commands = commands[-1:]
-    for cmd in commands:
+    start = len(segments) - 1
+    while start and segments[start - 1][2] == "&&":
+        start -= 1
+    if start and segments[start - 1][2] != ";":
+        return False
+    for cmd in commands[start:]:
         if cmd.name != "gh" or cmd.stdout_to() or cmd.pipe_next:
             continue
         args, _ = guard["gh_args"](cmd.argv)
