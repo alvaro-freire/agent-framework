@@ -136,7 +136,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
     import shellparse
-except Exception:  # the coarse checks below still run
+except Exception:  # main() then denies with MISSING_PARSER; coarse checks alone are not enough
     shellparse = None
 try:
     import pysafe as _pysafe
@@ -4281,13 +4281,14 @@ def sets_xtrace(c):
 def evaluate(command, cfg, cwd=None, tainted_files=None):
     global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
     _EVAL_COMMAND = command
-    _OUTER_LINE_OK = outer_line_ok(command)
+    _OUTER_LINE_OK = None  # set after the parse (outer_line_ok scans the whole input)
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
     it deletes or overwrites with something else are dropped from it."""
-    cmds = shellparse.all_commands(command)
+    cmds = shellparse.all_commands(command)  # first: raises TooLarge before any full-input scan
+    _OUTER_LINE_OK = outer_line_ok(command)
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
     line = {"ro_wrapper": any(re.search(r"(^|[/\s;&|(])" + re.escape(w) + r"\b", command)
@@ -4593,6 +4594,18 @@ def decide(data, cfg, findings):
     return "prod-guard: " + reason + ". " + hint
 
 
+MISSING_PARSER = ("prod-guard: hooks/lib/shellparse.py failed to import, so commands cannot be checked and "
+                  "every shell call is denied. Reinstall the hooks (./install.sh) so hooks/lib sits next to "
+                  "this file, then retry.")
+DISAGREE = ("prod-guard: scanner/parser disagreement: the line scanner and the parser read a comment, "
+            "quotes or a backslash-newline in this command differently, so a later line could be hidden. "
+            "Remove the `#` comment or the trailing backslash next to it (or put the command on one line) "
+            "and retry.")
+TOO_LARGE = ("prod-guard: this command is {}, so it cannot be checked inside the hook timeout. "
+             "Split it into smaller commands or write the long part to a file first, then retry.")
+RARE = ("prod-guard: this command uses a rare shell construct that bash 3.2, bash 5 and zsh read "
+        "differently ({}), so a hidden command cannot be ruled out. Rewrite it without that construct "
+        "(or put the logic in a script file) and retry.")
 UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
                "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
                "program; put code in a file or a quoted heredoc) and run the pieces separately.")
@@ -4642,6 +4655,13 @@ def main():
     if command is None:
         return
     session = data.get("session_id")
+    if shellparse is not None:
+        try:
+            shellparse.too_large(command)  # before any scan of the input
+        except shellparse.TooLarge as exc:
+            record(data, {"would": "n/a", "kind": "error", "reason": repr(exc)[:200], "command": what(data)})
+            deny(TOO_LARGE.format(str(exc)))
+            return
     try:
         if shellparse is None:
             raise RuntimeError("shellparse unavailable")
@@ -4652,16 +4672,27 @@ def main():
             save_tainted(session, tainted)
     except Exception as exc:
         record(data, {"would": "n/a", "kind": "error", "reason": repr(exc)[:200], "command": what(data)})
-        findings = coarse(command)  # names the matched pattern when there is one
-        if shellparse is not None:
-            # Fail closed: a command whose quoting cannot be resolved (or any
-            # parser crash) must not fall through to the coarse floor alone.
-            try:
-                msg = decide(data, cfg, findings)
-            except Exception:
-                msg = None
-            deny(msg or UNPARSEABLE)
+        if type(exc).__name__ == "TooLarge":  # no coarse rescan of an input too large to read in time
+            deny(TOO_LARGE.format(str(exc)))
             return
+        findings = coarse(command)  # names the matched pattern when there is one
+        # Fail closed: a command whose quoting cannot be resolved, any parser
+        # crash, or a parser that failed to import must not fall through to
+        # the coarse floor alone.
+        try:
+            msg = decide(data, cfg, findings)
+        except Exception:
+            msg = None
+        if shellparse is None:
+            fallback = MISSING_PARSER
+        elif type(exc).__name__ == "RareConstruct":
+            fallback = RARE.format(str(exc).split(": ", 1)[-1])
+        elif type(exc).__name__ == "ParseDisagreement":
+            fallback = DISAGREE
+        else:
+            fallback = UNPARSEABLE
+        deny(msg or fallback)
+        return
     try:
         msg = decide(data, cfg, findings)
     except Exception:
