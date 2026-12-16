@@ -28,9 +28,10 @@ included, applies this directly. Pick the first tier that matches:
   Spending the task needs, up to about <daily-cap>/day across all agents: before
   spending, run `spend-check.py <usd> --record "<what>"` (exit 0 = go, anything
   else = Ask tier); never edit the spend files by hand. Spend means real money only
-  (paid API or gateway runs, purchases, billable cloud): agent work on a subscription
+  (paid API or LiteLLM/gateway runs, purchases, billable cloud): agent work on a subscription
   (PMs, implementers, reviewers on subscription seats) is not spend, never goes
-  through `spend-check.py` and is never deferred because the cap is reached.
+  through `spend-check.py` and is never deferred because the cap is reached. A paid
+  call such an agent makes is still spend.
   Rolling back your own change. The `action-log` hook
   records these in `~/.claude/agent-actions.jsonl`.
 - **Do**: everything else that's reversible. Read anything (prod read-only
