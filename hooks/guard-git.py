@@ -61,8 +61,12 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
     import shellparse
-except Exception:  # never let a missing helper disable the Never-tier checks
+except Exception:  # evaluate() then denies: a missing helper must not disable the checks
     shellparse = None
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
 
 GIT = shutil.which("git") or "git"
 PROTECTED = {"main", "master", "develop"}
@@ -269,6 +273,39 @@ COPROC_MSG = (
 )
 
 
+PARSE_ERROR_MSG = (
+    "guard-git: can't parse this command line (unterminated or unsupported quoting), "
+    "so it cannot tell whether it runs git or gh. Rewrite the quoting (plain quotes, "
+    "no `$'\\u…'`, no quote inside `${…}` in double quotes) and retry."
+)
+
+
+DISAGREE_MSG = (
+    "guard-git: scanner/parser disagreement: the line scanner and the parser read a comment, "
+    "quotes or a backslash-newline in this command differently, so a later line could be hidden. "
+    "Remove the `#` comment or the trailing backslash next to it (or put the command on one line) and retry."
+)
+
+
+TOO_LARGE_MSG = (
+    "guard-git: this command is {}, so it cannot be checked inside the hook timeout. "
+    "Split it into smaller commands or write the long part to a file first, then retry."
+)
+
+
+RARE_MSG = (
+    "guard-git: this command uses a rare shell construct that bash 3.2, bash 5 and zsh read "
+    "differently ({}), so a hidden command cannot be ruled out. Rewrite it without that "
+    "construct (or put the logic in a script file) and retry."
+)
+
+
+MISSING_PARSER_MSG = (
+    "guard-git: hooks/lib/shellparse.py failed to import, so commands cannot be checked. "
+    "Reinstall the hooks (./install.sh) so hooks/lib sits next to this file, then retry."
+)
+
+
 def evaluate(command, cwd):
     """The strongest verdict over every simple command: deny beats ask. A
     `coproc` word in any spelling denies before any parse (#77)."""
@@ -279,11 +316,19 @@ def evaluate(command, cwd):
     if hit:
         return hit
     if shellparse is None:
-        return None
+        return "deny", MISSING_PARSER_MSG
     try:
         cmds, unparsable = shellparse.all_commands_partial(command)
-    except ValueError:
-        return None
+    except Exception as exc:  # ParseError, or any parser crash: fail closed
+        # Fail closed on any line the parser cannot read, not only those that
+        # name git/gh: `"g""it" add -A` or `$x add -A` need no literal `git`.
+        if type(exc).__name__ == "TooLarge":
+            return "deny", TOO_LARGE_MSG.format(str(exc))
+        if type(exc).__name__ == "RareConstruct":
+            return "deny", RARE_MSG.format(str(exc).split(": ", 1)[-1])
+        if type(exc).__name__ == "ParseDisagreement":
+            return "deny", DISAGREE_MSG
+        return "deny", PARSE_ERROR_MSG
     verdicts = []
     if unparsable:
         # Fail closed for the piped-to-shell text alone: the commands parsed
@@ -434,6 +479,11 @@ def emit(decision, reason):
 
 
 def main():
+    try:
+        deadline.start("guard-git")
+    except Exception:  # no helper, or it failed: deny without the slow work (#81)
+        emit("deny", "guard-git: guard deadline unavailable; command denied to fail closed. Reinstall the agent-framework hooks.")
+        return
     try:
         data = json.load(sys.stdin)
         tool = str(data.get("tool_name") or "")

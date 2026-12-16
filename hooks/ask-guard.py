@@ -44,8 +44,15 @@ import fcntl
 import json
 import os
 import re
+import stat
 import sys
 import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
 
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
@@ -80,9 +87,27 @@ INBOX = os.path.join(CLAUDE, "inbox")
 
 # ------------------------------------------------------------------ config / log
 
+_ALL = None  # read once per run, before the deadline forks, so both sides agree
+
+
 def load_all():
+    global _ALL
+    if _ALL is None:
+        _ALL = _read_all()
+    return _ALL
+
+
+def _read_all():
     try:
-        with open(CONFIG) as f:
+        # O_NONBLOCK + regular files only: a FIFO here must not hang the hook
+        # before its deadline starts.
+        fd = os.open(CONFIG, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return {}
+    try:
+        with os.fdopen(fd) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return {}
             d = json.load(f)
             return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
@@ -495,12 +520,47 @@ def decide(data):
     return reason_for(verb, is_director(sid))
 
 
+DEADLINE_MSG = ("ask-guard: {what} while checking your last message. If it asks the person for "
+                "permission to do Do / Do and log work, do that work now and report the result; "
+                "otherwise end the turn again.")
+
+
+def deadline_policy():
+    """Whether a fallback blocks: settled before the deadline starts, from the
+    same config read as the normal path, so the fallback does no I/O (#81)."""
+    cfg = load_config(load_all())
+    try:
+        on = datetime.date.today() >= datetime.date.fromisoformat(str(cfg.get("enforce_from") or DEFAULT_ENFORCE_FROM))
+    except ValueError:  # an unreadable date keeps observing
+        on = False
+    return on and str(cfg.get("on_flag") or "block").lower() != "inbox"
+
+
+def deadline_block(block):
+    """Out of time (or no valid decision): block when enforcing, else only log."""
+    def payload(data, why="deadline"):
+        if not block or data.get("stop_hook_active"):
+            return None
+        return {"decision": "block", "reason": DEADLINE_MSG.format(what=deadline.WHY.get(why, deadline.WHY["deadline"]))}
+    return payload
+
+
 def main():
+    block = deadline_policy()
+    try:
+        deadline.start("ask-guard", OBSERVE_LOG, deadline_block(block))
+        no_deadline = False
+    except Exception:  # no helper, or it failed: block when enforcing, skip the slow work
+        no_deadline = True
     try:
         data = json.loads(sys.stdin.read())
         if not isinstance(data, dict):
             return
-        reason = decide(data)
+        if no_deadline:
+            reason = DEADLINE_MSG.format(what="guard deadline unavailable") if (
+                block and not data.get("stop_hook_active")) else None
+        else:
+            reason = decide(data)
     except Exception:
         return
     if reason:

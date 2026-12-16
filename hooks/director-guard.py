@@ -77,11 +77,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "li
 try:
     import shellparse
 except Exception:
-    shellparse = None  # every Bash call then counts as own work
+    shellparse = None  # on_tool then denies every shell command in a director session
 try:
     import pysafe
 except Exception:
     pysafe = None  # an interpreter is then never free
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
 
 HOME = os.path.expanduser("~")
 CLAUDE = os.path.join(HOME, ".claude")
@@ -348,8 +352,13 @@ def free_path(path):
     return bool(MEMORY_DIR.search(p) or SCRATCH_DIR.search(p))
 
 
-def free_path_word(word, cwd):
-    if word in ("/dev/null", "/dev/stdout", "/dev/stderr") or word.startswith("&") or re.fullmatch(r"\d+", word):
+def free_path_word(word, cwd, op=None):
+    """`op` is the redirection operator when `word` is its target. A number
+    (or `-`, `N-`) is a descriptor only after `>&` / `<&`; after `>`, `>>`,
+    `>|`, `&>` or `<` it is a file named by that number."""
+    if word in ("/dev/null", "/dev/stdout", "/dev/stderr") or word.startswith("&"):
+        return True
+    if op in (">&", "<&") and re.fullmatch(r"\d+-?|-", word):
         return True
     return free_path(shellparse.resolve(word, cwd))
 
@@ -442,7 +451,7 @@ def free_command(c, cwd, moved=False):
     for op, _fd, t in c.redirects:
         if op in ("<<", "<<-", "<<<"):
             continue
-        if not free_path_word(t, cwd):
+        if not free_path_word(t, cwd, op):
             return False  # writes or reads a non-free file
     if not c.argv:
         return True
@@ -480,7 +489,7 @@ def free_bash(command, cwd=None):
     cwd = cwd or "/"
     try:
         cmds = shellparse.all_commands(command)
-    except ValueError:
+    except Exception:  # unparsable or a parser crash: not free
         return False
     moved = False  # a cd or an assignment earlier in the line
     for c in cmds:
@@ -591,7 +600,7 @@ def direct_work(tool, inp, cwd=None):
     elif isinstance(cmd, str) and shellparse is not None:
         try:
             cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
-        except ValueError:
+        except Exception:
             cmds = []
         for c in cmds:
             if not c.argv:
@@ -714,6 +723,12 @@ def on_post(data, cfg):
             save_state(sid, st)
 
 
+MISSING_PARSER_MSG = (
+    "director-guard: hooks/lib/shellparse.py failed to import, so shell commands cannot be "
+    "classified. Reinstall the hooks (./install.sh) so hooks/lib sits next to this file, then retry."
+)
+
+
 def on_tool(data, cfg):
     sid = data.get("session_id")
     tool = data.get("tool_name") or ""
@@ -725,6 +740,8 @@ def on_tool(data, cfg):
         return None
     if not os.path.exists(marker_path(sid)):
         return None
+    if shellparse is None and isinstance(inp, dict) and isinstance(inp.get("command"), str):
+        return MISSING_PARSER_MSG  # a command cannot be classified without the parser
     try:
         log_direct_work(data, cfg, tool, inp)
     except Exception:  # observe only: never affects the call
@@ -761,26 +778,55 @@ def count_own(data, cfg, st, sid, tool, inp, enforced):
     return None
 
 
+def deadline_deny(data, why="deadline"):
+    """Out of time: deny a PreToolUse call, or a call whose event is unknown
+    (stdin never arrived); other events only log."""
+    if data.get("hook_event_name") not in (None, "PreToolUse"):
+        return None
+    return deadline.deny_pretooluse("director-guard")(data, why)
+
+
+NO_DEADLINE = "director-guard: guard deadline unavailable; command denied to fail closed. Reinstall the agent-framework hooks."
+
+
+def run(data):
+    """The deny reason for one hook call, or None."""
+    if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):
+        return None
+    cfg = load_config()
+    if cfg.get("enabled") is False:
+        return None
+    event = data.get("hook_event_name")
+    if event == "UserPromptSubmit":
+        on_prompt(data, cfg)
+        return None
+    if event == "PostToolUse":
+        on_post(data, cfg)
+        return None
+    if event != "PreToolUse":
+        return None
+    return on_tool(data, cfg)
+
+
 def main():
+    # Only PreToolUse runs under the deadline: the other events are state-only
+    # bookkeeping (the /direct marker), which a kill would lose.
+    try:
+        deadline.start("director-guard", OBSERVE_LOG, deadline_deny, events={"PreToolUse"})
+        no_deadline = False
+    except Exception:  # no helper, or it failed: a PreToolUse call is denied
+        no_deadline = True
     try:
         data = json.load(sys.stdin)
-        if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):
-            return
-        cfg = load_config()
-        if cfg.get("enabled") is False:
-            return
-        event = data.get("hook_event_name")
-        if event == "UserPromptSubmit":
-            on_prompt(data, cfg)
-            return
-        if event == "PostToolUse":
-            on_post(data, cfg)
-            return
-        if event != "PreToolUse":
-            return
-        reason = on_tool(data, cfg)
     except Exception:
-        return
+        data = None
+    if no_deadline and (not isinstance(data, dict) or data.get("hook_event_name") in (None, "PreToolUse")):
+        reason = NO_DEADLINE
+    else:
+        try:
+            reason = run(data)
+        except Exception:
+            return
     if reason:
         sys.stdout.write(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",

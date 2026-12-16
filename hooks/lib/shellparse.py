@@ -19,6 +19,8 @@ This is a floor for hooks, not a shell: it never runs anything, and callers
 must treat what it can't follow (an unknown `$VAR`, a script file) as unknown.
 """
 
+import bisect
+import functools
 import os
 import re
 
@@ -312,16 +314,94 @@ class ParseError(ValueError):
     pass
 
 
-class Word:
-    __slots__ = ("value", "subs", "quoted")
+def _fail_closed(fn):
+    """Entry points never raise anything but ParseError: a RecursionError (deep
+    `${` nesting) or any other crash is a line the parser cannot read, and the
+    guards fail closed on it."""
 
-    def __init__(self, value, subs, quoted):
+    @functools.wraps(fn)
+    @_budgeted
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ParseError:
+            raise
+        except RecursionError:
+            raise ParseError("nested too deep")
+        except Exception as exc:
+            raise ParseError("parser failed: %r" % (exc,))
+
+    return wrapped
+
+
+# Characters `_arith_end` may scan in one whole parse. The outermost
+# `_budgeted` call (an entry point such as all_commands, walk or cut_heredocs,
+# or a direct lex / `_in_quotes` call) sets `_BUDGET`; every nested walk, lex,
+# `_in_quotes` and `_lex_spans` call shares it, so the total is bounded.
+_ARITH_BUDGET = 1_000_000
+_BUDGET = None
+
+
+def _budgeted(fn):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        global _BUDGET
+        if _BUDGET is not None:
+            return fn(*args, **kwargs)
+        _BUDGET = [_ARITH_BUDGET]
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _BUDGET = None
+
+    return wrapped
+
+
+class Word:
+    __slots__ = ("value", "subs", "quoted", "lead_eq", "assign_eq")
+
+    def __init__(self, value, subs, quoted, lead_eq=False, assign_eq=False):
         self.value = value  # quotes removed; $(…) kept as text
         self.subs = subs    # inner command strings of $(…), `…`, <(…)
         self.quoted = quoted
+        self.lead_eq = lead_eq  # starts with an unquoted `=` (zsh EQUALS, #71)
+        self.assign_eq = assign_eq  # `name==…` written with an unquoted `==`
 
     def __repr__(self):
         return "Word(%r)" % self.value
+
+
+class _EqWord(str):
+    """A word that began with an unquoted `=`. If it ends up as the command
+    word, zsh (EQUALS on by default) runs the command whose name follows the
+    `=`, so `_unwrap` strips the `=` there. Anywhere else it is a plain str."""
+
+
+class _Sub(str):
+    """The text of a `$(…)`, backtick or `<(…)` substitution, with `off`, its
+    start in the text the lexer read. Anywhere else it is a plain str."""
+
+    __slots__ = ("off",)
+
+    def __new__(cls, text, off):
+        obj = str.__new__(cls, text)
+        obj.off = off
+        return obj
+
+
+def _shift(subs, d):
+    return [_Sub(x, getattr(x, "off", 0) + d) for x in subs]
+
+
+# When a list, the lexer records here the comments, single-quoted strings and
+# heredoc operators it reads, as (kind, start, end) in the text it was given
+# (`_lex_spans`).
+_TRACE = None
+
+
+def _trace(kind, a, b):
+    if _TRACE is not None:
+        _TRACE.append((kind, a, b))
 
 
 class Simple:
@@ -387,6 +467,123 @@ class Simple:
 # ---------------------------------------------------------------- lexer
 
 
+_ANSI_SIMPLE = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+                "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _ansic(s, i):
+    """`$'…'` with s[i] the opening quote. Returns (decoded text, index past the
+    closing quote). Backslash escapes are modelled; one the parser cannot
+    decode (\\c, \\u, \\U) fails closed."""
+    n, buf, cut, start = len(s), [], False, i
+    i += 1
+    while i < n:
+        c = s[i]
+        if c == "'":
+            _trace("'", start, i + 1)
+            return "".join(buf), i + 1
+        if c != "\\":
+            if not cut:
+                buf.append(c)
+            i += 1
+            continue
+        d = s[i + 1 : i + 2]
+        if d in _ANSI_SIMPLE and d:
+            if not cut:
+                buf.append(_ANSI_SIMPLE[d])
+            i += 2
+        elif d == "x":
+            m = re.match(r"[0-9A-Fa-f]{1,2}", s[i + 2 :])
+            if not m:
+                raise ParseError("bad \\x escape in $'…'")
+            code = int(m.group(0), 16)
+            cut = cut or code == 0  # bash ends the string at a NUL
+            if not cut:
+                buf.append(chr(code))
+            i += 2 + len(m.group(0))
+        elif d and d in "01234567":
+            m = re.match(r"[0-7]{1,3}", s[i + 1 :])
+            code = int(m.group(0), 8) & 0xFF
+            cut = cut or code == 0
+            if not cut:
+                buf.append(chr(code))
+            i += 1 + len(m.group(0))
+        else:
+            raise ParseError("unsupported escape in $'…'")
+    raise ParseError("unterminated $'")
+
+
+def _find_backtick(s, i):
+    """Index of the backtick closing the one opened just before s[i]."""
+    n = len(s)
+    while i < n:
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == "`":
+            return i
+        i += 1
+    raise ParseError("unterminated backtick")
+
+
+def _match_brace(s, i, in_dq=False, subs=None):
+    """Index just past the `}` closing the `${` whose `{` is s[i-1]. Quotes and
+    nested `${`/`$(` inside are skipped. Inside double quotes bash's treatment of
+    a quote in the word differs by version, so any quote there fails closed.
+    Command substitutions in the word (`${x:-$(cmd)}`) run, so when `subs` is a
+    list their inner commands are appended to it."""
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "}":
+            return i + 1
+        if c in "'\"`":
+            if in_dq:
+                raise ParseError("quote inside ${…} in double quotes")
+            if c == "'":
+                j = s.find("'", i + 1)
+                if j < 0:
+                    raise ParseError("unterminated quote")
+                _trace("'", i, j + 1)
+                i = j + 1
+            elif c == '"':
+                j = _skip_dquote(s, i + 1)
+                if subs is not None:  # `${x:-"$(cmd)"}`: the substitution runs
+                    subs.extend(_shift(_dquote_subs(s[i + 1 : j - 1]), i + 1))
+                i = j
+            else:
+                j = _find_backtick(s, i + 1)
+                if subs is not None:
+                    subs.append(_Sub(s[i + 1 : j], i + 1))
+                i = j + 1
+            continue
+        if c in "<>" and s[i + 1 : i + 2] == "(" and not in_dq:  # process substitution
+            j = _match_paren(s, i + 2)
+            if subs is not None:
+                subs.append(_Sub(s[i + 2 : j - 1], i + 2))
+            i = j
+            continue
+        if c == "$":
+            nxt = s[i + 1 : i + 2]
+            if nxt == "{":
+                i = _match_brace(s, i + 2, in_dq, subs)
+                continue
+            if nxt == "(":
+                j = _match_paren(s, i + 2)
+                if subs is not None and not (s[i + 2 : i + 3] == "(" and _arith_end(s, i + 1)):
+                    subs.append(_Sub(s[i + 2 : j - 1], i + 2))
+                i = j
+                continue
+            if nxt == "'" and not in_dq:
+                i = _ansic(s, i + 1)[1]
+                continue
+        i += 1
+    raise ParseError("unterminated ${")
+
+
 def _match_paren(s, i):
     """Index just past the `)` closing the `(` at s[i-1]. Quote-aware."""
     depth, n = 1, len(s)
@@ -404,6 +601,12 @@ def _match_paren(s, i):
         if c == '"':
             i = _skip_dquote(s, i + 1)
             continue
+        if c == "$" and s[i + 1 : i + 2] == "'":
+            i = _ansic(s, i + 1)[1]
+            continue
+        if c == "$" and s[i + 1 : i + 2] == "{":
+            i = _match_brace(s, i + 2)
+            continue
         if c == "(":
             depth += 1
         elif c == ")":
@@ -412,6 +615,42 @@ def _match_paren(s, i):
                 return i + 1
         i += 1
     raise ParseError("unterminated $(")
+
+
+_ARITH_TOKEN_START = " \t\r\n+-*/%<>=!&|^~?:,;()"
+
+
+def _arith_end(s, i):
+    """For `((` at s[i]: the index just past its closing `))` when it is
+    arithmetic, else None. bash (parse_arith_cmd) and zsh read `((` as
+    arithmetic only when the `)` matching the second `(` is followed at once by
+    `)`; otherwise `(( cmd ) )` is two nested subshells and `$((cmd) )` is
+    `$( (cmd) )`, and the command runs. The scan is charged to the parse's
+    shared budget, which bounds the rescans of deeply nested `((((…`.
+
+    A span read as arithmetic fails closed (ParseDisagreement) when it holds
+    - a `#` that starts a token: bash 3.2 and zsh may read `$(( #x))` as
+      `$( ( #x))`, a subshell whose comment runs to the end of the line, and
+      then run the line after a `<<E` this parser cut as a heredoc;
+    - a quote or a backslash: zsh finds the closing `))` without regard to
+      quotes, so `((cmd; echo ')'))` runs cmd there."""
+    k = _match_paren(s, i + 2)
+    budget = _BUDGET if _BUDGET is not None else [_ARITH_BUDGET]
+    budget[0] -= k - i
+    if budget[0] < 0:
+        raise ParseError("parentheses nested too deep to read")
+    if s[k : k + 1] != ")":
+        return None
+    body = s[i + 2 : k - 1]
+    if "'" in body or '"' in body or "\\" in body:
+        raise ParseDisagreement("scanner/parser disagreement: a quote or backslash inside "
+                                "`((…))` (zsh ignores quotes when it looks for `))`)")
+    for m in re.finditer("#", body):
+        a = m.start()
+        if a == 0 or body[a - 1] in _ARITH_TOKEN_START:
+            raise ParseDisagreement("scanner/parser disagreement: a `#` starting a word inside "
+                                    "`((…))` (a comment for shells that read `( (…`)")
+    return k + 1
 
 
 def _skip_dquote(s, i):
@@ -425,6 +664,9 @@ def _skip_dquote(s, i):
             return i + 1
         if c == "$" and s[i + 1 : i + 2] == "(":
             i = _match_paren(s, i + 2)
+            continue
+        if c == "$" and s[i + 1 : i + 2] == "{":
+            i = _match_brace(s, i + 2, True)
             continue
         i += 1
     raise ParseError("unterminated quote")
@@ -441,8 +683,8 @@ def _dquote_subs(inner):
             continue
         if c == "$" and inner[i + 1 : i + 2] == "(":
             k = _match_paren(inner, i + 2)
-            if inner[i + 2 : i + 3] != "(":  # $(( arithmetic ))
-                subs.append(inner[i + 2 : k - 1])
+            if not (inner[i + 2 : i + 3] == "(" and _arith_end(inner, i + 1)):  # $(( arithmetic ))
+                subs.append(_Sub(inner[i + 2 : k - 1], i + 2))
             i = k
             continue
         if c == "`":
@@ -450,14 +692,15 @@ def _dquote_subs(inner):
             while j < n and inner[j] != "`":
                 j += 2 if inner[j] == "\\" else 1
             if j >= n:
-                break
-            subs.append(inner[i + 1 : j])
+                raise ParseError("unterminated backtick")
+            subs.append(_Sub(inner[i + 1 : j], i + 1))
             i = j + 1
             continue
         i += 1
     return subs
 
 
+@_budgeted
 def lex(s):
     """Tokens: ('w', Word) | ('op', op) | ('redir', fd, op) | ('nl',).
     Heredoc bodies are attached later by `tokens()`."""
@@ -475,14 +718,23 @@ def lex(s):
             i += 2
             continue
         if c == "#":
+            if i and s[i - 1] == "\r":
+                # bash and zsh do not break words at a carriage return, so this
+                # `#` is inside a word there (`printf x\r#c ; cmd` runs cmd),
+                # while lex, which skips `\r` as a blank, would read a comment.
+                raise ParseDisagreement("scanner/parser disagreement: a `#` after a carriage "
+                                        "return is a comment for the parser but not for bash")
             j = s.find("\n", i)
-            i = n if j < 0 else j
+            j = n if j < 0 else j
+            _trace("#", i, j)
+            i = j
             continue
         if c in "()":
             if c == "(" and s[i + 1 : i + 2] == "(":  # (( arithmetic ))
-                j = s.find("))", i)
-                i = n if j < 0 else j + 2
-                continue
+                j = _arith_end(s, i)
+                if j is not None:
+                    i = j
+                    continue
             out.append(("op", c))
             i += 1
             continue
@@ -500,6 +752,8 @@ def lex(s):
         if m:
             if not (m.group(2) == "<" and s[m.end() : m.end() + 1] == "("):
                 fd, rop = m.group(1), m.group(2)
+                if rop in ("<<", "<<-"):
+                    _trace("<<", m.start(2), m.end(2))
                 out.append(("redir", fd, rop))
                 i = m.end()
                 continue
@@ -508,8 +762,13 @@ def lex(s):
     return out
 
 
+_ASSIGN_EQ = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?==")
+
+
 def _read_word(s, i):
     n, buf, subs, quoted = len(s), [], [], False
+    lead_eq = s[i : i + 1] == "="  # zsh EQUALS: a leading unquoted `=` (#71)
+    assign_eq = bool(_ASSIGN_EQ.match(s, i))  # `x==git`, not `x='=git'`
     while i < n:
         c = s[i]
         if c in " \t\r\n;&|()":
@@ -517,13 +776,13 @@ def _read_word(s, i):
         if c in "<>":
             if s[i + 1 : i + 2] == "(":  # process substitution <( … )
                 j = _match_paren(s, i + 2)
-                subs.append(s[i + 2 : j - 1])
+                subs.append(_Sub(s[i + 2 : j - 1], i + 2))
                 buf.append(s[i:j])
                 i = j
                 continue
             break
         if c == "\\":
-            if i + 1 < n:
+            if i + 1 < n and s[i + 1] != "\n":  # backslash-newline: removed
                 buf.append(s[i + 1])
             i += 2
             continue
@@ -531,49 +790,94 @@ def _read_word(s, i):
             j = s.find("'", i + 1)
             if j < 0:
                 raise ParseError("unterminated quote")
+            _trace("'", i, j + 1)
             buf.append(s[i + 1 : j])
             quoted = True
             i = j + 1
+            continue
+        if c == "$" and s[i + 1 : i + 2] == "'":  # ANSI-C quoting $'…'
+            text, i = _ansic(s, i + 1)
+            buf.append(text)
+            quoted = True
+            continue
+        if c == "$" and s[i + 1 : i + 2] == '"':  # localized "…": same as "…"
+            i += 1
             continue
         if c == '"':
             quoted = True
             j = _skip_dquote(s, i + 1)
             inner = s[i + 1 : j - 1]
-            subs.extend(_dquote_subs(inner))
-            buf.append(re.sub(r"\\([\"\\$`])", r"\1", inner))
+            subs.extend(_shift(_dquote_subs(inner), i + 1))
+            buf.append(re.sub(r"\\([\"\\$`\n])", lambda m: "" if m.group(1) == "\n" else m.group(1), inner))
             i = j
             continue
         if c == "$" and s[i + 1 : i + 2] == "(":
             j = _match_paren(s, i + 2)
-            if s[i + 2 : i + 3] != "(":
-                subs.append(s[i + 2 : j - 1])
+            if not (s[i + 2 : i + 3] == "(" and _arith_end(s, i + 1)):  # `$((cmd) )` runs cmd
+                subs.append(_Sub(s[i + 2 : j - 1], i + 2))
             buf.append(s[i:j])
             i = j
             continue
         if c == "$" and s[i + 1 : i + 2] == "{":
-            j = s.find("}", i)
-            if j < 0:
-                raise ParseError("unterminated ${")
-            buf.append(s[i : j + 1])
-            i = j + 1
+            j = _match_brace(s, i + 2, False, subs)
+            buf.append(s[i:j])
+            i = j
             continue
         if c == "`":
-            j = s.find("`", i + 1)
-            if j < 0:
-                raise ParseError("unterminated backtick")
-            subs.append(s[i + 1 : j])
+            j = _find_backtick(s, i + 1)
+            subs.append(_Sub(s[i + 1 : j], i + 1))
             buf.append(s[i : j + 1])
             i = j + 1
             continue
         buf.append(c)
         i += 1
-    return Word("".join(buf), subs, quoted), i
+    return Word("".join(buf), subs, quoted, lead_eq, assign_eq), i
 
 
-HEREDOC_OP = re.compile(r"(?<!<)<<(-?)\s*(?!__HEREDOC)(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+HEREDOC_OP = re.compile(r"(?<!<)<<(-?)[ \t]*(?!__HEREDOC)(?=[A-Za-z_'\"\\])")
 _HD_COUNTER = [0]
+_HD_END = " \t\n;&|()<>"
 
 
+def _hd_word(line, i):
+    """The heredoc delimiter word starting at line[i]: (delimiter with its quotes
+    removed, index past the word, whether any part was quoted). bash strips quotes and backslashes from the
+    whole word, so `E"O"F` and `E\\OF` both end at a line `EOF`. A word that holds
+    anything else (`$x`, a backtick, `$'…'`, an escape in "…") fails closed."""
+    n, buf, quoted = len(line), [], False
+    while i < n and line[i] not in _HD_END:
+        c = line[i]
+        if c == "'":
+            j = line.find("'", i + 1)
+            if j < 0:
+                raise ParseError("unterminated quote in heredoc delimiter")
+            buf.append(line[i + 1 : j])
+            quoted = True
+            i = j + 1
+        elif c == '"':
+            j = line.find('"', i + 1)
+            if j < 0:
+                raise ParseError("unterminated quote in heredoc delimiter")
+            if re.search(r"[$`\\]", line[i + 1 : j]):
+                raise ParseError("unsupported heredoc delimiter")
+            buf.append(line[i + 1 : j])
+            quoted = True
+            i = j + 1
+        elif c == "\\":
+            if i + 1 >= n:
+                raise ParseError("unsupported heredoc delimiter")
+            buf.append(line[i + 1])
+            quoted = True
+            i += 2
+        elif c in "$`":
+            raise ParseError("unsupported heredoc delimiter")
+        else:
+            buf.append(c)
+            i += 1
+    return "".join(buf), i, quoted
+
+
+@_budgeted
 def _in_quotes(line, pos):
     """True when `pos` is inside quotes (a `$(` inside "…" starts fresh).
     `line` may hold earlier lines too, so a quote opened on one line
@@ -582,7 +886,42 @@ def _in_quotes(line, pos):
     while i < pos:
         ch = line[i]
         if ch == "\\" and q != "'":
+            if i + 1 == pos:
+                return True  # `\<<EOF`: the first `<` is escaped, not a heredoc
             i += 2
+            continue
+        if q != "'" and ch == "$" and line.startswith("$((", i) and _arith_end(line, i + 1):
+            j = _match_paren(line, i + 2)  # `$((1<<EOF))`: arithmetic
+            if j > pos:
+                return True
+            i = j
+            continue
+        if q is None and ch == "$" and line.startswith("$'", i):
+            j = _ansic(line, i + 1)[1]  # `$'\''` holds an escaped quote
+            if j > pos:
+                return True
+            i = j
+            continue
+        if q != "'" and ch == "$" and line.startswith("$[", i):
+            depth, k = 1, i + 2  # `$[1<<EOF]`: old-style arithmetic
+            while k < len(line) and depth:
+                depth += (line[k] == "[") - (line[k] == "]")
+                k += 1
+            if k > pos or depth:
+                return True
+            i = k
+            continue
+        if q is None and ch == "(" and line.startswith("((", i) and _arith_end(line, i):
+            j = _match_paren(line, i + 1)  # `((1<<EOF))`, `for ((i=1<<EOF;;))`
+            if j > pos:
+                return True
+            i = j
+            continue
+        if q != "'" and ch == "$" and line.startswith("${", i):
+            j = _match_brace(line, i + 2, q == '"')
+            if j > pos:
+                return True
+            i = j
             continue
         if q is None and ch == "#" and (i == 0 or line[i - 1] in " \t\n;&|("):
             nl = line.find("\n", i)
@@ -605,36 +944,560 @@ def _in_quotes(line, pos):
     return q is not None
 
 
+class _LineScanner:
+    """One left-to-right pass over physical lines, keeping the quote state
+    between them, so that a continuation (a line ending in an odd run of
+    backslashes outside single quotes, `$'…'` and comments) is found in time
+    linear in the text, however many lines are continued."""
+
+    def __init__(self):
+        self.stack = [["top", False, 0]]  # frames: kind, in double quotes, paren depth
+        self.sq = False
+        self.ansic = False
+        self.prev = "\n"
+
+    def feed(self, s):
+        """Scan one physical line. True when it ends in a continuation.
+        `comment` tells whether the line ended in a comment."""
+        stack, n, j = self.stack, len(s), 0
+        self.comment = False
+        while j < n:
+            c = s[j]
+            if self.sq:
+                k = s.find("'", j)
+                if k < 0:
+                    j = n
+                    break
+                self.sq, j, self.prev = False, k + 1, "'"
+                continue
+            if self.ansic:
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "'":
+                    self.ansic = False
+                j += 1
+                continue
+            if c == "\\":
+                if j + 1 >= n:
+                    return True
+                j, self.prev = j + 2, "x"
+                continue
+            fr, nxt = stack[-1], s[j + 1 : j + 2]
+            if c == "`":
+                if fr[0] == "bt":
+                    stack.pop()
+                else:
+                    stack.append(["bt", False, 0])
+            elif c == "$" and nxt in ("(", "{"):
+                stack.append(["cmd" if nxt == "(" else "brace", False, 0])
+                j += 1
+                c = nxt
+            elif fr[1]:
+                if c == '"':
+                    fr[1] = False
+            elif c == "'":
+                self.sq = True
+            elif c == '"':
+                fr[1] = True
+            elif c == "$" and nxt == "'":
+                self.ansic = True
+                j += 1
+            elif c == "#" and fr[0] != "brace" and self.prev in " \t\n;&|()<>":
+                self.comment = True  # `#` starting a token; never inside `${…}`
+                self.comment_at = j
+                j = n
+                break  # a comment: its trailing backslash continues nothing
+            elif fr[0] == "cmd" and c == "(":
+                fr[2] += 1
+            elif fr[0] == "cmd" and c == ")":
+                if fr[2]:
+                    fr[2] -= 1
+                else:
+                    stack.pop()
+            elif fr[0] == "brace" and c == "}":
+                stack.pop()
+            self.prev = c
+            j += 1
+        self.prev = "\n"
+        return False
+
+
+def _odd_backslashes(line):
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
+@_fail_closed
 def cut_heredocs(command):
+    """See `_cut_heredocs`. Rare constructs (`_rare_joins`, `_rare_shapes`) are
+    checked first: on the raw text for joins, on the text outside quoted
+    heredoc bodies for the rest. When the cut itself fails, the line is denied
+    anyway, so the raw text is checked to name the rare construct if it has one.
+    Lines too large to read in time (`_too_large`) are denied before anything."""
+    _too_large(command)
+    _rare_joins(command)
+    try:
+        return _cut_heredocs(command)
+    except (RareConstruct, TooLarge):
+        raise
+    except Exception:
+        _rare_shapes(command)
+        raise
+
+
+class TooLarge(ParseError):
+    """The line is too large for the parser to read well inside the hook's
+    5 s timeout (Claude Code treats a timed-out hook as allow), so it is
+    denied before any superlinear pass. See `_too_large`."""
+
+
+# Bounds for the passes whose cost grows faster than the text:
+# - `_cut_heredocs` rescans all the shell text before each heredoc operator
+#   with `_in_quotes` (and maps every join of a line through its operators):
+#   at most 64 `<<` in the line, and at most `_MAX_HEREDOC_SCAN` bytes
+#   rescanned in all (counted before each rescan);
+# - `_close_pipelines` gives each command the whole rest of its pipeline, and
+#   the guards walk it per command: at most 256 `|` in the shell text
+#   (counted after the heredoc cut, so a body full of `|` is fine);
+# - every pass is linear, but `lex` runs twice when the line has a join or a
+#   heredoc (`_check_scanner`) and `walk` re-lexes each substitution level, so
+#   the shell text outside heredoc bodies is bounded too, and the whole input
+#   (bodies included) so that the cut itself stays short.
+# Sizes are UTF-8 bytes (a lone surrogate counts as 3).
+_MAX_HEREDOC_OPS = 64
+_MAX_PIPES = 256
+_MAX_HEREDOC_SCAN = 128 << 10
+_MAX_TEXT = 512 << 10
+_MAX_SHELL_TEXT = 32 << 10
+
+
+def _nbytes(s):
+    return len(s) if s.isascii() else len(s.encode("utf-8", "surrogatepass"))
+
+
+def too_large(command):
+    """Raise TooLarge when `command` is over the bounds a hook can check
+    before any other work: the input size and the number of `<<`.
+    Cheap (one encode and one count); hooks may call it first."""
+    if len(command) > _MAX_TEXT or _nbytes(command) > _MAX_TEXT:
+        raise TooLarge("too large to check in time: over %d KiB (UTF-8 bytes)" % (_MAX_TEXT >> 10))
+    ops = command.count("<<")
+    if ops > _MAX_HEREDOC_OPS:
+        raise TooLarge("too large to check in time: %d `<<` (heredoc operators; at most %d)"
+                       % (ops, _MAX_HEREDOC_OPS))
+
+
+_too_large = too_large
+
+
+def _cut_heredocs(command):
     """Move heredoc bodies out of the text (they are not shell), leaving a
-    unique placeholder delimiter. Returns (text, {placeholder: body})."""
+    unique placeholder delimiter. Returns (text, {placeholder: body}).
+    A backslash-newline outside single quotes is joined first, as bash does
+    before it reads the structure: `<<E\\⏎OF` is the delimiter `EOF`. One left
+    in single quotes or a comment next to a `<<` fails closed. The end of a
+    body is the delimiter compared exactly (tabs stripped for `<<-` only); in
+    an unquoted body a backslash-newline joins lines first."""
     lines, out, bodies, i = command.split("\n"), [], {}, 0
+    scan = _LineScanner()
+    # What the scanner decided, for `_check_scanner`: positions in the text
+    # returned of each join, of each trailing backslash it left (and why), and
+    # of each heredoc operator it cut.
+    joins, kept, cuts, base = [], [], [], 0
+    rescanned = 0  # bytes `_in_quotes` rescans for heredoc operators (`_MAX_HEREDOC_SCAN`)
     while i < len(lines):
-        line = lines[i]
+        parts = [lines[i]]
         i += 1
+        lj, acc = [], 0
+        while scan.feed(parts[-1]) and i < len(lines):
+            parts[-1] = parts[-1][:-1]
+            acc += len(parts[-1])
+            lj.append(acc)
+            parts.append(lines[i])
+            i += 1
+        line = "".join(parts)
+        # Where the scanner saw a comment start on this line (it reads
+        # `$(( #x))` as `$( ( #x…`, as bash 3.2 and zsh may): no heredoc
+        # operator after it may be cut, whatever `_in_quotes` says.
+        scom = len(line) - len(parts[-1]) + scan.comment_at if scan.comment else None
+        lk = None
+        if i < len(lines) and _odd_backslashes(parts[-1]):
+            why = "comment" if scan.comment else "quoted" if (scan.sq or scan.ansic) else "other"
+            lk = (len(line) - 1, why)
+        if line.endswith("\\") and i < len(lines) and "<<" in line:
+            raise ParseError("backslash-newline next to a heredoc operator")
         pend = []
 
-        before = "\n".join(out) + "\n" if out else ""
-
-        def sub(m, line=line, pend=pend, before=before):
+        res, last, pos, before, reps = [], 0, 0, None, []
+        while True:
+            m = HEREDOC_OP.search(line, pos)
+            if not m:
+                break
+            if before is None:
+                before = "\n".join(out) + "\n" if out else ""
+                before_b = _nbytes(before)
+            rescanned += before_b + _nbytes(line[: m.start()])
+            if rescanned > _MAX_HEREDOC_SCAN:
+                raise TooLarge("too large to check in time: its heredoc operators would rescan over "
+                               "%d KiB (UTF-8 bytes) of shell text" % (_MAX_HEREDOC_SCAN >> 10))
             if _in_quotes(before + line, len(before) + m.start()):
-                return m.group(0)
+                pos = m.end()
+                continue
+            if scom is not None and m.start() > scom:
+                raise ParseDisagreement("scanner/parser disagreement: a heredoc operator the line "
+                                        "scanner reads inside a comment")
+            delim, end, quoted = _hd_word(line, m.end())
+            if re.search(r"[ \t\r]", delim):
+                _rare("a heredoc delimiter holding a blank or carriage return")
             _HD_COUNTER[0] += 1
             key = "__HEREDOC%d__" % _HD_COUNTER[0]
-            pend.append((key, m.group(3), m.group(1) == "-"))
-            return "<<" + key
+            pend.append((key, delim, m.group(1) == "-", quoted))
+            res.append(line[last : m.start()])
+            res.append("<<" + key)
+            reps.append((m.start(), end, len(key) + 2))
+            last = pos = end
+        res.append(line[last:])
+        out.append("".join(res))
+        shift = 0
+        for a, b, k in reps:
+            cuts.append(base + a + shift)
+            shift += k - (b - a)
 
-        out.append(HEREDOC_OP.sub(sub, line))
-        for key, delim, dash in pend:
+        def at(p, reps=reps):  # line position -> position in the text returned
+            d = 0
+            for a, b, k in reps:
+                if p >= b:
+                    d += k - (b - a)
+                elif p > a:
+                    return None  # inside a heredoc delimiter word (`<<E\⏎OF`)
+            return base + p + d
+
+        joins.extend(q for q in map(at, lj) if q is not None)
+        if lk is not None and at(lk[0]) is not None:
+            kept.append((at(lk[0]), lk[1]))
+        base += len(out[-1]) + 1
+        for key, delim, dash, quoted in pend:
             body = []
             while i < len(lines):
-                ln = lines[i]
+                bp = [lines[i]]
                 i += 1
-                if (ln.lstrip("\t") if dash else ln).rstrip() == delim:
+                if not quoted and _odd_backslashes(bp[-1]) and i < len(lines):
+                    _rare("a backslash-newline in an unquoted heredoc body")
+                while not quoted and _odd_backslashes(bp[-1]) and i < len(lines):
+                    bp[-1] = bp[-1][:-1]
+                    bp.append(lines[i])
+                    i += 1
+                ln = "".join(bp)
+                if ln == delim or (dash and ln.lstrip("\t") == delim):  # bash: raw or tab-stripped
                     break
                 body.append(ln)
             bodies[key] = "\n".join(body)
-    return "\n".join(out), bodies
+            if not quoted and re.search(r"\$[({[]|`", bodies[key]):
+                _rare_shapes(bodies[key], skip_quotes=False)  # an unquoted body expands these; `'` is data
+    text = "\n".join(out)
+    if len(text) > _MAX_SHELL_TEXT or _nbytes(text) > _MAX_SHELL_TEXT:
+        raise TooLarge("too large to check in time: over %d KiB (UTF-8 bytes) of shell text outside "
+                       "heredoc bodies" % (_MAX_SHELL_TEXT >> 10))
+    pipes = text.count("|")
+    if pipes > _MAX_PIPES:
+        raise TooLarge("too large to check in time: %d `|` (pipeline links; at most %d)" % (pipes, _MAX_PIPES))
+    _rare_shapes(text)
+    if joins or kept or cuts:
+        _check_scanner(text, joins, kept, cuts)
+    return text, bodies
+
+
+class ParseDisagreement(ParseError):
+    """The line scanner and the lexer read a line differently (one sees a
+    comment, quotes or a continuation where the other does not), so it is not
+    known which reading bash follows. Fail closed."""
+
+
+class RareConstruct(ParseDisagreement):
+    """The line uses a construct where this parser and real shells (bash 3.2,
+    bash 5, zsh) were found to disagree about comments, grouping, arithmetic or
+    heredocs (PR #74, review rounds 2-7). It is not modelled: the line fails
+    closed. See `_rare_shapes`."""
+
+
+# A `#` right after one of these may start a comment in some shell.
+_WORD_START = " \t\r\n;&|()<>`'\""
+# Inside `((…))` a token also starts after an arithmetic operator.
+_ARITH_WORD_START = _WORD_START + "+-*/%=!^~?:,"
+# A join (backslash-newline) that makes one of these pairs.
+_RARE_JOINS = ("((", "))", "$(", "${", "$[")
+
+
+def _rare(why):
+    raise RareConstruct("rare construct the shells read differently: " + why)
+
+
+_DOLLAR_RUN = re.compile(r"\${2,}['{]")
+
+
+def _rare_joins(command):
+    """Fail closed on a backslash-newline whose removal makes `((`, `))`, `$(`,
+    `${` or `$[`, or puts a `#` at the join (`(\\⏎(`: bash joins and may read
+    arithmetic, zsh runs subshells). Checked on the raw text, before any
+    quote or comment state, so it holds whichever way a shell reads the line.
+    Also fails closed on a backslash-newline right after a `$`, and on a run
+    of two or more `$` right before `'` or `{` (in the raw text, and in the
+    text with every backslash-newline removed):
+    bash reads `$$` (the PID) and then a plain quote or brace, while this
+    parser read `$` and then `$'…'` or `${…}`. (`$$"` is left alone: `$"…"`
+    and `"…"` quote alike, so both readings agree, and `"…$$"` is common.)"""
+    for text in (command, command.replace("\\\n", "")) if "\\\n" in command else (command,):
+        m = _DOLLAR_RUN.search(text)  # on the raw text and on the text with every join removed
+        if m:
+            _rare("`%s` (bash reads `$$` and then a plain `%s`)" % (m.group(0), m.group(0)[-1]))
+    if "\\\n" not in command:
+        return
+    for m in re.finditer(r"(?:\\\n)+", command):
+        a, b = m.start(), m.end()
+        prev = command[a - 1] if a else ""
+        nxt = command[b : b + 1]
+        if prev == "$":
+            _rare("a backslash-newline right after `$`")
+        if nxt == "#" or (prev + nxt) in _RARE_JOINS:
+            _rare("a backslash-newline that joins `%s` and `%s`" % (prev, nxt))
+
+
+def _prefix(s, chars):
+    """Prefix counts: out[k] = number of characters of `chars` in s[:k]."""
+    out, n = [0], 0
+    for c in s:
+        n += c in chars
+        out.append(n)
+    return out
+
+
+def _single_quoted(s):
+    """The spans of the single-quoted strings in `s`, when reading them is
+    trivially safe; else None. Single quotes are literal in bash and zsh, but
+    `s` must hold nothing that changes where they start or end for some shell
+    or for this scanner: a backtick, `$'`, a backslash before a quote, a
+    heredoc operator, a double quote outside single quotes, a `#` that could
+    start a comment outside single quotes, or an unterminated quote."""
+    if "`" in s or "$'" in s or "<<" in s or re.search(r"\\['\"]", s):
+        return None
+    spans, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                return None
+            spans.append((i, j + 1))
+            i = j + 1
+            continue
+        if c == '"' or (c == "#" and (i == 0 or s[i - 1] in _WORD_START)):
+            return None
+        i += 1
+    return spans
+
+
+def _rare_shapes(s, skip_quotes=True):
+    """`_rare_shapes1` on `s` and, when `s` has a backslash-newline, on `s`
+    with every backslash-newline removed (the shells join them before they
+    read any of these constructs). `skip_quotes=False` for text where `'` is
+    not a quote (an expanding heredoc body)."""
+    _rare_shapes1(s, skip_quotes)
+    if "\\\n" in s:
+        _rare_shapes1(s.replace("\\\n", ""), skip_quotes)
+
+
+def _rare_shapes1(s, skip_quotes=True):
+    """Fail closed (RareConstruct) when `s` holds one of the constructs where
+    this parser and the shells kept disagreeing in PR #74's review rounds 2-7.
+    One quote-blind pass plus O(1) work per construct, so linear in `s`:
+
+    - `$[` (old arithmetic; zsh and bash differ on `#` and quotes in it);
+    - `((` or `$((` whose second `(` is not closed by a `)` that is followed
+      at once by `)` (subshells for bash, arithmetic for others), and a closed
+      `((…))` whose body holds a quote, a backslash, a backtick, `<<`, `$(`
+      or a `#` that could start a word (`$(( #x))` is a comment for bash 3.2
+      and zsh; a `$(…)` or backtick in arithmetic is not walked);
+    - `${…}` whose body holds `(`, `)`, a backtick or a `#` that could start a word
+      (bash 3.2 does not skip `${…}` when it matches the `)` of `$(`); a body
+      with a quote, a backslash or a backtick may end elsewhere for the
+      shells, so for it everything to the end of the text counts as body;
+    - a `#` right after `)`, `<`, `>` or a carriage return (comment or word,
+      depending on the shell and the scanner).
+
+    Braces and parentheses are matched without regard to quotes or comments:
+    that is what makes it a floor whichever way a shell reads them. The one
+    exception: when `_single_quoted` finds the single-quoted strings safe to
+    read, a `((`, `)#`, `>#` or `<#` inside one is literal text and skipped
+    (`jq '((.a // 0) + 1)'`); `((` spans that start outside quotes are still
+    matched quote-blind (zsh looks for `))` without regard to them). `${…}`
+    is always checked on the raw text: quotes inside it are read differently
+    in and out of double quotes (`${a['(']}`)."""
+    if "$[" in s:
+        _rare("`$[…]`")
+    has_paren = "((" in s
+    has_brace = "${" in s
+    if not (has_paren or has_brace or "#" in s):
+        return
+    n = len(s)
+    # `t` is `s` with the contents of single-quoted strings blanked out, when
+    # reading them is trivially safe (`_single_quoted`); else `t` is `s`.
+    spans = _single_quoted(s) if skip_quotes and "'" in s else None
+    t = s
+    if spans:
+        parts, last = [], 0
+        for a, b in spans:
+            parts.append(s[last:a])
+            parts.append("_" * (b - a))
+            last = b
+        parts.append(s[last:])
+        t = "".join(parts)
+    for m in re.finditer(r"[)<>\r]#", t):
+        _rare("a `#` right after `%s`" % t[m.start()].replace("\r", "\\r"))
+    has_paren = "((" in t
+    if not (has_paren or has_brace):  # `${…}` is always checked on `s`
+        return
+    # Quote-blind matching of ( ) and { } in one pass each.
+    pmatch, bmatch, pst, bst = {}, {}, [], []
+    for i, c in enumerate(s):
+        if c == "(":
+            pst.append(i)
+        elif c == ")":
+            if pst:
+                pmatch[pst.pop()] = i
+        elif c == "{":
+            bst.append(i)
+        elif c == "}":
+            if bst:
+                bmatch[bst.pop()] = i
+    bad = _prefix(s, "'\"\\`")
+    hashes = [0]
+    paren = _prefix(s, "()") if has_brace else None
+    btick = _prefix(s, "`") if has_brace else None
+    for i, c in enumerate(s):  # `#` that may start a word (in or out of arithmetic)
+        hashes.append(hashes[-1] + (c == "#" and i > 0 and s[i - 1] in _ARITH_WORD_START))
+    word_hash = [0]
+    if has_brace:
+        for i, c in enumerate(s):
+            word_hash.append(word_hash[-1] + (c == "#" and i > 0 and s[i - 1] in _WORD_START))
+    if has_paren:
+        shl, dsub = [0], [0]  # number of `<<` / `$(` starting before k
+        for i in range(n):
+            shl.append(shl[-1] + (s[i] == "<" and s[i + 1 : i + 2] == "<"))
+            dsub.append(dsub[-1] + (s[i] == "$" and s[i + 1 : i + 2] == "("))
+        for m in re.finditer(r"(?=\(\()", s):
+            i = m.start()
+            if t[i] != "(":
+                continue  # inside a single-quoted string: literal in bash and zsh
+            k = pmatch.get(i + 1)
+            if k is None or s[k + 1 : k + 2] != ")" or pmatch.get(i) != k + 1:
+                _rare("`((` not closed by `))` (subshells for some shells, arithmetic for others)")
+            a, b = i + 2, k  # the body
+            if bad[b] - bad[a]:
+                _rare("a quote, backslash or backtick inside `((…))`")
+            if hashes[b] - hashes[a]:
+                _rare("a `#` inside `((…))`")
+            if b - a > 1 and shl[b - 1] - shl[a]:
+                _rare("`<<` inside `((…))`")
+            if b - a > 1 and dsub[b - 1] - dsub[a]:
+                _rare("`$(…)` inside `((…))` (its command is not read)")
+    if has_brace:
+        for m in re.finditer(r"\$\{", s):
+            a = m.end()
+            e = bmatch.get(a - 1, n)
+            if bad[e] - bad[a]:
+                e = n  # the shells may end it elsewhere: the rest of the text counts
+            if paren[e] - paren[a]:
+                _rare("`(` or `)` inside `${…}`")
+            if btick[e] - btick[a]:
+                _rare("a backtick inside `${…}`")
+            if word_hash[e] - word_hash[a]:
+                _rare("a `#` that may start a word inside `${…}`")
+
+
+def _lex_spans(s, base, points, out, depth=0):
+    """Run `lex` on `s` (at `base` in the outer text) and on every substitution
+    in it that holds one of the sorted `points`, as `walk` would, collecting
+    the comments and single-quoted strings it reads into `out`."""
+    global _TRACE
+    if depth > MAX_DEPTH:
+        raise ParseError("nested too deep")
+    saved, _TRACE = _TRACE, []
+    try:
+        toks = lex(s)
+        spans = _TRACE
+    finally:
+        _TRACE = saved
+    out.extend((k, base + a, base + b) for k, a, b in spans)
+    for t in toks:
+        if t[0] != "w":
+            continue
+        for sub in t[1].subs:
+            a = base + getattr(sub, "off", -1)
+            if a < base:
+                raise ParseError("substitution without an offset")
+            k = bisect.bisect_left(points, a)
+            if k < len(points) and points[k] <= a + len(sub):
+                _lex_spans(sub, a, points, out, depth + 1)
+
+
+def _merged(iv):
+    """Sorted, merged half-open intervals: (starts, ends)."""
+    starts, ends = [], []
+    for a, b in sorted(x for x in iv if x[0] < x[1]):
+        if ends and a <= ends[-1]:
+            ends[-1] = max(ends[-1], b)
+        else:
+            starts.append(a)
+            ends.append(b)
+    return starts, ends
+
+
+def _inside(merged, p):
+    starts, ends = merged
+    k = bisect.bisect_right(starts, p) - 1
+    return k >= 0 and p < ends[k]
+
+
+def _check_scanner(text, joins, kept, cuts):
+    """Cross-check the line scanner against `lex` on the text `lex` will read.
+    Fails closed (ParseDisagreement) when
+    - the scanner joined a line between `(` and `(`, or `)` and `)` (bash
+      and zsh differ);
+    - the scanner joined a line at a point `lex` reads inside a comment or a
+      single-quoted string (the next line would vanish into it);
+    - the scanner left a trailing backslash as a comment, but `lex` reads it
+      as code or quotes, or left it as quoted, but `lex` reads otherwise;
+    - a heredoc operator was cut where `lex` reads a comment or quotes, or
+      anywhere `lex` does not read a heredoc operator (`echo "<<EOF"`)."""
+    points = sorted(set(joins) | {p for p, _ in kept} | set(cuts))
+    spans = []
+    _lex_spans(text, 0, points, spans)
+    com = [(a, b) for k, a, b in spans if k == "#"]
+    sq = [(a + 1, b) for k, a, b in spans if k == "'"]
+    in_sq = _merged(sq)
+    in_com = _merged(com)  # [a, b): the `#` through the end of its line
+    in_com_after = _merged([(a + 1, b + 1) for a, b in com])  # (a, b]: a join after the `#`
+    heredoc_ops = {a for k, a, b in spans if k == "<<"}
+    for q in joins:
+        if text[q - 1 : q + 1] in ("((", "))"):
+            # `(\⏎(`: bash joins first and may read `((` as arithmetic, zsh
+            # does not join there and runs `( (…) )` as subshells. `)\⏎)` the
+            # same way: `((cmd)\⏎)` is arithmetic for lex, and bash 5 and zsh
+            # run cmd.
+            raise ParseDisagreement("scanner/parser disagreement: a line continuation "
+                                    "between `(` and `(` or `)` and `)` (arithmetic or subshells)")
+        if _inside(in_com_after, q) or _inside(in_sq, q):
+            raise ParseDisagreement("scanner/parser disagreement: a line continuation "
+                                    "joins the next line into what the parser reads as a comment or quotes")
+    for p, why in kept:
+        c, qd = _inside(in_com, p), _inside(in_sq, p)
+        if (why == "comment" and (not c or qd)) or (why == "quoted" and (not qd or c)) or why == "other":
+            raise ParseDisagreement("scanner/parser disagreement on whether a line ending in a "
+                                    "backslash continues (%s for the scanner)" % why)
+    for p in cuts:
+        if _inside(in_com, p) or _inside(in_sq, p) or p not in heredoc_ops:
+            raise ParseDisagreement("scanner/parser disagreement: a heredoc operator the parser "
+                                    "reads inside a comment or quotes, or not as an operator")
 
 
 # ---------------------------------------------------------------- segments
@@ -651,6 +1514,20 @@ def _expand(value, vars_):
         return vars_.get(name, m.group(0))
 
     return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", rep, value)
+
+
+def _assign_val(w, m, vars_):
+    """Value of the assignment word `w` (match `m`). Unquoted `x==cmd` is kept
+    as an _EqWord so a later `$x` as the command word strips the `=` (#71)."""
+    val = _expand(m.group(3), vars_)
+    return _EqWord(val) if w.assign_eq and val.startswith("=") else val
+
+
+def _eq_var(value, vars_):
+    """True when `value` starts with `$name` / `${name}` and that variable was
+    assigned with an unquoted `==`."""
+    m = re.match(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", value)
+    return bool(m) and isinstance(vars_.get(m.group(1) or m.group(2)), _EqWord)
 
 
 def _raw_segments(toks, bodies):
@@ -709,6 +1586,7 @@ def _raw_segments(toks, bodies):
     return segs
 
 
+@_fail_closed
 def walk(command, depth=0, vars_=None, bodies=None):
     """All simple commands `command` runs, in execution order (see module doc)."""
     if depth > MAX_DEPTH:
@@ -735,7 +1613,7 @@ def walk(command, depth=0, vars_=None, bodies=None):
         i = 0
         while i < len(words) and ASSIGN.match(words[i].value) and not words[i].value.startswith("="):
             m = ASSIGN.match(words[i].value)
-            val = _expand(m.group(3), vars_)
+            val = _assign_val(words[i], m, vars_)
             c.assigns[m.group(1)] = val
             subs.extend((s, "assign") for s in words[i].subs)
             i += 1
@@ -746,12 +1624,20 @@ def walk(command, depth=0, vars_=None, bodies=None):
             for w in rest[1:]:
                 m = ASSIGN.match(w.value)
                 if m:
-                    c.assigns[m.group(1)] = _expand(m.group(3), vars_)
+                    c.assigns[m.group(1)] = _assign_val(w, m, vars_)
                     subs.extend((s, "assign") for s in w.subs)
             rest = []
         for w in rest:  # `env T="$(…)" cmd`, `make T=$(…)`: still an assignment
             subs.extend((s, "assign" if ASSIGN.match(w.value) else "arg") for s in w.subs)
-        c.argv = [_expand(w.value, vars_) for w in rest]
+        c.argv = []
+        for w in rest:
+            val = _expand(w.value, vars_)
+            # zsh EQUALS (#71): `=cmd` as written, or a variable assigned with an
+            # unquoted `x==cmd` (zsh expands the `=` at assignment) that ends up
+            # as the command word. `x='=cmd'` keeps the literal `=`.
+            if w.lead_eq or (val.startswith("=") and _eq_var(w.value, vars_)):
+                val = _EqWord(val)
+            c.argv.append(val)
         for op, fd, target in redirs:
             if op in ("<<", "<<-"):
                 c.redirects.append((op, fd, target.value))
@@ -828,6 +1714,8 @@ def _unwrap(c, depth, vars_, bodies):
     for _ in range(8):
         if not c.argv:
             return [c]
+        if isinstance(c.argv[0], _EqWord) and len(c.argv[0]) > 1:
+            c.argv[0] = str(c.argv[0])[1:]  # `=git` is `git` (#71)
         name = os.path.basename(c.argv[0])
         if name in ALIASES:
             c.argv = [ALIASES[name]] + c.argv[1:]
@@ -891,32 +1779,41 @@ def _from_script(c, script, how, depth, vars_, bodies):
     return inner or [c]
 
 
+@_fail_closed
 def feed_shell_from_echo(cmds, depth=0, unparsable=None):
     """`echo 'cmd' | sh` and `printf … | bash`: the echoed text as commands.
     Text that does not parse raises ParseError (fail closed), unless
     `unparsable` is a list: then a marker is appended to it and the commands
     parsed so far are kept, so the caller can fail closed on that part alone."""
+    if depth > MAX_DEPTH:
+        raise ParseError("echo … | sh nested too deep")  # fail closed at the limit
     extra = []
     for c in cmds:
         if c.name in ("echo", "printf") and c.pipe_next and c.pipe_next[0].name in SHELLS:
             text = " ".join(a for a in c.argv[1:] if not (c.name == "echo" and a in ("-e", "-n")))
             try:
-                for x in walk(text, depth + 1):
-                    x.via.add("shell")
-                    extra.append(x)
+                inner = walk(text, depth + 1)
             except ParseError:
                 if unparsable is None:
                     raise ParseError("unparsable text piped to a shell")  # fail closed
                 unparsable.append(text)
+                continue
+            for x in inner:
+                x.via.add("shell")
+            extra.extend(inner)
+            # the echoed text may itself pipe an echo into a shell
+            extra.extend(feed_shell_from_echo(inner, depth + 1, unparsable))
     return extra
 
 
+@_fail_closed
 def all_commands(command):
     """walk() plus commands fed to a shell through `echo … | sh`."""
     cmds = walk(command)
     return cmds + feed_shell_from_echo(cmds)
 
 
+@_fail_closed
 def all_commands_partial(command):
     """(commands, unparsable): like all_commands, but a ParseError in the
     nested `echo … | sh` text does not discard the commands parsed so far.
