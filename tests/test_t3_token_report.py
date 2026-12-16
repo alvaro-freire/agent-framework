@@ -133,3 +133,32 @@ class TokenReport(unittest.TestCase):
         self.assertEqual(result["review_rounds"], 1)
         self.assertEqual(result["linked_review_children"], 2)
         self.assertEqual(result["review_delegations"], 2)
+
+    def test_completed_at_start_does_not_overlap(self):
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?", (START,))
+        self.db.execute(f"UPDATE {PREFIX}runs SET requested_at=?,completed_at=?",
+                        ("2026-12-10T00:00:00Z", START))
+        result = self.report()
+        self.assertEqual((result["delegations"], result["runs"]), (0, 0))
+
+    def test_reused_review_thread_does_not_inherit_older_trial(self):
+        prompt = json.dumps(dict(prompt="Act as the review sub-agent for private-task"))
+        self.db.execute(f"UPDATE {PREFIX}subagents SET payload_json=?", (prompt,))
+        self.db.execute(f"""INSERT INTO {PREFIX}subagents VALUES('private-child','private-root',
+            ?,NULL,'app_owned','codex',?)""", (START, prompt))
+        shadow = self.home / "shadow.db"
+        db = sqlite3.connect(shadow)
+        db.execute("CREATE TABLE child_links(id, child_hash)")
+        db.execute("CREATE TABLE candidates(id, head_hash, slot)")
+        db.execute("INSERT INTO child_links VALUES(?,?)", (digest("old"), digest("private-child")))
+        db.execute("INSERT INTO candidates VALUES(?,?,'primary')", (digest("old"), digest("old-head")))
+        db.commit()
+        db.close()
+        result = self.report("--details", "--shadow-db", shadow)
+        row, = result["details"]
+        self.assertEqual(result["review_delegations"], 1)
+        self.assertEqual(result["linked_review_children"], 0)
+        self.assertIsNone(result["review_rounds"])
+        self.assertTrue(row["reused_thread"])
+        for field in ("trials", "head_hash", "slot"):
+            self.assertIsNone(row[field])

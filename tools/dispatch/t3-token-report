@@ -44,7 +44,7 @@ def trial_links(path):
 
 def index(db, since, until):
     parents = defaultdict(set)
-    roles = defaultdict(set)
+    roles = defaultdict(Counter)
     owners = defaultdict(set)
     counts = defaultdict(Counter)
 
@@ -55,7 +55,7 @@ def index(db, since, until):
                 owners[vendor, ref].add(thread)
 
     def overlaps(start, end):
-        return utc(start) < until and (not end or utc(end) >= since)
+        return utc(start) < until and (not end or utc(end) > since)
 
     for child, parent, start, end, origin, provider, ref, prompt in db.execute(f"""
         SELECT child_thread_id,thread_id,started_at,completed_at,origin,provider,
@@ -66,7 +66,7 @@ def index(db, since, until):
         FROM {PREFIX}subagents WHERE child_thread_id IS NOT NULL"""):
         parents[child].add(parent)
         review = isinstance(prompt, str) and prompt.lower().startswith("act as the review sub-agent for ")
-        roles[child].add(review)
+        roles[child][review] += 1
         if overlaps(start, end):
             counts[child]["review_delegations"] += int(review)
             counts[child]["delegations"] += 1
@@ -204,9 +204,10 @@ def report(home, since, until, details, shadow_db):
     for child in sorted(active):
         totals.update(usage[child])
         activity.update(counts[child])
-        review_only = roles[child] == {True}
+        review_only = set(roles[child]) == {True}
+        reused = sum(roles[child].values()) > 1
         ident = dispatch._id(child)
-        links = trials.get(ident, [])
+        links = [] if reused else trials.get(ident, [])
         panel = panels.get(links[0]) if review_only and len(links) == 1 else None
         if panel:
             heads.add(panel[0])
@@ -217,7 +218,7 @@ def report(home, since, until, details, shadow_db):
         if details:
             rows.append(dict(child=ident, review_only=review_only,
                              parents=sorted(map(dispatch._id, parents[child])),
-                             trials=links if shadow_db else None,
+                             reused_thread=reused, trials=links if shadow_db and not reused else None,
                              head_hash=panel[0] if panel else None, slot=panel[1] if panel else None,
                              sessions=len(linked[child]),
                              missing_files=sum(ref not in files for ref in linked[child]),
@@ -236,7 +237,7 @@ def report(home, since, until, details, shadow_db):
                   review_rounds=len(heads) if (heads and linked_reviews == review_children
                                               == activity["review_delegations"]
                                               and all(counts[c]["review_delegations"] == 1
-                                                      for c in active if roles[c] == {True})) else None,
+                                                      for c in active if set(roles[c]) == {True})) else None,
                   usage=totals or None, unattributed_shared=ambiguous or None,
                   diagnostics=diagnostics)
     if details:

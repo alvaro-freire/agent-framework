@@ -9,9 +9,10 @@ tools/dispatch/t3-token-report --since 2026-12-16T18:08:00Z --until 2026-12-16T2
 The default JSON summary has fixed categories. Add `--details` for one row per
 child thread and `--shadow-db PATH` to join linked trial IDs from
 `child_links`. The join uses the same 32 hex characters of SHA-256 as dispatch.
-A reused child can have several trials. Never multiply its usage by the number
-of links. Child and immediate parent hashes are stable and linkable. Keep
-reports private.
+For `reused_thread` (multiple lifetime delegations, even outside the window),
+the report withholds trials, head and slot. Thread identity alone cannot
+attribute usage to a specific assignment. Child and immediate parent hashes
+are stable and linkable. Keep reports private.
 
 The tool opens local SQLite databases read-only and scans matching JSONL files
 under `~/.claude/projects`, `~/.codex/sessions` and `~/.codex/archived_sessions`.
@@ -24,15 +25,16 @@ reads.
 
 - T3 subagents identify children. Provider threads and native task references
   link them to sessions. The report counts overlapping delegations and runs,
-  including open ones. Follow-up runs have ordinal greater than one. Repeat
-  attempts have attempt ordinal greater than one and start in the window.
+  including open ones. Work completed exactly at the start is excluded.
+  Follow-up runs have ordinal greater than one. Repeat attempts have
+  attempt ordinal greater than one and start in the window.
   Neither count identifies the reason, provider-internal retries or rework
   launched on a new thread. All observed usage contributes, including follow-ups.
 - Review delegations use the anchored T3 prompt prefix
   `Act as the review sub-agent for `. Review usage is a subset of usage for
   children whose entire delegation history matches. Other phrasing and mixed
   threads are excluded from this subset. Follow-up work can change purpose.
-  With a shadow database, a review-only child with one linked trial and
+  With a shadow database, a single-delegation review child with one linked trial and
   a known primary or adversarial slot contributes to `linked_review_heads`.
   `review_rounds` counts distinct commit heads only when all active review
   children have one overlapping review delegation and one such link and
