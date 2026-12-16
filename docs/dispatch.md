@@ -1,5 +1,7 @@
 # Shadow dispatch
 
+For live managed launches use [subscription allocation](allocation.md). The commands below remain observational.
+
 Start with the [T3 activity report](t3-dispatch-report.md) for retrospective
 coverage of Claude and Codex. The local Python policy proposes one action
 without launching agents, invoking an API, changing permissions or reserving

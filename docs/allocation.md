@@ -1,0 +1,92 @@
+# Subscription allocation
+
+For managed T3 launches with a choice of provider or model, run this local
+preflight once per intended child. This is a host instruction, not a hook.
+It cannot intercept unrelated clients, change a running model, enable a
+subscription or grant permission. Native calls with fixed roles and direct
+user choices keep their pins. Never spend another member's allowance.
+
+## Operator setup
+
+Opt in with a private `~/.claude/dispatch/pool.json` (0600, directory 0700).
+Use only verified, authorized subscription instances from the live T3 catalog.
+Replace both placeholders. Omit a disabled or unverified instance entirely.
+
+```json
+{"instances":[
+  {"id":"codex_EXAMPLE","vendor":"codex","slots":6},
+  {"id":"claudeAgent_EXAMPLE","vendor":"claude","slots":4}
+]}
+```
+
+Use the actual T3 instance IDs, not account names. Each instance has 1–16
+slots. Disable by moving the pool file aside. The original host rules and
+[shadow tools](dispatch.md) still work. No changes to hooks or credentials.
+
+## Caller protocol
+
+Run only within existing permissions and budgets. When a director cannot
+run this check, keep its existing rules and let PMs preflight their workers.
+
+1. Obey user, host, review and spending rules first. Check live capabilities
+   as the host directs. Exclude unsupported models, unavailable instances,
+   paid API routes and any instance outside the requested scope. If none are
+   eligible, queue. Pass `--available ID` for each eligible instance
+   or `--catalog` with a live approved map on stdin. Omit only if all pool
+   entries qualify. Pin `--vendor` or `--instance` when
+   required. Use a stable opaque work key covering repo, task, base, scope,
+   criteria and policy version. Do not send briefs, tokens or secrets.
+2. Run the preflight. Pass the head on revision-specific work. For a known
+   failed launch reconcile any partial writes before retry, then supply
+   `--retry --instance ORIGINAL_ID`. A switch needs explicit authorization.
+   The following examples reserve real slots. Substitute verified IDs.
+
+```sh
+a="$HOME/.claude/agent-framework/tools/dispatch/allocate"
+"$a" implement repo42-unit7-v1 --risk small
+"$a" extract repo42-map-v1 --risk small --vendor claude
+"$a" review repo42-pr8-v1 --risk risky --head "$HEAD_SHA" --author codex --slot primary --fresh
+"$a" release "$LEASE"
+```
+
+3. Only `spawn` authorizes proceeding to the host's normal launch checks.
+   With `--catalog` supply JSON
+   `{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`
+   using only verified medium-capable choices, omitting unavailable tiers.
+   The host validates this input. The CLI copies the matching ID into
+   `target.model` without storing it. Otherwise fill that field at launch. For Claude
+   map small/normal/top to Haiku/Sonnet/Opus respectively. On Codex use the
+   approved lightweight family for small and standard Astra for normal/top.
+   Never inject the returned LiteLLM alias into a native model field. Use the
+   returned medium effort option without a speed boost. Keep native pins. If
+   no exact approved mapping exists, release and queue. Never guess a model.
+4. Launch once before `expires` (Unix seconds), release with the returned
+   lease when T3 records the launch or it is abandoned. Release also on error.
+   Never retry an exhausted seat automatically. Log confirmed limits with [capacity](dispatch.md).
+   Send `{"instance":"INSTANCE_ID","state":"exhausted"}` on stdin to
+   `~/.claude/agent-framework/tools/dispatch/agent-dispatch capacity`, replacing
+   the ID. Send state `available` only after verified recovery.
+   A launch lease expires in 120 seconds. It covers concurrent dispatch, not
+   the whole task. Check existing work before allocating again. For `join`,
+   locate the in-flight task, verify scope and follow host wait instructions.
+   For `queue`, save a handoff and wake condition. For `manual` or an error,
+   check the constraints under [routing policy](model-routing.md). No
+   automatic launch on any of these results.
+
+Status uses a tool. For a still-eligible warm owner, `--warm --instance ID`
+allows inline work within scope. Extract uses small, implement normal,
+debug/design top. Risky non-review and unknown work stay manual. Review
+requires a full head, known author, fresh context and a named slot. Primary
+always crosses vendors. Adversarial requires risky and uses the other vendor
+from primary. Run both required slots independently. Quota exceptions need
+separate panel adjudication. An allocation is never a review verdict.
+
+The allocator prefers the least occupied eligible instance, then Codex for
+implementation and Claude otherwise. It reads local T3 running/queued runs
+and native subagents only, plus outstanding reservations. One slot per
+multi-slot instance and the sixth shared Claude slot are reserved for reviews.
+Queued jobs count until reconciled. This snapshot cannot account for
+external clients or measure quota. Unknown
+headroom remains unknown. Blocked instances stay excluded until a confirmed
+`available` signal. The private shadow database holds temporary hashed lease,
+instance and work IDs, vendor and expiry. Expired records clear on allocation.
