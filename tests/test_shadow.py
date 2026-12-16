@@ -47,6 +47,7 @@ class Shadow(unittest.TestCase):
             self.call("outcome", result="rework", tokens=100)
         self.call("request", "probe", synthetic=True, **SAMPLE)
         self.call("outcome", "probe", result="first_pass")
+        self.assertEqual(self.call("report")["missing"], {"clef":1, "jev":0})
         report = self.call("report")["by_source"]
         self.assertEqual(report["parent"]["agree"], report["jev"]["disagree"])
         self.assertEqual(report["parent"]["agree"], dict(samples=1, first_pass=0, failed=0,
@@ -82,6 +83,36 @@ class Shadow(unittest.TestCase):
             self.call("predict", source="clef")
         self.web.assert_not_called()
 
+        self.assertEqual(self.call("report")["failures"], [dict(reason="daily-spend", source="clef", count=1)])
+        self.call("request", "probe", synthetic=True, **SAMPLE)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.call("predict", "probe", source="clef")
+        self.assertEqual(self.call("report")["failures"][0]["count"], 1)
+
+    def test_legacy_and_skip_integrity(self):
+        self.db.executescript("""
+            DROP TABLE failures;
+            DROP TABLE allocations;
+            DROP TABLE candidates;
+        """)
+        self.assertEqual(self.call("report")["by_source"]["parent"]["agree"]["samples"], 1)
+        self.db.execute("INSERT INTO candidates VALUES(?,date('now'),'implement',NULL)",
+                        (shadow["dispatch"]._id("child"),))
+        self.db.commit()
+        for args in (dict(SAMPLE, synthetic=True), dict(SAMPLE, role="extract")):
+            with self.assertRaises(ValueError):
+                self.call("request", "child", **args)
+        with self.assertRaises(ValueError):
+            self.call("skip", "child", reason="secret")
+        self.call("skip", "child", reason="retry")
+        with self.assertRaises(ValueError):
+            self.call("skip", "child", reason="sensitive")
+        with self.assertRaises(ValueError):
+            self.call("request", "child", **SAMPLE)
+        for role in ("director", "pm"):
+            with self.assertRaises(ValueError):
+                self.call("request", "new", **dict(SAMPLE, role=role))
+
     def test_opt_in_and_budget(self):
         os.environ["SHADOW_LIVE"] = "0"
         with self.assertRaises(ValueError):
@@ -92,6 +123,7 @@ class Shadow(unittest.TestCase):
                                 [(i,) for i in range(300)])
         with self.assertRaises(ValueError):
             self.call("predict", source="clef")
+        self.assertEqual(self.call("report")["failures"], [dict(reason="weekly-cap", source="clef", count=1)])
         self.check.assert_not_called()
         self.web.assert_not_called()
 
@@ -115,6 +147,8 @@ class Shadow(unittest.TestCase):
                 self.call("predict", source=source)
         self.assertEqual(self.web.call_count, 2)
         self.assertEqual(self.call("report")["unresolved"], 2)
+        self.assertEqual(self.call("report")["failures"],
+                         [dict(source=s, reason="provider", count=1) for s in ("clef", "jev")])
 
 
 class ShadowCLI(unittest.TestCase):

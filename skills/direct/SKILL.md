@@ -27,16 +27,19 @@ the director runs no `~/.claude/bin` script except `slack-wait.sh`) writes the M
 hook flags that phrase and yes/no permission questions on Do-tier work.
 
 Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
-`limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context. Pick each PM's model yourself.
+`limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context.
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
 For managed T3 choices with a configured pool, follow
-`~/.claude/agent-framework/docs/allocation.md` before each launch. Use design
-for PM planning. Keep PM-only topology, user pins and guard budgets.
+`~/.claude/agent-framework/docs/allocation.md` before each PM launch. Run
+`~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog`
+with the eligible live catalog on stdin. Classify risk first, using `--risk risky`
+when applicable. Respect pins and guard budgets. Only `spawn` permits launch.
+Never bypass `manual` or `queue`. Release on handoff, abandonment or failure.
 Local concurrency only: run `~/.claude/bin/claude-inflight` before starting a Claude PM; stagger PM starts.
 Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
 Effort: every Claude agent runs at medium. High only for hard debugging, security review or design, and the
 brief then has a line `Effort: high because <reason>`; the `effort-guard` hook denies high without it.
-`delegate_task` always gets `target.options` `effort: medium` (unset inherits the parent's or the model
+Claude `delegate_task` always gets `target.options` `effort: medium` (unset inherits the parent's or the model
 default, and the hook denies it). Never put the keyword that maximises reasoning in a brief: it raises effort.
 Persist blocked work and its wake condition. Never spend another member's allowance or silently enable paid API fallback.
 Follow the delegation host's returned wait instruction. Top-level T3 alone registers `watch_pull_request`
@@ -59,7 +62,13 @@ that line as direct work). Put these lines in it:
   `Agent` use the pinned `subagent_type` and no `model` (it overrides the pinned one); through `delegate_task`
   start the brief with "Act as the `<type>` agent in `~/.claude/agents/<type>.md`".
 - Apply `~/.claude/agent-framework/docs/allocation.md` before managed T3 child launches
-  with a configured pool and a host choice. Release reservations on handoff or failure.
+  with a configured pool and a host choice. Run
+  `~/.claude/agent-framework/tools/dispatch/allocate ROLE KEY --risk small --catalog`
+  with the eligible live catalog on stdin. Use implement, extract, design, debug
+  or review as appropriate. For risky work use `--risk risky`. Follow review slot
+  and pin requirements. Only `spawn` permits launch. Never bypass `manual` or
+  `queue`. Release on handoff, abandonment or failure. Follow the optional
+  shadow sample and local skip protocol for candidate IDs.
 - Pick worker models by the work, not by price: well-defined, mechanical work on the normal tier; ill-defined
   work, design or hard debugging on the top tier, or a worker that spawns researchers first. Keep every chunk
   under about 200k tokens.

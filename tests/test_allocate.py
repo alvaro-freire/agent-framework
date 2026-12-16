@@ -42,6 +42,55 @@ class Allocate(unittest.TestCase):
     def cli(self, *args):
         return json.loads(subprocess.check_output([sys.executable, "-IB", TOOL, *args], env=self.env))
 
+    def shadow(self, command="report", **data):
+        return json.loads(subprocess.check_output([sys.executable, "-IB", TOOL.with_name("shadow"), command],
+                                                  input=json.dumps(data).encode(), env=self.env))
+
+    def test_coordination_and_implementer_alias(self):
+        for role in ("pm", "director", "implementer"):
+            self.assertEqual(self.cli(role, role, "--vendor", "claude")["reason"], "missing-risk")
+            self.assertEqual(self.cli(role, role, "--risk", "risky")["action"], "manual")
+            response = self.cli(role, role, "--risk", "small", "--vendor", "claude")
+            if role == "implementer":
+                self.assertEqual(self.cli("implement", role, "--risk", "small")["action"], "join")
+            else:
+                self.assertEqual((response["tier"], response["alias"]), ("top", "architect"))
+            self.assertEqual(response["target"]["options"], {"effort":"medium"})
+            self.cli("release", response["lease"])
+        self.assertEqual(self.shadow()["coverage"], [])
+
+    def test_coverage_counts_and_redaction(self):
+        self.cli("private-role", "private", "--risk", "small")
+        self.cli("pm", "private")
+        self.cli("pm", "private", "--risk", "invalid")
+        self.cli("extract", "private", "--risk", "small", "--available", "absent")
+        for i in range(3):
+            result = self.cli("implementer", "private", "--risk", "small")
+            self.cli("release", result["lease"])
+            self.cli("release", result["lease"])
+            if i == 0:
+                for _ in range(2):
+                    self.shadow("skip", request_id=result["request_id"], reason="unambiguous")
+            if i == 1:
+                self.shadow("request", request_id=result["request_id"], role="implement", risk="small",
+                            scope="single", complexity="routine", parent=dict(tier="normal", effort="medium"))
+        report = self.shadow()
+        self.assertCountEqual([row["status"] for row in report["coverage"]],
+                              ["requested", "unsampled", "skip:unambiguous"])
+        self.assertCountEqual([(r["role"],r["action"],r["reason"],r["count"]) for r in report["allocations"]],
+            [("unknown","manual","unsupported-role",1), ("pm","manual","missing-risk",1),
+             ("pm","manual","check-config-or-state",1), ("extract","queue","",1),
+             ("implement","spawn","candidate",3), ("release","released","",3),
+             ("release","release-failed","",3)])
+        data = self.pool.with_name("decisions.sqlite3").read_bytes()
+        for value in ("private", result["request_id"], result["lease"]):
+            self.assertNotIn(value.encode(), data)
+
+    def test_observation_failure_cannot_change_release(self):
+        self.pool.with_name("decisions.sqlite3").mkdir()
+        lease = self.cli("implement", "job", "--risk", "small")["lease"]
+        self.assertTrue(self.cli("release", lease)["released"])
+
     def test_live_catalog(self):
         def choose(data):
             return json.loads(subprocess.check_output([sys.executable, "-IB", TOOL, "design", "a",

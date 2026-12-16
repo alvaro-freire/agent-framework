@@ -19,7 +19,7 @@ to one seat, user or allowance. Missing counter keys mean zero.
   child ID. Native children count separately by `started_at`. App-owned child
   records supply metadata only. These counts do not measure unique conversations.
 - `effort` reflects requested options. `roles` matches only standard T3 review,
-  implementation and design prefixes in the first 48 characters of the
+  implementation and design prefixes or an anchored `Act as the PM` in the first 48 characters of the
   delegation prompt. Within one child thread, the launch and request must
   uniquely match each other within one second, preferring exact timestamps.
   Competing events outside the window still count when checking ambiguity. This heuristic does not establish risk, author identity or review

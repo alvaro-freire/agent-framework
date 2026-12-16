@@ -7,9 +7,10 @@ import time
 
 VERSION = 1
 TIERS = {"implement": "normal", "extract": "small", "design": "top",
-         "debug": "top", "review": "top"}
+         "pm": "top", "director": "top", "debug": "top", "review": "top"}
 ROLES = {"unknown": None, "status": None, "extract": "fast", "implement": "default",
-         "design": "architect", "debug": "reasoning", "review": "code-review"}
+         "pm": "architect", "director": "architect", "design": "architect",
+         "debug": "reasoning", "review": "code-review"}
 VENDORS = ("unknown", "claude", "codex", "cursor", "other")
 EFFORT = ("unknown", "low", "medium", "high", "xhigh", "max")
 
@@ -21,6 +22,14 @@ def private_path(filename):
     if root.is_symlink() or path.is_symlink() or root.stat().st_mode & 0o077:
         raise ValueError("private dispatch directory required")
     return path
+
+
+def coverage_schema(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS allocations(
+            day TEXT, role TEXT, action TEXT, reason TEXT, n INTEGER, PRIMARY KEY(day,role,action,reason));
+        CREATE TABLE IF NOT EXISTS candidates(id TEXT PRIMARY KEY, day TEXT, role TEXT, skip TEXT);
+    """)
 
 
 def open_db():
