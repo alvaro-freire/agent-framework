@@ -13,8 +13,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch
 
-TIERS = {"implement": "normal", "extract": "small", "design": "top",
-         "debug": "top", "review": "top"}
+TIERS = dispatch.TIERS
 VENDORS = ("claude", "codex")
 MANUAL = {"action": "manual"}
 QUEUE = {"action": "queue"}

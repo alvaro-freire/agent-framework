@@ -101,3 +101,25 @@ external clients or measure quota. Unknown
 headroom remains unknown. Blocked instances stay excluded until a confirmed
 `available` signal. The private shadow database holds temporary hashed lease,
 model, instance and work IDs, vendor and expiry. Expired records clear on allocation.
+
+## Optional shadow sample after handoff
+
+For a new **small-risk implement or extract** launch where the right tier or
+effort is ambiguous, note your own proposal before preflight. If the operator
+has installed an executable `~/.claude/dispatch/clef-shadow`, after successful
+`spawn`, actual handoff and lease release, send it one JSON line as below.
+Only sample launches using the normal role tier and medium effort. Skip pins,
+retries, reviews, joins and sensitive work. Use a stable opaque ID per child.
+
+```sh
+s="$HOME/.claude/dispatch/clef-shadow"
+echo '{"request_id":"example7","role":"implement","risk":"small","scope":"single","complexity":"moderate","parent":{"tier":"normal","effort":"low"}}' | "$s"
+# At final disposition, using the same ID
+echo '{"request_id":"example7","result":"first_pass","tokens":8200}' | "$s" outcome
+```
+
+The optional private wrapper runs [shadow request and predict](dispatch.md#compare-decisions)
+and forwards outcomes. Its presence enables paid sampling under the limits
+below in that guide. Never use its output to change a target, authorize work,
+retry, alter effort or revise a verdict. Skip on failure and continue the
+normal workflow. Without that wrapper no new step is required.
