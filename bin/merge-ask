@@ -2,10 +2,11 @@
 """Write the MERGE-ASK line for a PR that waits on a person's merge.
 
     merge-ask <pr-url> --after "<what to do once it is merged>" [--thread <id>] [--fallback <id>]
-              [--inbox-heading "<heading>"]
+              [--inbox-heading "<heading>"] [--reopen]
 
 --thread defaults to $T3CODE_THREAD_ID (the thread that waits; `none` when unset).
---auto creates a watched placeholder only if absent. Manual calls refine open asks.
+--auto creates a watched placeholder only if absent. Manual calls refine open asks
+or start a fresh watch after expiry. Use --reopen only after a closed PR reopens.
 A new line is appended under `## <heading>` (default "Merge asks") in today's inbox
 (~/.claude/inbox/<date>.md) with the same O_APPEND + flock as the hooks, and printed.
 bin/merge-watch marks it and wakes the thread when the PR is merged. After writing it,
@@ -32,15 +33,24 @@ def load_watch():
 
 def existing(w, inbox, pr):
     # Include historical records outside the watcher's polling window.
+    latest = active = None
     for path in sorted(inbox.glob("*.md"), reverse=True):
         if path.is_symlink() or not path.is_file():
             continue
         with path.open(encoding="utf-8", newline="") as f:
             fcntl.flock(f, fcntl.LOCK_SH)
-            for raw in f:
+            for raw in reversed(f.readlines()):
                 parsed = w.parse(raw)
                 if parsed and dict(parsed[1])["pr"].lower() == pr.lower():
-                    return path, raw.rstrip("\n"), parsed
+                    entry = path, raw.rstrip("\n"), parsed
+                    state = dict(parsed[1]).get("state")
+                    if state == "merged":
+                        return entry
+                    if state == "open" and not active:
+                        active = entry
+                    if not latest:
+                        latest = entry
+    return active or latest
 
 
 def record(w, inbox, a, after):
@@ -48,9 +58,11 @@ def record(w, inbox, a, after):
     if found:
         path, raw, (indent, pairs) = found
         fields = dict(pairs)
-        if a.auto or fields.get("state") != "open":
+        state = fields.get("state")
+        if a.auto or not (state in ("open", "expired") or (state == "closed" and a.reopen)):
             return raw
-        fields.update(after=after, readiness="ready")
+    if found and state == "open":
+        fields.update(after=after, readiness="ready", asked=w.iso_min(w.now_utc()))
         if a.thread:
             fields["thread"] = a.thread
         if a.fallback:
@@ -74,7 +86,9 @@ def record(w, inbox, a, after):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="merge-ask", description=__doc__.split("\n")[0])
     ap.add_argument("pr")
-    ap.add_argument("--auto", action="store_true", help="create a watched placeholder only if absent")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--reopen", action="store_true", help="start a new watch after the PR reopened")
+    mode.add_argument("--auto", action="store_true", help="create a watched placeholder only if absent")
     ap.add_argument("--after", required=True)
     ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or None)
     ap.add_argument("--fallback")

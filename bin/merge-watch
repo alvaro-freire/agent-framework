@@ -4,9 +4,9 @@
 Run it every 2 minutes from launchd (templates/launchd/com.innogando.merge-watch.plist.example).
 It reads the `MERGE-ASK` lines agents wrote into ~/.claude/inbox/*.md (bin/merge-ask):
 
-    MERGE-ASK pr=<url> thread=<id|none> [fallback=<id>] state=open after="<next step>" asked=<UTC ISO minutes>
+    MERGE-ASK pr=<url> thread=<id|none> [fallback=<id>] state=open after="<next step>" asked=<UTC ISO minutes> [readiness="not ready yet"|ready]
 
-and for each line with state=open asks `gh pr view`. When the PR is merged or closed it
+Readiness is advisory. For each line with state=open the watcher asks `gh pr view`. When the PR is merged or closed it
 (a) rewrites only that line in place (state=merged sha=.. by=.. at=.. woke=pending), then
 (b) wakes the thread with `t3 thread send`, falling back to `fallback`, and finally marks
 woke=sent|fallback|dead|none|failed. Nobody reachable: a line under
@@ -232,11 +232,20 @@ def scan(cfg, today):
         if not name.endswith(".md") or not os.path.isfile(path):
             continue
         fd = date_of(name, path)
-        if fd is None or fd < cutoff:
+        if fd is None:
             continue
+        # A PM can renew one open ask in place in an old file. Ignore the
+        # other historical records, including stale pending wakes.
+        archived = fd < cutoff
+        if archived:
+            modified = date_of("", path)
+            if modified is None or modified < cutoff:
+                continue
         for raw in read_text(path).split("\n"):
             p = parse(raw)
             if p:
+                if archived and dict(p[1]).get("asked", "") < cutoff.isoformat():
+                    continue
                 out.append({"path": path, "raw": raw, "indent": p[0], "pairs": p[1], "file_date": fd})
     return out
 

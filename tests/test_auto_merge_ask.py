@@ -1,12 +1,13 @@
 """Bash PostToolUse fixtures with isolated inbox, config and watcher stubs."""
 from concurrent.futures import ThreadPoolExecutor
+import datetime
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-from test_merge_watch import ASK, Base, FALLBACK, PR, THREAD
+from test_merge_watch import ASK, Base, FALLBACK, PR, THREAD, ask_line
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks" / "auto-merge-ask.py"
 URL = "https://github.com/Innogando/k8s-infra/pull/1181"
@@ -27,9 +28,9 @@ class AutoMergeAskTests(Base):
         self.assertEqual(result.stdout, "")
         return result.stderr
 
-    def manual(self):
+    def manual(self, *args):
         subprocess.run([sys.executable, "-I", ASK, URL, "--after", "verify sync", "--fallback", FALLBACK,
-                        "--thread", "pm"], env=self.env(), capture_output=True, check=True, timeout=15)
+                        "--thread", "pm", *args], env=self.env(), capture_output=True, check=True, timeout=15)
 
     def test_create_once_and_wake_even_before_ready(self):
         self.assertEqual(self.hook("cd app && gh -R Innogando/k8s-infra pr create --draft",
@@ -88,10 +89,52 @@ class AutoMergeAskTests(Base):
             text = refined.replace("state=open", "state=" + state)
             old.write_text(text)
             self.hook()
-            if state != "open":
+            if state in ("closed", "merged"):
                 self.manual()
             self.assertEqual(old.read_text(), text)
             self.assertFalse(os.path.exists(self.inbox_file()))
+
+    def check_restart(self, state, *flags):
+        history = ask_line(pr=URL, state=state) + "\n"
+        self.write_inbox(history)
+        self.hook()
+        self.assertEqual(self.read_inbox(), history)
+        self.manual(*flags)
+        self.manual(*flags)
+        self.hook()
+        text = self.read_inbox()
+        self.assertTrue(text.startswith(history))
+        self.assertEqual(text.count("state=open"), 1)
+        self.set_pr(URL)
+        self.run_watch()
+        self.assertIn("state=merged", self.read_inbox())
+        self.assertEqual(len(self.calls("sent.log")), 1)
+        self.manual("--reopen")
+        self.assertNotIn("state=open", self.read_inbox())
+
+    def test_expired_history(self):
+        self.check_restart("expired")
+
+    def test_explicit_reopen(self):
+        self.check_restart("closed", "--reopen")
+
+    def check_renewal(self, age):
+        name = (datetime.date.today() - datetime.timedelta(days=age)).isoformat()
+        original = ask_line(pr=URL, days=age)
+        self.write_inbox(original + "\n", name)
+        self.hook()
+        self.assertEqual(self.read_inbox(name), original + "\n")
+        self.manual()
+        self.set_pr(URL)
+        self.run_watch()
+        self.assertIn("state=merged", self.read_inbox(name))
+        self.assertIn("verify sync", self.calls("sent.log")[0])
+
+    def test_manual_refinement_before_expiry_tick(self):
+        self.check_renewal(15)
+
+    def test_manual_refinement_in_archived_file(self):
+        self.check_renewal(365)
 
     def test_concurrent_manual_and_auto(self):
         with ThreadPoolExecutor(max_workers=6) as pool:
