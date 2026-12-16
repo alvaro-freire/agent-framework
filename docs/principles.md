@@ -74,7 +74,8 @@ actions into tiers once instead (`policies/autonomy.md`):
   merges, printing secrets).
 - **Ask**: one batched inbox file, each question with the default that applies if
   nobody answers. Work continues around it.
-- **Do and log**: an action log every write lands in, a daily digest, and a spend cap.
+- **Do and log**: an action log every write lands in, a daily digest, and a spend
+  cap for real money only (subscription agent work is not spend).
 - **Do**: everything reversible, without ceremony.
 
 ## Credits

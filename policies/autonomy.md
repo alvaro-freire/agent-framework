@@ -27,7 +27,11 @@ included, applies this directly. Pick the first tier that matches:
   messages (replies, questions, status) written in <name>'s first person.
   Spending the task needs, up to about <daily-cap>/day across all agents: before
   spending, run `spend-check.py <usd> --record "<what>"` (exit 0 = go, anything
-  else = Ask tier); never edit the spend files by hand. Rolling back your own change. The `action-log` hook
+  else = Ask tier); never edit the spend files by hand. Spend means real money only
+  (paid API or gateway runs, purchases, billable cloud): agent work on a subscription
+  (PMs, implementers, reviewers on subscription seats) is not spend, never goes
+  through `spend-check.py` and is never deferred because the cap is reached.
+  Rolling back your own change. The `action-log` hook
   records these in `~/.claude/agent-actions.jsonl`.
 - **Do**: everything else that's reversible. Read anything (prod read-only
   included), write code, push feature branches, open and comment on issues and
