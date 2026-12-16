@@ -1,0 +1,13 @@
+#!/bin/sh
+# Header command for the github_account gateway server (mcp-remote --header-command).
+# Hands the `gh` CLI login to GitHub's hosted MCP server as an Authorization header.
+# Nothing is stored here: the token comes from `gh auth token` each time it runs.
+# Set GH_USER to pick one of several gh accounts; otherwise the active account is used.
+set -eu
+PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+if [ -n "${GH_USER:-}" ]; then
+  token=$(gh auth token --hostname github.com --user "$GH_USER")
+else
+  token=$(gh auth token --hostname github.com)
+fi
+printf 'Authorization: Bearer %s\n' "$token"

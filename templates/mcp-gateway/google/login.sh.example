@@ -1,0 +1,7 @@
+#!/bin/sh
+# First Google sign-in (and every re-login): opens a browser, stores the refresh token.
+set -eu
+umask 077
+PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$root/oauth.py" login

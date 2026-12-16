@@ -1,0 +1,7 @@
+#!/bin/sh
+# Header command for the gmail, gdrive and gcalendar gateway servers: prints a fresh
+# access token as an Authorization header. mcp-remote re-runs it after a 401.
+set -eu
+PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$root/oauth.py" header

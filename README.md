@@ -54,7 +54,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
 | `policies/review-verdict.schema.json` | the reviewer output contract |
 | `templates/` | examples of the private `*.local.*` files and a `CLAUDE.md` snippet |
-| `templates/mcp-gateway/` | opt-in local MCP gateway (one login per service for every Claude seat and Codex): run script, `register.sh`, example `servers.json`, Slack app manifest, extra-seat script; `./install.sh --mcp-gateway` installs them, `templates/launchd/com.innogando.mcp-gateway.plist.example` keeps it running. See [docs/mcp-gateway-and-seats.md](docs/mcp-gateway-and-seats.md) |
+| `templates/mcp-gateway/` | opt-in local MCP gateway (one login per service for every Claude seat and Codex): run script, `register.sh`, example `servers.json` (Holded, HubSpot, Slack, GitHub, Gmail, Drive, Calendar), GitHub and Google header scripts, Slack app manifest, extra-seat script; `./install.sh --mcp-gateway` installs them, `templates/launchd/com.innogando.mcp-gateway.plist.example` keeps it running. See [docs/mcp-gateway-and-seats.md](docs/mcp-gateway-and-seats.md) |
 
 ## Merge watcher
 
