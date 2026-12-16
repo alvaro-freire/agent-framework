@@ -1,0 +1,15 @@
+{
+  "display_information": { "name": "Local MCP gateway", "description": "Local MCP gateway for Claude and Codex (user token)" },
+  "oauth_config": {
+    "redirect_urls": ["http://localhost:3403/oauth/callback"],
+    "scopes": { "user": [
+      "search:read.public","search:read.private","search:read.im","search:read.mpim","search:read.files","search:read.users",
+      "channels:history","groups:history","im:history","mpim:history",
+      "channels:read","groups:read","im:read","mpim:read",
+      "users:read","users:read.email","chat:write",
+      "canvases:read","canvases:write","files:read","reactions:read","reactions:write"
+    ] },
+    "pkce_enabled": true
+  },
+  "settings": { "token_rotation_enabled": true, "org_deploy_enabled": false, "socket_mode_enabled": false }
+}

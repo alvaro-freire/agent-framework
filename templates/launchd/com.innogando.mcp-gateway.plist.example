@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Keeps the local MCP gateway (~/.mcp-gateway/run.sh) running. ./install.sh with the mcp-gateway option renders
+     this file into ~/Library/LaunchAgents/ (HOME and LABEL placeholders filled in) and prints the
+     launchctl command; it loads nothing unless you also pass the load option. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>__LABEL__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.mcp-gateway/run.sh</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/.mcp-gateway/gateway.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.mcp-gateway/gateway.log</string>
+</dict>
+</plist>

@@ -1,0 +1,9 @@
+#!/bin/zsh
+# Local MCP gateway: one login per service, shared by every Claude seat and Codex.
+# Installed as ~/.mcp-gateway/run.sh by `./install.sh --mcp-gateway`; launchd runs it.
+# Needs: mcp-proxy (`uv tool install mcp-proxy`) and mcp-remote (`npm i -g mcp-remote@0.18.3`).
+export PATH=/opt/homebrew/bin:/usr/bin:/bin
+export MCP_REMOTE_CONFIG_DIR="$HOME/.mcp-gateway/auth"
+export MCP_PROXY_AUTH_TOKEN="$(cat "$HOME/.mcp-gateway/token")"
+exec "$HOME/.local/bin/mcp-proxy" --host 127.0.0.1 --port 8765 --pass-environment \
+  --named-server-config "$HOME/.mcp-gateway/servers.json"

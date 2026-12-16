@@ -9,11 +9,17 @@
 #
 # Anything it replaces is moved to ~/.claude/backup-<yyyy-mm-dd>/ first.
 # It never touches *.local.* files and is safe to run again.
-# Usage: ./install.sh [--dry-run] [--launchd [--load]]
+# Usage: ./install.sh [--dry-run] [--launchd] [--mcp-gateway] [--load]
 #   --launchd  also render templates/launchd/com.innogando.merge-watch.plist.example into
 #              ~/Library/LaunchAgents/ and print the `launchctl bootstrap` command; it loads
 #              nothing unless --load is also given (LAUNCHD_DIR and MERGE_WATCH_LABEL override
 #              the directory and label, for tests).
+#   --mcp-gateway  opt in to the local MCP gateway (docs/mcp-gateway-and-seats.md): copy
+#              templates/mcp-gateway/* into ~/.mcp-gateway (MCP_GATEWAY_DIR overrides it; files that
+#              exist are kept), create a random gateway token there if none exists (never printed),
+#              render templates/launchd/com.innogando.mcp-gateway.plist.example into
+#              ~/Library/LaunchAgents/ and print the `launchctl bootstrap` command. It loads nothing
+#              unless --load is also given (MCP_GATEWAY_LABEL overrides the label).
 #
 # It refuses to run from a git worktree (a checkout whose .git is a file):
 # that would point the live hooks at unreviewed code. Install from the main
@@ -26,14 +32,16 @@ backup="$claude/backup-$(date +%Y-%m-%d)"
 dry=false
 from_worktree=false
 launchd=false
+mcpgw=false
 load=false
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry=true ;;
     --from-worktree) from_worktree=true ;;
     --launchd) launchd=true ;;
+    --mcp-gateway) mcpgw=true ;;
     --load) load=true ;;
-    *) echo "unknown option: $arg (usage: ./install.sh [--dry-run] [--launchd [--load]])" >&2; exit 2 ;;
+    *) echo "unknown option: $arg (usage: ./install.sh [--dry-run] [--launchd] [--mcp-gateway] [--load])" >&2; exit 2 ;;
   esac
 done
 if [ -f "$repo/.git" ] && ! $from_worktree; then
@@ -74,7 +82,7 @@ link "$repo" "$claude/agent-framework"
 for f in agent-framework.local.json projects.local.md; do
   [ -e "$claude/$f" ] || echo "note   $claude/$f is missing; start from templates/${f%%.*}.local.example.${f##*.}"
 done
-if $load && ! $launchd; then echo "--load needs --launchd" >&2; exit 2; fi
+if $load && ! $launchd && ! $mcpgw; then echo "--load needs --launchd or --mcp-gateway" >&2; exit 2; fi
 if $launchd; then
   label="${MERGE_WATCH_LABEL:-com.innogando.merge-watch}"
   agents="${LAUNCHD_DIR:-$HOME/Library/LaunchAgents}"
@@ -102,5 +110,49 @@ if $launchd; then
   else
     echo "to load it, run: $cmd"
   fi
+fi
+if $mcpgw; then
+  gw="${MCP_GATEWAY_DIR:-$HOME/.mcp-gateway}"
+  label="${MCP_GATEWAY_LABEL:-com.innogando.mcp-gateway}"
+  agents="${LAUNCHD_DIR:-$HOME/Library/LaunchAgents}"
+  plist="$agents/$label.plist"
+  tpl="$repo/templates/launchd/com.innogando.mcp-gateway.plist.example"
+  src="$repo/templates/mcp-gateway"
+  if $dry; then
+    echo "would: copy $src -> $gw (keeping existing files), create $gw/token if missing, render $tpl -> $plist"
+  else
+    mcp_remote="$(command -v mcp-remote || echo /opt/homebrew/bin/mcp-remote)"
+    mkdir -p "$gw/auth" "$agents"
+    chmod 700 "$gw" "$gw/auth"
+    put() {  # put <template> <destination name> [render]
+      local dst="$gw/$2"
+      if [ -e "$dst" ]; then echo "keep   $dst"; return; fi
+      if [ "${3:-}" = render ]; then
+        sed -e "s|__HOME__|$HOME|g" -e "s|__MCP_REMOTE__|$mcp_remote|g" "$src/$1" > "$dst"
+      else
+        cp "$src/$1" "$dst"
+      fi
+      echo "wrote  $dst"
+    }
+    put run.sh.example run.sh; chmod +x "$gw/run.sh"
+    put register.sh.example register.sh; chmod +x "$gw/register.sh"
+    put new-claude-seat.sh.example new-claude-seat.sh; chmod +x "$gw/new-claude-seat.sh"
+    put servers.example.json servers.json render
+    put slack-app-manifest.example.json slack-app-manifest.json
+    if [ -e "$gw/token" ]; then echo "keep   $gw/token"; else
+      (umask 077; openssl rand -hex 32 > "$gw/token"); echo "wrote  $gw/token (random, 0600)"
+    fi
+    sed -e "s|__HOME__|$HOME|g" -e "s|__LABEL__|$label|g" "$tpl" > "$plist"
+    echo "wrote  $plist"
+  fi
+  cmd="launchctl bootstrap gui/$(id -u) $plist"
+  if $load && ! $dry; then
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    $cmd
+    echo "loaded $label (stop it: launchctl bootout gui/$(id -u)/$label)"
+  else
+    echo "to load it, run: $cmd"
+  fi
+  echo "gateway: sign in per service and register clients; see docs/mcp-gateway-and-seats.md"
 fi
 echo "Hooks still need entries in $claude/settings.json; see README.md § Install."
