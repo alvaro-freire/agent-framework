@@ -115,3 +115,21 @@ class TokenReport(unittest.TestCase):
         self.assertNotIn("details", result)
         self.assertIsNone(result["usage"])
         self.assertEqual(result["unattributed_shared"]["total"], 23)
+
+    def test_two_reviewers_share_one_head(self):
+        shadow = self.home / "shadow.db"
+        db = sqlite3.connect(shadow)
+        db.execute("CREATE TABLE child_links(id, child_hash)")
+        db.execute("CREATE TABLE candidates(id, head_hash, slot)")
+        for slot in ("primary", "adversarial"):
+            prompt = json.dumps(dict(prompt="Act as the review sub-agent for private-task"))
+            self.db.execute(f"""INSERT INTO {PREFIX}subagents VALUES(?,'private-root',
+                ?,NULL,'app_owned','codex',?)""", (slot, START, prompt))
+            db.execute("INSERT INTO child_links VALUES(?,?)", (digest(slot), digest(slot)))
+            db.execute("INSERT INTO candidates VALUES(?,?,?)", (digest(slot), digest("head"), slot))
+        db.commit()
+        db.close()
+        result = self.report("--shadow-db", shadow)
+        self.assertEqual(result["review_rounds"], 1)
+        self.assertEqual(result["linked_review_children"], 2)
+        self.assertEqual(result["review_delegations"], 2)

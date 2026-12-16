@@ -4,9 +4,9 @@ import argparse
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
-import re
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
@@ -26,12 +26,20 @@ def utc(value):
 
 def trial_links(path):
     trials = defaultdict(list)
+    panels = {}
     if path:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             for trial, child in db.execute("SELECT id,child_hash FROM child_links ORDER BY id"):
                 if isinstance(trial, str) and re.fullmatch("[0-9a-f]{32}", trial):
                     trials[child].append(trial)
-    return trials
+            columns = {r[1] for r in db.execute("PRAGMA table_info(candidates)")}
+            if {"head_hash", "slot"} <= columns:
+                for trial, head, slot in db.execute("""
+                        SELECT id,head_hash,slot FROM candidates JOIN child_links USING(id)
+                        WHERE slot IN ('primary','adversarial')"""):
+                    if isinstance(head, str) and re.fullmatch("[0-9a-f]{32}", head):
+                        panels[trial] = (head, slot)
+    return trials, panels
 
 
 def index(db, since, until):
@@ -150,7 +158,7 @@ def measure(paths, vendor, since, until, diagnostics):
 
 
 def report(home, since, until, details, shadow_db):
-    trials = trial_links(shadow_db)
+    trials, panels = trial_links(shadow_db)
     path = home / ".t3/userdata/statev2.sqlite"
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
@@ -188,6 +196,8 @@ def report(home, since, until, details, shadow_db):
     totals = Counter()
     review_usage = Counter()
     review_children = 0
+    heads = set()
+    linked_reviews = 0
     activity = Counter()
     rows = []
     active = counts.keys() | usage.keys()
@@ -195,14 +205,20 @@ def report(home, since, until, details, shadow_db):
         totals.update(usage[child])
         activity.update(counts[child])
         review_only = roles[child] == {True}
+        ident = dispatch._id(child)
+        links = trials.get(ident, [])
+        panel = panels.get(links[0]) if review_only and len(links) == 1 else None
+        if panel:
+            heads.add(panel[0])
+            linked_reviews += 1
         if review_only:
             review_children += 1
             review_usage.update(usage[child])
         if details:
-            ident = dispatch._id(child)
             rows.append(dict(child=ident, review_only=review_only,
                              parents=sorted(map(dispatch._id, parents[child])),
-                             trials=trials.get(ident, []) if shadow_db else None,
+                             trials=links if shadow_db else None,
+                             head_hash=panel[0] if panel else None, slot=panel[1] if panel else None,
                              sessions=len(linked[child]),
                              missing_files=sum(ref not in files for ref in linked[child]),
                              shared_sessions=sum(len(owners[ref]) > 1 for ref in linked[child]),
@@ -215,7 +231,12 @@ def report(home, since, until, details, shadow_db):
                   delegations=activity["delegations"], runs=activity["runs"],
                   followup_runs=activity["followup_runs"], repeat_attempts=activity["repeat_attempts"],
                   review_delegations=activity["review_delegations"], review_children=review_children,
-                  review_usage=review_usage or None, review_rounds=None,
+                  review_usage=review_usage or None, linked_review_children=linked_reviews,
+                  linked_review_heads=len(heads),
+                  review_rounds=len(heads) if (heads and linked_reviews == review_children
+                                              == activity["review_delegations"]
+                                              and all(counts[c]["review_delegations"] == 1
+                                                      for c in active if roles[c] == {True})) else None,
                   usage=totals or None, unattributed_shared=ambiguous or None,
                   diagnostics=diagnostics)
     if details:
@@ -228,10 +249,8 @@ def main():
     parser.add_argument("--since", type=utc, required=True)
     parser.add_argument("--until", type=utc, default=datetime.now(timezone.utc))
     parser.add_argument("--details", action="store_true")
-    parser.add_argument("--shadow-db", type=Path, help="join child_links in --details")
+    parser.add_argument("--shadow-db", type=Path, help="join shadow trials and review heads")
     args = parser.parse_args()
-    if args.shadow_db and not args.details:
-        parser.error("--shadow-db requires --details")
     if args.until <= args.since:
         parser.error("--until must follow --since")
     print(json.dumps(report(Path.home(), args.since, args.until, args.details, args.shadow_db), sort_keys=True))

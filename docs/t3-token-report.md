@@ -7,7 +7,7 @@ tools/dispatch/t3-token-report --since 2026-12-16T18:08:00Z --until 2026-12-16T2
 ```
 
 The default JSON summary has fixed categories. Add `--details` for one row per
-child thread and `--shadow-db PATH` with it to list linked trial IDs from
+child thread and `--shadow-db PATH` to join linked trial IDs from
 `child_links`. The join uses the same 32 hex characters of SHA-256 as dispatch.
 A reused child can have several trials. Never multiply its usage by the number
 of links. Child and immediate parent hashes are stable and linkable. Keep
@@ -32,8 +32,13 @@ reads.
   `Act as the review sub-agent for `. Review usage is a subset of usage for
   children whose entire delegation history matches. Other phrasing and mixed
   threads are excluded from this subset. Follow-up work can change purpose.
-  Distinct review rounds are unknown because the sources lack reliable PR
-  head and panel identifiers.
+  With a shadow database, a review-only child with one linked trial and
+  a known primary or adversarial slot contributes to `linked_review_heads`.
+  `review_rounds` counts distinct commit heads only when all active review
+  children have one overlapping review delegation and one such link and
+  no other review delegations overlap. Otherwise it is unknown. This groups
+  both slots together and cannot distinguish repeated panels on the same
+  commit. Links describe the recorded assignment, not a verified verdict.
 - Each session contributes once across matching files. The earliest event per
   Claude message ID or Codex cumulative token total wins, including records
   before the window. Codex uses the last request's counters. Resets that
