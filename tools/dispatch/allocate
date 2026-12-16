@@ -16,21 +16,31 @@ import dispatch
 
 TIERS = dispatch.TIERS
 VENDORS = ("claude", "codex")
-MANUAL = {"action": "manual"}
+CATALOG_HELP = ('Pass a verified tier map on stdin, e.g. '
+                '{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}. '
+                'Omit unavailable tiers. Never pass raw provider arrays.')
 QUEUE = {"action": "queue"}
 PIN_CONFLICT = {"action": "manual", "reason": "pin-conflict"}
+
+
+class InvalidInput(ValueError):
+    """Only fixed reason codes may cross the CLI or observation boundary."""
+
+
+def manual(reason):
+    return dict(action="manual", reason=reason)
 
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         # Never echo supplied values or identifiers.
-        raise ValueError
+        raise InvalidInput("invalid-arguments")
 
 
 class Singleton(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         if getattr(namespace, self.dest) is not None:
-            raise ValueError
+            raise InvalidInput("duplicate-flag")
         setattr(namespace, self.dest, True if self.nargs == 0 else values)
 
 
@@ -41,10 +51,46 @@ def unique_object(pairs):
     return result
 
 
+def read_catalog():
+    try:
+        raw = sys.stdin.read()
+        catalog = json.loads(raw, object_pairs_hook=unique_object) if raw.strip() else None
+    except (ValueError, RecursionError, OSError):
+        raise InvalidInput("invalid-catalog-json")
+    if not raw.strip():
+        raise InvalidInput("empty-catalog")
+    def raw_provider(value):
+        return isinstance(value, dict) and any(
+            isinstance(value.get(field), list) for field in ("providers", "models"))
+
+    if isinstance(catalog, list) or raw_provider(catalog):
+        raise InvalidInput("raw-provider-catalog")
+    if not isinstance(catalog, dict):
+        raise InvalidInput("invalid-tier-map")
+    for name, mapping in catalog.items():
+        if raw_provider(mapping):
+            raise InvalidInput("raw-provider-catalog")
+        if not name.strip() or not isinstance(mapping, dict) or set(mapping) - set(TIERS.values()):
+            raise InvalidInput("invalid-tier-map")
+        for model in mapping.values():
+            if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}", model):
+                raise InvalidInput("invalid-tier-map")
+    return catalog
+
+
 def instances():
+    try:
+        return read_pool()
+    except OSError:
+        raise InvalidInput("pool-unavailable")
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise InvalidInput("invalid-pool")
+
+
+def read_pool():
     path = Path.home() / ".claude/dispatch/pool.json"
     if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
-        raise ValueError
+        raise OSError
     config = json.loads(path.read_text(), object_pairs_hook=unique_object)
     if not isinstance(config, dict) or set(config) != {"instances"} or not isinstance(config["instances"], list):
         raise ValueError
@@ -62,6 +108,13 @@ def instances():
 
 
 def live_load():
+    try:
+        return query_load()
+    except sqlite3.Error:
+        raise InvalidInput("t3-state-unavailable")
+
+
+def query_load():
     source = Path.home() / ".t3/userdata/statev2.sqlite"
     db = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=1)
     try:
@@ -74,7 +127,7 @@ def live_load():
               WHERE status IN ('running','queued') AND origin='provider_native'""")
         load = Counter(row[0] for row in rows)
         if any(not isinstance(name, str) or not name.strip() for name in load):
-            raise ValueError
+            raise InvalidInput("missing-active-instance")
         return load
     finally:
         db.close()
@@ -98,28 +151,35 @@ def allocate(db, args):
         return dict(action="manual", reason="missing-risk")
     if (args.instance is not None and not args.instance.strip()) or any(
             not item.strip() for item in args.available or []):
-        return MANUAL
+        return manual("invalid-instance")
     if args.head is not None and not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", args.head):
-        return MANUAL
+        return manual("invalid-head")
     vendor = args.vendor
     review = args.role == "review"
     if review:
-        if not (args.author and args.head and args.slot and args.fresh) or args.warm:
-            return MANUAL
+        if args.warm:
+            return manual("review-requires-fresh-context")
+        if not (args.author and args.head and args.slot and args.fresh):
+            return manual("review-requires-author-head-slot-fresh")
         primary = "claude" if args.author == "codex" else "codex"
         if args.slot == "adversarial" and args.risk != "risky":
-            return MANUAL
+            return manual("adversarial-requires-risky")
         panel = primary if args.slot == "primary" else ("codex" if primary == "claude" else "claude")
         if vendor and vendor != panel:
             return PIN_CONFLICT
         vendor = panel
-    elif (args.risk != "small" or args.author or args.slot or args.fresh
-          or (args.warm and not args.instance)):
-        return MANUAL
+    elif args.risk != "small":
+        return manual("risk-policy")
+    elif args.author or args.slot or args.fresh:
+        return manual("review-only-flags")
+    elif args.warm and not args.instance:
+        return manual("warm-requires-instance")
 
     catalog = args.catalog
     tier = TIERS[args.role]
     pool = instances()
+    if catalog and catalog.keys() - pool.keys():
+        raise InvalidInput("unknown-catalog-instance")
     if args.instance and (args.instance not in pool or
                           (vendor and vendor != pool[args.instance][0])):
         return PIN_CONFLICT
@@ -127,7 +187,7 @@ def allocate(db, args):
     now = int(time.time())
     db.execute("DELETE FROM leases WHERE expires<=?", (now,))
     if not args.key.strip():
-        return MANUAL
+        return manual("invalid-key")
     work = dispatch._id(json.dumps([args.key, args.role, (args.head or "").lower(), args.slot]))
     existing = db.execute("SELECT instance,model_hash FROM leases WHERE work=?", (work,)).fetchone()
     pending = list(db.execute("SELECT instance,vendor FROM leases"))
@@ -140,7 +200,7 @@ def allocate(db, args):
                 or (args.available and name not in args.available)):
             continue
         model = (catalog or {}).get(name, {}).get(tier)
-        if catalog is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}", model or ""):
+        if catalog is not None and model is None:
             continue
         key = dispatch._id(name)
         if existing:
@@ -174,7 +234,7 @@ def allocate(db, args):
     target = dict(providerInstanceId=name, options={option: "medium"})
     if catalog is not None:
         target["model"] = catalog[name][tier]
-    return dict(action="spawn", lease=token, expires=expires, vendor=kind,
+    return dict(action="spawn", lease=token, request_id=secrets.token_hex(16), expires=expires, vendor=kind,
                 tier=tier, alias=dispatch.ROLES[args.role], target=target)
 
 
@@ -187,15 +247,9 @@ def observe(args, result):
     reason = result.get("reason", "")
     if role == "release":
         action = "released" if result.get("released") else "release-failed"
-    request_id = None
-    if action == "spawn":
-        if role not in ("implement", "extract"):
-            reason = "outside-sample"
-        elif args.instance or args.vendor:
-            reason = "pinned"
-        else:
-            reason = "candidate"
-            request_id = secrets.token_hex(16)
+    request_id = result.get("request_id")
+    if request_id:
+        reason = "candidate"
     day = time.strftime("%Y-%m-%d", time.gmtime())
     with closing(sqlite3.connect(dispatch.private_path("decisions.sqlite3"), timeout=1)) as db:
         dispatch.coverage_schema(db)
@@ -203,15 +257,21 @@ def observe(args, result):
             db.execute("""INSERT INTO allocations VALUES(?,?,?,?,1)
                 ON CONFLICT(day,role,action,reason) DO UPDATE SET n=n+1""", (day, role, action, reason))
             if request_id:
-                db.execute("INSERT INTO candidates VALUES(?,?,?,NULL)", (dispatch._id(request_id), day, role))
-    if request_id:
-        result["request_id"] = request_id
+                head_hash = dispatch._id(args.head.lower()) if role == "review" else None
+                db.execute("INSERT INTO candidates(id,day,role,risk,head_hash,slot) VALUES(?,?,?,?,?,?)",
+                           (dispatch._id(request_id), day, role, args.risk, head_hash, args.slot))
 
 
 if __name__ == "__main__":
-    parser = Parser(description=__doc__, allow_abbrev=False)
+    parser = Parser(description=__doc__, allow_abbrev=False,
+                    formatter_class=argparse.RawDescriptionHelpFormatter,
+                    epilog=CATALOG_HELP + """
+extract → small, implement → normal, all other launch roles → top
+allocate implement KEY --risk small --catalog < verified-tiers.json
+allocate review KEY --risk risky --author claude --head HEAD_SHA --slot primary --fresh --catalog < verified-tiers.json
+allocate release LEASE""")
     parser.add_argument("role", help=", ".join((*TIERS, "implementer (= implement)", "status", "release")))
-    parser.add_argument("key")
+    parser.add_argument("key", help="opaque work key, or lease token for release")
     parser.add_argument("--risk", action=Singleton, choices=["small", "risky"],
                         help="required except for status and release")
     parser.add_argument("--vendor", action=Singleton, choices=VENDORS)
@@ -228,15 +288,20 @@ if __name__ == "__main__":
         if args.role == "implementer":
             args.role = "implement"
         if args.catalog:
-            args.catalog = json.load(sys.stdin, object_pairs_hook=unique_object)
-            if not isinstance(args.catalog, dict) or any(not isinstance(m, dict) for m in args.catalog.values()):
-                raise ValueError
+            args.catalog = read_catalog()
         with dispatch.open_db() as db:
             result = allocate(db, args)
+    except InvalidInput as error:
+        result = manual(str(error))
+        if str(error) == "unknown-catalog-instance":
+            result["hint"] = "Use only configured pool instance IDs. " + CATALOG_HELP
+        elif str(error) in ("empty-catalog", "invalid-catalog-json", "invalid-tier-map", "raw-provider-catalog"):
+            result["hint"] = CATALOG_HELP
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
-        result = dict(action="manual", reason="check-config-or-state")
+        result = manual("dispatch-state-unavailable")
     try:
         observe(args, result)
     except (OSError, sqlite3.Error, ValueError):
+        result.pop("request_id", None)  # No unbound samples after a failed candidate insert.
         print("allocate: local counts unavailable", file=sys.stderr)
     print(json.dumps(result))

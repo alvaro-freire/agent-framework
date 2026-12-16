@@ -13,9 +13,14 @@ and a brief that opens with "Act as the PM" (see `direct`).
 For each managed T3 choice with a configured pool, follow
 `~/.claude/agent-framework/docs/allocation.md`. Run
 `~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog`
-with the eligible live catalog on stdin. Use `--risk risky` for risky work.
+with a verified tier map on stdin
+`{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`.
+Omit unavailable tiers. Never pass raw providers. Use `--risk risky` for risky work.
 Only `spawn` permits launch. Never bypass `manual` or `queue`. Release on handoff,
-abandonment or failure. Include the direct skill's PM brief preflight instructions.
+abandonment or failure.
+Follow allocation.md for each non-sensitive handoff with the opt-in
+`clef-shadow` wrapper, including pins and PMs. Keep each request ID for
+the actual outcome at completion. Record local skips as directed. Include the direct skill's PM brief preflight instructions.
 
 ## Where things are
 

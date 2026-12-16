@@ -115,10 +115,22 @@ experiment with no network or credentials, run the following in a scratch home.
 - `request` records the allocator's role tier at medium effort and the
   parent's independent proposal. Output contains only state and fixed typed
   questions for [decision models](https://developers.cloudflare.com/workers-ai/concepts/decision-models/).
-  Use implement, extract, design, debug or review, small risk (risky allowed only for review), scope
+  Use implement, extract, design, debug, pm, director or review,
+  risk small or risky, scope
   single/multi/cross_repo, complexity routine/moderate/novel, tier
   small/normal/top and effort low/medium/high. Set `"synthetic":true`
   for a probe excluded from reports. Spend limits still apply.
+  For real launches, optionally include `child_thread_id` on the local
+  request to link [measured usage](t3-token-report.md). Only its hash is
+  saved in a separate table. Neither the ID nor its hash goes to providers.
+  Keep the same fields on replay. Linked allocator IDs must match both
+  role and risk. Review reservations also store the slot and a hash of
+  the lowercase head locally for grouping usage by revision. Neither
+  field goes to providers. Existing candidates migrate as small risk
+  with unknown revision and slot. The migration adds columns in place.
+  On rollback an old allocator's positional candidate insert fails, so
+  coverage and sampling are unavailable until upgraded again. Keep the
+  database to preserve spend reservations.
 - Before outcome, `import` a normalized choice from clef or jev, or run
   `predict` with just `request_id` and `source` to call the provider.
   One prediction per source per child. Identical records replay, conflicts
@@ -133,8 +145,9 @@ experiment with no network or credentials, run the following in a scratch home.
   would have performed. Unresolved counts attempts without predictions.
 - `allocations` groups allocator calls by UTC day, role, action and reason.
   Unknown role text is discarded. Spawns are reservations, not confirmed
-  handoffs. Pinned and outside-sample spawns are excluded from `coverage`,
-  which groups candidate IDs by reservation day, role and status. A status
+  handoffs. From upgrade, all spawns including pins enter `coverage`
+  when local tracking succeeds. It groups candidates by reservation day,
+  role and status. External requests have no reservation. A status
   of `requested` records a matching real request, `skip:REASON` records an
   [explicit skip](allocation.md#optional-shadow-sample-after-handoff) and
   `unsampled` means neither has been recorded. Tracking starts on upgrade.
