@@ -62,7 +62,9 @@ class AutoMergeAskTests(Base):
         self.assertIn("pr=" + URL, self.read_inbox())
 
     def test_multiline_chain_after_independent_statements(self):
-        for command in ("cd app && gh pr create &&\n gh pr view",
+        for command in ('S=/tmp/foo\ncd app && gh pr create -R Innogando/k8s-infra --base main '
+                        '--head fix/wif --title "fix(rumi-app): drop WIF" --body-file $S/k-body.md --assignee @me',
+                        "cd app && gh pr create &&\n gh pr view",
                         "set -eu\ncd app || exit 1\ngh pr create --body-file note.md &&\n gh pr view",
                         "git status || true; gh pr create --body-file - <<EOF\nbody\nEOF"):
             with self.subTest(command=command):
@@ -75,6 +77,16 @@ class AutoMergeAskTests(Base):
                        "( ! gh pr create )", "true || (gh pr create)", "gh pr create || true"):
             with self.subTest(suffix=suffix):
                 self.hook(f"echo {URL}; {suffix}", exitCode=0)
+                self.assertFalse(os.path.exists(self.inbox_file()))
+
+    def test_earlier_url_without_direct_create_output(self):
+        for suffix in ("command -v gh pr create", "env gh pr create", "gh pr create -dh",
+                       "gh pr create -dw", "gh pr create --title -R --help",
+                       "gh pr create $opts", "gh pr create >&2", "gh pr create > /dev/stderr",
+                       "gh pr create 1>&2-", "gh pr create 1<&2", "gh pr create &> /dev/stderr",
+                       "gh pr create >&2 && gh pr view", "gh pr create && env gh pr view"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.hook(f"echo {URL}; {suffix}", exitCode=0), "")
                 self.assertFalse(os.path.exists(self.inbox_file()))
 
     def test_earlier_success_can_skip_create(self):

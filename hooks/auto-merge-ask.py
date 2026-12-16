@@ -27,6 +27,47 @@ def may_end_shell(parser, words):
     return False
 
 
+REPO_FLAGS = {"-R", "--repo"}
+CREATE_VALUES = REPO_FLAGS | {
+    "-a", "--assignee", "--attach", "-B", "--base", "-b", "--body", "-F", "--body-file",
+    "-H", "--head", "-l", "--label", "-m", "--milestone", "-p", "--project", "--recover",
+    "-r", "--reviewer", "-T", "--template", "-t", "--title",
+}
+CREATE_SWITCHES = {"-d", "--draft", "-e", "--editor", "-f", "--fill", "--fill-first",
+                   "--fill-verbose", "--no-maintainer-edit"}
+
+
+def direct_gh(segment):
+    words, redirs, _ = segment
+    # The guard unwraps commands and treats stderr as a terminal. Here only
+    # literal invocations with stdout intact can account for a URL in stdout.
+    if any(fd not in ("", "0") or op not in ("<", "<<", "<<-", "<<<") for op, fd, _ in redirs):
+        return []
+    return [word.value for word in words]
+
+
+def direct_create(argv):
+    # Consume values in place. Stripping global options anywhere can hide
+    # --help, e.g. when -R itself is the title. Skip clusters and unknown flags.
+    if not argv or argv[0] != "gh":
+        return False
+    args = iter(argv[1:])
+    creating = False
+    for arg in args:
+        if not creating and arg == "pr":
+            if next(args, None) != "create":
+                return False
+            creating = True
+            continue
+        flag, equals, value = arg.partition("=")
+        if flag in (CREATE_VALUES if creating else REPO_FLAGS):
+            if not equals and next(args, None) is None:
+                return False
+        elif not creating or flag not in CREATE_SWITCHES or (equals and value not in ("true", "false")):
+            return False
+    return creating
+
+
 def created_pr(guard, command, urls):
     parser = guard["shellparse"]
     commands = [c for c in parser.walk(command) if not c.depth and not c.captured]
@@ -56,14 +97,10 @@ def created_pr(guard, command, urls):
         return False
     # Only trust the last command's output. A plain follow-up view is
     # supported when there is exactly one candidate across both commands.
-    cmd = commands[-1]
-    if cmd.argv == ["gh", "pr", "view"] and start < len(commands) - 1 and len(urls) == 1:
-        cmd = commands[-2]
-    if cmd.name != "gh" or cmd.stdout_to() or cmd.pipe_next:
-        return False
-    args, _ = guard["gh_args"](cmd.argv)
-    skip = ("--dry-run", "--help", "-h", "--web", "-w")
-    return args[:2] == ["pr", "create"] and not any(a.split("=")[0] in skip for a in args)
+    argv = direct_gh(segments[-1])
+    if argv == ["gh", "pr", "view"] and start < len(segments) - 1 and len(urls) == 1:
+        argv = direct_gh(segments[-2])
+    return direct_create(argv)
 
 
 def main(event):
