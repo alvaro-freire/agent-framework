@@ -102,6 +102,18 @@ class T3DispatchReport(unittest.TestCase):
         self.assertNotIn(b"private", output)
         self.assertEqual(json.loads(output)["instances"][-1]["errors"], {"exhausted": 1})
 
+    def test_usage_limit_notice_with_either_apostrophe(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        for apostrophe in ("’", "'"):
+            with self.subTest(apostrophe=apostrophe):
+                notice = f"You{apostrophe}ve hit your usage limit. Try again later."
+                db.execute("UPDATE orchestration_v2_projection_turn_items SET payload_json=?",
+                           (json.dumps({"failure": {"message": notice}}),))
+                db.commit()
+                self.assertEqual(json.loads(self.report())["instances"][-1]["errors"],
+                                 {"exhausted": 1})
+
     def test_shadow_idempotent_and_no_capacity_writes(self):
         self.report("--shadow")
         self.report("--shadow")

@@ -125,6 +125,8 @@ def report(source, since, until, shadow):
         )
         SELECT provider,provider_instance_id,
           max(CASE WHEN msg LIKE '%out of credits%' THEN 2
+                   WHEN msg LIKE 'you''ve hit your usage limit%'
+                     OR msg LIKE 'you’ve hit your usage limit%' THEN 2
                    WHEN msg LIKE '%rate limit%' AND EXISTS (
                      SELECT 1 FROM {PREFIX}messages m
                      WHERE m.run_id=failures.run_id AND m.role='assistant'

@@ -25,8 +25,9 @@ to one seat, user or allowance. Missing counter keys mean zero.
   Competing events outside the window still count when checking ambiguity. This heuristic does not establish risk, author identity or review
   eligibility. Other roles and absent effort stay unknown.
 - `errors` counts distinct runs with failed error items updated in the interval,
-  even for runs requested earlier. “Out of credits” counts as exhaustion. A
-  “rate limit” failure also counts as exhaustion if an assistant message for
+  even for runs requested earlier. “Out of credits” and failures beginning
+  with “You've hit your usage limit” (straight or curly apostrophe) count as
+  exhaustion. A “rate limit” failure also counts as exhaustion if an assistant message for
   that run starts with the provider notice “You've hit your org's monthly
   spend limit”. Only the match is used. Remaining rate limits count as
   throttles. Exhaustion takes precedence over throttles and other failures.
