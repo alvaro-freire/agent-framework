@@ -5,7 +5,11 @@ import re
 import sys
 
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
-FAILURE = re.compile(r"\b(?:fail(?:ed|ure|ures)?|fatal|error|panic|traceback|\w+(?:Error|Exception))\b"
+# Common summaries put zero counts either before or after their labels.
+# Remove those pairs for matching only. Keep other failures on the same line.
+LABEL = r"(?:fail(?:ed|ure|ures)?|errors?)"
+ZERO = re.compile(rf"\b(?:0+\s+{LABEL}|{LABEL}\s*[:=]\s*0+)\b", re.I)
+FAILURE = re.compile(rf"\b(?:{LABEL}|fatal|panic|traceback|\w+(?:Error|Exception))\b"
                      r"|^not ok\b|[✗✖×]", re.I)
 
 
@@ -38,7 +42,7 @@ def main():
     kept = {}
     diagnostic = None
     for i, line in enumerate(lines(sys.stdin.buffer)):
-        if diagnostic is None and FAILURE.search(line):
+        if diagnostic is None and FAILURE.search(ZERO.sub(" ", line)):
             diagnostic = i
             kept.update(list(tail)[-2:])
         if i < 2 or (diagnostic is not None and i < diagnostic + 8):

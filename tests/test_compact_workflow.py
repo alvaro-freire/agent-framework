@@ -20,6 +20,16 @@ class CompactLog(unittest.TestCase):
         self.assertNotIn(b"\x1b", result)
         self.assertLess(len(result), 8192)
 
+    def test_zero_counts_do_not_displace_a_real_failure(self):
+        noise = b"progress\n" * 50
+        zeros = b"Tests run: 3, Failures: 0, Errors: 0\n0 failed, 0 errors\nfailures=0\n"
+        for message in (b"Traceback (most recent call last):", b"Failures: 0, Errors: 1",
+                        b"0 errors, 10 failed", b"failures=2"):
+            with self.subTest(message=message):
+                data = zeros + noise + message + b"\nreal context\n" + noise
+                result = subprocess.check_output([TOOLS / "compact-log"], input=data)
+                self.assertIn(message + b"\nreal context", result)
+
     def test_long_lines_and_no_final_newline(self):
         data = (b"x" * 1000000 + b"\n") * 12 + b"\xffdone"
         result = subprocess.check_output([TOOLS / "compact-log"], input=data)
