@@ -59,6 +59,13 @@ SPELLINGS = {
     "brace": ["eval {co,kubectl\\ --context\\ gke_x_prodcluster\\ delete\\ pod\\ x\\;:}proc",
               "eval {c,:}oproc " + P, "eval c{o,x}p{r,y}oc " + P, "eval co{p..p}roc " + P,
               "eval {x,{c,y}o}proc " + P],
+    # PR #82 round 3 (review round 2). R2 F1: `$'` paired across quotes and
+    # comments; the whole line is decoded too (also `printf '\x63…' | bash`).
+    "whole_line_decode": ["echo \"$'\"; eval $'\\x63oproc " + P + "'", "echo '$'; eval $'\\x63oproc " + P + "'",
+                          "echo hi #$'\neval $'\\x63oproc " + P + "'", "printf '\\x63oproc " + P + "' | bash"],
+    # R2 N1: expansions with quotes or `case` inside, caught by the backstop.
+    "backstop": ["eval co$(: \")\")proc " + P, "eval co$(case x in x) ;; esac)proc " + P,
+                 "eval co${x#\"}\"}proc " + P],
     # Fail closed: a brace word past BRACE_BUDGET counts as coproc (no coproc here).
     "brace_over_budget": ["eval echo " + "{a,b}" * 30 + "; " + P],
     # F5: words built from expansions that may be empty.
@@ -91,6 +98,11 @@ NOT_COPROC = [
     "kubectl --context dev get pods", "echo procco",
     "curl -d '{\"a\":1,\"b\":[{\"c\":2,\"d\":3},{\"e\":4}]}' https://x", "ls {src,tests}/*.py",
     "echo $'\\x41\\u0042'", "echo ${HOME}/proc", "echo {a,b}{c,d}", "cat /proc/cpuinfo",
+    # round 3: R1 M1 stepped range skips `p`; R2 N2 minified JSON in a quoted data heredoc
+    "printf '%s\\n' co{o..q..2}roc", "echo co{q..o..2}roc",
+    "cat > f.json <<'EOF'\n" + '{"a":{"b":[1,2,3],"c":"proc","d":{"e":"co","f":[{"g":1,"h":2},{"i":3}]}},' * 40
+    + "{}\nEOF",
+    "git commit -m 'config: process'", "cat config.json | jq '.proc'",
 ]
 
 
@@ -226,6 +238,33 @@ class CoprocFalseDenies(HookCase):
                     self.assertIsNone(self.run_hook({
                         "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
                         "tool_input": {"command": cmd}, "cwd": self.dir}, hook))
+
+    def test_director_stepped_range_stays_free(self):  # round 3, R1 M1
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        sid = "dir-77-step"
+        self.run_hook({"session_id": sid, "hook_event_name": "UserPromptSubmit",
+                       "prompt": "/direct ship the thing"}, "director-guard.py")
+        for _ in range(3):
+            self.run_hook({"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Read",
+                           "tool_input": {"file_path": "/repo/src/app.py"}, "cwd": "/repo"}, "director-guard.py")
+        self.assertIsNone(self.run_hook({"session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                         "tool_input": {"command": "printf '%s\\n' co{o..q..2}roc"},
+                                         "cwd": "/repo"}, "director-guard.py"))
+
+    def test_nested_braces_scan_is_linear(self):  # round 3, R1 M2 (77fb535: > 4 min)
+        import time
+        t = time.time()
+        shellparse.mentions_coproc("echo copr, " + "{" * 20000 + "}" * 20000)
+        self.assertLess(time.time() - t, 1.0)
+
+    def test_long_lines_stay_under_a_second(self):  # round 3, R1 M2
+        import time
+        m = 1 << 19  # half a megabyte: linear, so well under 1 s even on a loaded machine
+        for cmd in ("echo copr " + "{a," * (m // 3) + "}" * (m // 3), "echo " + "{" * (m // 2) + "copr," + "}" * (m // 2),
+                    "$'\\x41'" * (m // 7), ";co$" * (m // 4), "cat > f <<'EOF'\n" + '{"co":"proc","a":[{"b":1}]},' * (m // 28)):
+            t = time.time()
+            shellparse.mentions_coproc(cmd)
+            self.assertLess(time.time() - t, 1.0)
 
     def test_director_still_frees_plain_bookkeeping(self):
         self.write_config({"director_guard": {"enforce_from": PAST}})

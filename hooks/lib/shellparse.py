@@ -58,13 +58,20 @@ MAX_DEPTH = 6
 
 # #77: the guards deny (or count as own work) any line with a `coproc` word in
 # any spelling instead of modelling the keyword. mentions_coproc() checks the
-# line in up to four forms: as written and with `$'…'` decoded (bash rules,
-# one escape at a time), each once as is and once with every expansion
-# (`$x`, `$1`, `$@`, `${…}`, `$(…)`, `` `…` ``) removed, since
-# `eval "co$x"proc` runs the keyword when $x is empty. In each form a `$`
-# before a quote is dropped (`co$""proc`), then quotes and backslashes.
-# Unquoted brace expansion (`{co,:}proc`, `co{p..p}roc`) is expanded per word;
-# a word past the expansion budget counts as coproc (fail closed).
+# line in up to six forms: as written, with each `$'…'` decoded (bash rules,
+# one escape at a time) and with the WHOLE line decoded that way (quote and
+# comment context ignored: `echo "$'"; eval $'\x63oproc'`, `printf '\x63oproc'
+# | bash`), each once as is and once with every expansion (`$x`, `$1`, `$@`,
+# `${…}`, `$(…)`, `` `…` ``) removed, since `eval "co$x"proc` runs the
+# keyword when $x is empty. In each form a `$` before a quote is dropped
+# (`co$""proc`), then quotes and backslashes. Backstop (no modelling): a word
+# that starts `co` and reaches a `$`, backquote, `{`, `(`, quote or
+# backslash, with `proc` after a closing `)`, `}`, `]`, backquote, quote or
+# backslash later on the line, counts as coproc (`co$(: ")")proc`).
+# Unquoted brace expansion (`{co,:}proc`, `co{p..p}roc`) is expanded per word
+# when the line has the letters c, o, p, r (or a `..` range), outside data
+# heredoc bodies with a quoted delimiter; past the budget it counts as coproc
+# (fail closed).
 # A word boundary is whitespace, a shell metacharacter or one of `!{}$=`, so
 # `coprocess` or `fix/coproc-77` do not match.
 _ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
@@ -75,10 +82,13 @@ _ANSI_HEX = {"x": re.compile(r"[0-9A-Fa-f]{1,2}"), "u": re.compile(r"[0-9A-Fa-f]
 _ANSI_OCT = re.compile(r"[0-7]{1,3}")
 _DOLLAR_QUOTE = re.compile(r"\$(?=['\"])")
 _VAR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]")
-_LETTER_RANGE = re.compile(r"^([A-Za-z])\.\.([A-Za-z])(?:\.\.-?\d+)?$")
+_LETTER_RANGE = re.compile(r"^([A-Za-z])\.\.([A-Za-z])(?:\.\.([-+]?\d+))?$")
 _WORD_END = set(" \t\n;&|()<>")
-BRACE_BUDGET = 200000  # characters of brace expansion per line before failing closed
+BRACE_BUDGET = 400000  # characters of brace scanning per line before failing closed
 COPROC_WORD = re.compile(r"(?:^|[\s;&|()<>{}!`$=])coproc(?=$|[\s;&|()<>{}`])")
+_BACKSTOP_CO = re.compile(r"(?:^|[\s;&|()<>{}!`$=])co[^\s;&|()<>{}!`$='\"\\]*[$`{(\"'\\]")
+_BACKSTOP_PROC = re.compile(r"[)}\]`\"'\\]proc(?=$|[\s;&|()<>{}`'\"\\])")
+_SHELLY = re.compile(r"\b(?:eval|source|bash|zsh|dash|ksh|sh)\b|(?:^|[\s;&|(])\.\s")
 
 
 def _ansi_c_decode(body):
@@ -211,15 +221,16 @@ def _brace_group(word):
             commas[stack[-1]].append(k)
         elif ch == "}" and stack:
             o = stack.pop()
-            inner = word[o + 1:k]
             if commas[o]:
                 cuts = [o] + commas[o] + [k]
                 return o, k, [word[a + 1:b] for a, b in zip(cuts, cuts[1:])]
-            m = _LETTER_RANGE.match("".join(c for c, _s in inner))
-            if m:
-                lo, hi = ord(m.group(1)), ord(m.group(2))
-                step = 1 if hi >= lo else -1
-                return o, k, [[(chr(c), False)] for c in range(lo, hi + step, step)]
+            if 4 <= k - o - 1 <= 24:  # `a..z` or `a..z..N`: never copy a long slice
+                m = _LETTER_RANGE.match("".join(c for c, _s in word[o + 1:k]))
+                if m:
+                    lo, hi = ord(m.group(1)), ord(m.group(2))
+                    inc = abs(int(m.group(3) or 1)) or 1  # bash: sign ignored, 0 means 1
+                    step = inc if hi >= lo else -inc
+                    return o, k, [[(chr(c), False)] for c in range(lo, hi + (1 if step > 0 else -1), step)]
     return None
 
 
@@ -242,15 +253,27 @@ def _brace_expand(word, budget):
     return out
 
 
-def _coproc_in(form):
-    """True when one form of the line has the word, plainly or after brace
-    expansion (or the expansion is too big to check)."""
+def _backstop(form):
+    """A word starting `co` that reaches an expansion or quote character, and
+    a `proc` after a closing character later on: counts as coproc."""
+    m = _BACKSTOP_CO.search(form)
+    return bool(m and _BACKSTOP_PROC.search(form, m.end() - 1))
+
+
+def _coproc_in(form, budget):
+    """True when one form of the line has the word, plainly, by the backstop
+    or after brace expansion (or the expansion is too big to check)."""
     form = _DOLLAR_QUOTE.sub("", form)
-    if COPROC_WORD.search(re.sub(r"[\\'\"]", "", form)):
+    plain = re.sub(r"[\\'\"]", "", form)
+    if COPROC_WORD.search(plain) or _backstop(form) or _backstop(plain):
         return True
     if "{" not in form or not ("," in form or ".." in form):
         return False
-    budget = [BRACE_BUDGET]
+    if ".." not in plain and not all(ch in plain for ch in "copr"):
+        return False
+    outer = strip_data_heredocs(form, quoted_only=True)
+    if not _SHELLY.search(outer):
+        form = outer  # brace expansion never happens in a data heredoc body
     for word in _words(form):
         if not any(syn and ch == "{" for ch, syn in word):
             continue
@@ -262,16 +285,27 @@ def _coproc_in(form):
 
 def mentions_coproc(command):
     """True when `command` has a `coproc` word in any spelling (see above).
-    Needs no parse; brace expansion is capped by BRACE_BUDGET."""
+    Needs no parse; brace expansion is capped by BRACE_BUDGET. The last
+    answer is kept: a hook asks twice about the same line."""
     if not isinstance(command, str):
         return False
+    if _COPROC_LAST[0] == command:
+        return _COPROC_LAST[1]
     text = command.replace("\\\n", "")
     forms = [text]
     if "$'" in text:
         forms.append(_ANSI_C.sub(lambda m: _ansi_c_decode(m.group(1)), text))
+    if "\\" in text:
+        forms.append(_ansi_c_decode(text))  # over-decoding only finds more
     for f in list(forms):
         forms.append(_drop_expansions(f))
-    return any(_coproc_in(f) for f in forms)
+    budget = [BRACE_BUDGET]
+    found = any(_coproc_in(f, budget) for f in dict.fromkeys(forms))  # each distinct form once
+    _COPROC_LAST[:] = [command, found]
+    return found
+
+
+_COPROC_LAST = [None, False]  # (command, answer) of the last mentions_coproc call
 
 
 class ParseError(ValueError):
@@ -899,9 +933,10 @@ def all_commands_partial(command):
 DATA_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
-def strip_data_heredocs(command):
+def strip_data_heredocs(command, quoted_only=False):
     """Text of `command` without heredoc bodies that are data (a PR body for
-    `gh`, a file for `cat >`). Bodies fed to a shell or interpreter stay."""
+    `gh`, a file for `cat >`). Bodies fed to a shell or interpreter stay, and
+    with `quoted_only` so do bodies with an unquoted delimiter (they expand)."""
     out, end, keep = [], None, False
     for line in command.split("\n"):
         if end is not None:
@@ -923,7 +958,8 @@ def strip_data_heredocs(command):
             while seg and (first in WRAPPERS or ASSIGN.match(seg[0])):
                 seg = seg[1:]
                 first = os.path.basename(seg[0]) if seg else ""
-            keep = first in SHELLS or first in INTERPRETERS or first in ("eval", "source", ".", "")
+            keep = first in SHELLS or first in INTERPRETERS or first in ("eval", "source", ".", "") or (
+                quoted_only and not m.group(1))
     return "\n".join(out)
 
 
