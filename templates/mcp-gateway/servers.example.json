@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "holded": {
+      "command": "__MCP_REMOTE__",
+      "args": ["https://mcp.holded.com/mcp", "3401"],
+      "env": { "MCP_REMOTE_CONFIG_DIR": "__HOME__/.mcp-gateway/auth" }
+    },
+    "hubspot": {
+      "command": "__MCP_REMOTE__",
+      "args": ["https://mcp.hubspot.com/", "3402",
+               "--static-oauth-client-info", "@__HOME__/.mcp-gateway/hubspot-client.json"],
+      "env": { "MCP_REMOTE_CONFIG_DIR": "__HOME__/.mcp-gateway/auth" }
+    },
+    "slack": {
+      "command": "__MCP_REMOTE__",
+      "args": ["https://mcp.slack.com/mcp", "3403",
+               "--static-oauth-client-info", "@__HOME__/.mcp-gateway/slack-client.json"],
+      "env": { "MCP_REMOTE_CONFIG_DIR": "__HOME__/.mcp-gateway/auth" }
+    }
+  }
+}

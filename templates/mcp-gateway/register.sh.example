@@ -1,0 +1,24 @@
+#!/bin/zsh
+# Usage: register.sh <name>
+# Point every Claude seat and Codex at gateway server <name> (a key of servers.json).
+# Seats: ~/.claude (default seat) plus each dir in CLAUDE_EXTRA_SEATS (space separated,
+# default ~/.claude-second; a seat without a .claude.json is skipped). Codex is skipped when `codex` is not installed.
+# The gateway token is read from ~/.mcp-gateway/token at run time; it is never printed.
+set -e
+N=${1:?usage: register.sh <name>}
+case "$N" in *[!a-z0-9_-]*) echo "bad server name: $N" >&2; exit 2;; esac
+T=$(cat "$HOME/.mcp-gateway/token")
+U="http://127.0.0.1:8765/servers/$N/mcp"
+for D in "" ${=CLAUDE_EXTRA_SEATS-$HOME/.claude-second}; do
+  if [ -n "$D" ] && [ ! -f "$D/.claude.json" ]; then echo "skip   $D (no seat; run claude auth login there first)"; continue; fi
+  if [ -n "$D" ]; then export CLAUDE_CONFIG_DIR=$D; else unset CLAUDE_CONFIG_DIR; fi
+  claude mcp remove -s user "$N" >/dev/null 2>&1 || true
+  claude mcp add -s user -t http "$N" "$U" -H "Authorization: Bearer $T" >/dev/null
+done
+unset CLAUDE_CONFIG_DIR
+if command -v codex >/dev/null 2>&1; then
+  codex mcp remove "$N" >/dev/null 2>&1 || true
+  mkdir -p "$HOME/.codex"
+  (umask 077; printf '\n[mcp_servers.%s]\nurl = "%s"\nhttp_headers = { Authorization = "Bearer %s" }\n' "$N" "$U" "$T" >> "$HOME/.codex/config.toml")
+fi
+echo "registered $N"

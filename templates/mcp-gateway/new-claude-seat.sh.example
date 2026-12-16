@@ -1,0 +1,15 @@
+#!/bin/zsh
+# Usage: new-claude-seat.sh [dir]   (default ~/.claude-second)
+# Creates an extra Claude seat directory that shares the framework: symlinks to the
+# default seat's CLAUDE.md, settings.json, hooks, skills, agents, plugins, projects and bin.
+# It does NOT link .claude.json: that file holds the account login and the MCP list, so
+# each seat keeps its own. After this: `CLAUDE_CONFIG_DIR=<dir> claude auth login`.
+set -e
+D=${1:-$HOME/.claude-second}
+mkdir -p "$D"
+for f in CLAUDE.md settings.json hooks skills agents plugins projects bin; do
+  [ -e "$HOME/.claude/$f" ] || { echo "skip   $f (missing in ~/.claude)"; continue; }
+  if [ -e "$D/$f" ] && [ ! -L "$D/$f" ]; then echo "keep   $D/$f (not a symlink)"; continue; fi
+  ln -sfn "$HOME/.claude/$f" "$D/$f"; echo "link   $D/$f"
+done
+echo "next:  CLAUDE_CONFIG_DIR=$D claude auth login"
