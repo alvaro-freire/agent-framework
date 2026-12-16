@@ -613,7 +613,8 @@ class RoundTwoGuardGit(R2Base):
         os.makedirs(lib, exist_ok=True)
         with open(os.path.join(lib, "shellparse.py"), "w") as f:
             f.write("def all_commands_partial(c):\n    raise RuntimeError('boom')\n"
-                    "def strip_data_heredocs(c):\n    return c\n")
+                    "def strip_data_heredocs(c):\n    return c\n"
+                    "def mentions_coproc(c):\n    return False\n")  # #77: evaluate() asks first
         self.assertDeny(self.sh("git add -A", hook=copy), "crash")
         self.assertDeny(self.sh("ls", hook=copy), "crash on any line")
 

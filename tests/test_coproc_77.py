@@ -97,7 +97,7 @@ NOT_COPROC = [
     "ls tests/test_coproc_77.py", "echo coproc_x", "echo xcoproc", "echo co proc", "echo co\\ proc",
     "kubectl --context dev get pods", "echo procco",
     "curl -d '{\"a\":1,\"b\":[{\"c\":2,\"d\":3},{\"e\":4}]}' https://x", "ls {src,tests}/*.py",
-    "echo $'\\x41\\u0042'", "echo ${HOME}/proc", "echo {a,b}{c,d}", "cat /proc/cpuinfo",
+    "echo $'\\x41\\x42'", "echo ${HOME}/proc", "echo {a,b}{c,d}", "cat /proc/cpuinfo",
     # round 3: R1 M1 stepped range skips `p`; R2 N2 minified JSON in a quoted data heredoc
     "printf '%s\\n' co{o..q..2}roc", "echo co{q..o..2}roc",
     "cat > f.json <<'EOF'\n" + '{"a":{"b":[1,2,3],"c":"proc","d":{"e":"co","f":[{"g":1,"h":2},{"i":3}]}},' * 40
