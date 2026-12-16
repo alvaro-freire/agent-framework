@@ -4277,13 +4277,14 @@ def sets_xtrace(c):
 def evaluate(command, cfg, cwd=None, tainted_files=None):
     global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
     _EVAL_COMMAND = command
-    _OUTER_LINE_OK = outer_line_ok(command)
+    _OUTER_LINE_OK = None  # set after the parse (outer_line_ok scans the whole input)
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
     it deletes or overwrites with something else are dropped from it."""
-    cmds = shellparse.all_commands(command)
+    cmds = shellparse.all_commands(command)  # first: raises TooLarge before any full-input scan
+    _OUTER_LINE_OK = outer_line_ok(command)
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
     line = {"ro_wrapper": any(re.search(r"(^|[/\s;&|(])" + re.escape(w) + r"\b", command)
@@ -4645,6 +4646,13 @@ def main():
     if command is None:
         return
     session = data.get("session_id")
+    if shellparse is not None:
+        try:
+            shellparse.too_large(command)  # before any scan of the input
+        except shellparse.TooLarge as exc:
+            record(data, {"would": "n/a", "kind": "error", "reason": repr(exc)[:200], "command": what(data)})
+            deny(TOO_LARGE.format(str(exc)))
+            return
     try:
         if shellparse is None:
             raise RuntimeError("shellparse unavailable")
@@ -4655,6 +4663,9 @@ def main():
             save_tainted(session, tainted)
     except Exception as exc:
         record(data, {"would": "n/a", "kind": "error", "reason": repr(exc)[:200], "command": what(data)})
+        if type(exc).__name__ == "TooLarge":  # no coarse rescan of an input too large to read in time
+            deny(TOO_LARGE.format(str(exc)))
+            return
         findings = coarse(command)  # names the matched pattern when there is one
         # Fail closed: a command whose quoting cannot be resolved, any parser
         # crash, or a parser that failed to import must not fall through to
@@ -4665,8 +4676,6 @@ def main():
             msg = None
         if shellparse is None:
             fallback = MISSING_PARSER
-        elif type(exc).__name__ == "TooLarge":
-            fallback = TOO_LARGE.format(str(exc))
         elif type(exc).__name__ == "RareConstruct":
             fallback = RARE.format(str(exc).split(": ", 1)[-1])
         elif type(exc).__name__ == "ParseDisagreement":

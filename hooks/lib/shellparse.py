@@ -803,25 +803,40 @@ class TooLarge(ParseError):
 # Bounds for the passes whose cost grows faster than the text:
 # - `_cut_heredocs` rescans all the shell text before each heredoc operator
 #   with `_in_quotes` (and maps every join of a line through its operators):
-#   at most 64 `<<` in the line, and at most `_MAX_HEREDOC_SCAN` characters
+#   at most 64 `<<` in the line, and at most `_MAX_HEREDOC_SCAN` bytes
 #   rescanned in all (counted before each rescan);
+# - `_close_pipelines` gives each command the whole rest of its pipeline, and
+#   the guards walk it per command: at most 256 `|` in the shell text
+#   (counted after the heredoc cut, so a body full of `|` is fine);
 # - every pass is linear, but `lex` runs twice when the line has a join or a
 #   heredoc (`_check_scanner`) and `walk` re-lexes each substitution level, so
 #   the shell text outside heredoc bodies is bounded too, and the whole input
 #   (bodies included) so that the cut itself stays short.
+# Sizes are UTF-8 bytes (a lone surrogate counts as 3).
 _MAX_HEREDOC_OPS = 64
+_MAX_PIPES = 256
 _MAX_HEREDOC_SCAN = 128 << 10
 _MAX_TEXT = 512 << 10
 _MAX_SHELL_TEXT = 32 << 10
 
 
-def _too_large(command):
-    if len(command) > _MAX_TEXT:
-        raise TooLarge("too large to check in time: over %d KiB" % (_MAX_TEXT >> 10))
+def _nbytes(s):
+    return len(s) if s.isascii() else len(s.encode("utf-8", "surrogatepass"))
+
+
+def too_large(command):
+    """Raise TooLarge when `command` is over the bounds a hook can check
+    before any other work: the input size and the number of `<<`.
+    Cheap (one encode and one count); hooks may call it first."""
+    if len(command) > _MAX_TEXT or _nbytes(command) > _MAX_TEXT:
+        raise TooLarge("too large to check in time: over %d KiB (UTF-8 bytes)" % (_MAX_TEXT >> 10))
     ops = command.count("<<")
     if ops > _MAX_HEREDOC_OPS:
         raise TooLarge("too large to check in time: %d `<<` (heredoc operators; at most %d)"
                        % (ops, _MAX_HEREDOC_OPS))
+
+
+_too_large = too_large
 
 
 def _cut_heredocs(command):
@@ -838,7 +853,7 @@ def _cut_heredocs(command):
     # returned of each join, of each trailing backslash it left (and why), and
     # of each heredoc operator it cut.
     joins, kept, cuts, base = [], [], [], 0
-    rescanned = 0  # characters `_in_quotes` rescans for heredoc operators (`_MAX_HEREDOC_SCAN`)
+    rescanned = 0  # bytes `_in_quotes` rescans for heredoc operators (`_MAX_HEREDOC_SCAN`)
     while i < len(lines):
         parts = [lines[i]]
         i += 1
@@ -869,10 +884,11 @@ def _cut_heredocs(command):
                 break
             if before is None:
                 before = "\n".join(out) + "\n" if out else ""
-            rescanned += len(before) + m.start()
+                before_b = _nbytes(before)
+            rescanned += before_b + _nbytes(line[: m.start()])
             if rescanned > _MAX_HEREDOC_SCAN:
                 raise TooLarge("too large to check in time: its heredoc operators would rescan over "
-                               "%d KiB of shell text" % (_MAX_HEREDOC_SCAN >> 10))
+                               "%d KiB (UTF-8 bytes) of shell text" % (_MAX_HEREDOC_SCAN >> 10))
             if _in_quotes(before + line, len(before) + m.start()):
                 pos = m.end()
                 continue
@@ -928,9 +944,12 @@ def _cut_heredocs(command):
             if not quoted and re.search(r"\$[({[]|`", bodies[key]):
                 _rare_shapes(bodies[key])  # an unquoted body expands these
     text = "\n".join(out)
-    if len(text) > _MAX_SHELL_TEXT:
-        raise TooLarge("too large to check in time: over %d KiB of shell text outside heredoc bodies"
-                       % (_MAX_SHELL_TEXT >> 10))
+    if len(text) > _MAX_SHELL_TEXT or _nbytes(text) > _MAX_SHELL_TEXT:
+        raise TooLarge("too large to check in time: over %d KiB (UTF-8 bytes) of shell text outside "
+                       "heredoc bodies" % (_MAX_SHELL_TEXT >> 10))
+    pipes = text.count("|")
+    if pipes > _MAX_PIPES:
+        raise TooLarge("too large to check in time: %d `|` (pipeline links; at most %d)" % (pipes, _MAX_PIPES))
     _rare_shapes(text)
     if joins or kept or cuts:
         _check_scanner(text, joins, kept, cuts)
@@ -962,11 +981,21 @@ def _rare(why):
     raise RareConstruct("rare construct the shells read differently: " + why)
 
 
+_DOLLAR_RUN = re.compile(r"\${2,}['{]")
+
+
 def _rare_joins(command):
     """Fail closed on a backslash-newline whose removal makes `((`, `))`, `$(`,
     `${` or `$[`, or puts a `#` at the join (`(\\⏎(`: bash joins and may read
     arithmetic, zsh runs subshells). Checked on the raw text, before any
-    quote or comment state, so it holds whichever way a shell reads the line."""
+    quote or comment state, so it holds whichever way a shell reads the line.
+    Also fails closed on a run of two or more `$` right before `'` or `{`:
+    bash reads `$$` (the PID) and then a plain quote or brace, while this
+    parser read `$` and then `$'…'` or `${…}`. (`$$"` is left alone: `$"…"`
+    and `"…"` quote alike, so both readings agree, and `"…$$"` is common.)"""
+    m = _DOLLAR_RUN.search(command)
+    if m:
+        _rare("`%s` (bash reads `$$` and then a plain `%s`)" % (m.group(0), m.group(0)[-1]))
     if "\\\n" not in command:
         return
     for m in re.finditer(r"(?:\\\n)+", command):
@@ -984,6 +1013,31 @@ def _prefix(s, chars):
         n += c in chars
         out.append(n)
     return out
+
+
+def _single_quoted(s):
+    """The spans of the single-quoted strings in `s`, when reading them is
+    trivially safe; else None. Single quotes are literal in bash and zsh, but
+    `s` must hold nothing that changes where they start or end for some shell
+    or for this scanner: a backtick, `$'`, a backslash before a quote, a
+    heredoc operator, a double quote outside single quotes, a `#` that could
+    start a comment outside single quotes, or an unterminated quote."""
+    if "`" in s or "$'" in s or "<<" in s or re.search(r"\\['\"]", s):
+        return None
+    spans, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                return None
+            spans.append((i, j + 1))
+            i = j + 1
+            continue
+        if c == '"' or (c == "#" and (i == 0 or s[i - 1] in _WORD_START)):
+            return None
+        i += 1
+    return spans
 
 
 def _rare_shapes(s):
@@ -1005,7 +1059,11 @@ def _rare_shapes(s):
       depending on the shell and the scanner).
 
     Braces and parentheses are matched without regard to quotes or comments:
-    that is what makes it a floor whichever way a shell reads them."""
+    that is what makes it a floor whichever way a shell reads them. The one
+    exception: when `_single_quoted` finds the single-quoted strings safe to
+    read, a `((`, `)#`, `>#`, `<#` or `${…}` inside one is literal text and
+    skipped (`jq '((.a // 0) + 1)'`); `((` spans that start outside quotes
+    are still matched quote-blind (zsh looks for `))` without regard to them)."""
     if "$[" in s:
         _rare("`$[…]`")
     has_paren = "((" in s
@@ -1013,8 +1071,22 @@ def _rare_shapes(s):
     if not (has_paren or has_brace or "#" in s):
         return
     n = len(s)
-    for m in re.finditer(r"[)<>\r]#", s):
-        _rare("a `#` right after `%s`" % s[m.start()].replace("\r", "\\r"))
+    # `t` is `s` with the contents of single-quoted strings blanked out, when
+    # reading them is trivially safe (`_single_quoted`); else `t` is `s`.
+    spans = _single_quoted(s) if "'" in s else None
+    t = s
+    if spans:
+        parts, last = [], 0
+        for a, b in spans:
+            parts.append(s[last:a])
+            parts.append("_" * (b - a))
+            last = b
+        parts.append(s[last:])
+        t = "".join(parts)
+    for m in re.finditer(r"[)<>\r]#", t):
+        _rare("a `#` right after `%s`" % t[m.start()].replace("\r", "\\r"))
+    has_paren = "((" in t
+    has_brace = "${" in t
     if not (has_paren or has_brace):
         return
     # Quote-blind matching of ( ) and { } in one pass each.
@@ -1047,6 +1119,8 @@ def _rare_shapes(s):
             dsub.append(dsub[-1] + (s[i] == "$" and s[i + 1 : i + 2] == "("))
         for m in re.finditer(r"(?=\(\()", s):
             i = m.start()
+            if t[i] != "(":
+                continue  # inside a single-quoted string: literal in bash and zsh
             k = pmatch.get(i + 1)
             if k is None or s[k + 1 : k + 2] != ")" or pmatch.get(i) != k + 1:
                 _rare("`((` not closed by `))` (subshells for some shells, arithmetic for others)")
@@ -1060,7 +1134,18 @@ def _rare_shapes(s):
             if b - a > 1 and dsub[b - 1] - dsub[a]:
                 _rare("`$(…)` inside `((…))` (its command is not read)")
     if has_brace:
-        for m in re.finditer(r"\$\{", s):
+        if t is not s:  # match braces and count in `t`, where quoted text is blanked
+            bmatch, bst = {}, []
+            for i, c in enumerate(t):
+                if c == "{":
+                    bst.append(i)
+                elif c == "}" and bst:
+                    bmatch[bst.pop()] = i
+            bad, paren, btick = _prefix(t, "'\"\\`"), _prefix(t, "()"), _prefix(t, "`")
+            word_hash = [0]
+            for i, c in enumerate(t):
+                word_hash.append(word_hash[-1] + (c == "#" and i > 0 and t[i - 1] in _WORD_START))
+        for m in re.finditer(r"\$\{", t):
             a = m.end()
             e = bmatch.get(a - 1, n)
             if bad[e] - bad[a]:

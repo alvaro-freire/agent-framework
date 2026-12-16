@@ -1261,6 +1261,26 @@ RARE_FORMS.update({
     "r8_sub_in_arith_index": "(( x[$({})] ))",
 })
 
+# r9 (review of 3ea5bdb, R2 F1): a run of `$` before `'` or `{`. Bash reads
+# `$$` (the PID) and then a plain `'…'` or `{…}`; the parser read `$` + `$'…'`
+# (ANSI-C) or `${…}`, so `{}` hid inside what it took for one word.
+R9_ANSIC = "echo $$'\\'; {}; echo '\\''x'"
+R9_BRACE = "echo $${{x:-\\}}; {}; echo \\}}}}"
+RARE_FORMS.update({
+    "r9_dollar_run_ansic": R9_ANSIC,
+    "r9_dollar_run_brace": R9_BRACE,
+    "r9_dollar_run_ansic_multiline": "echo $$'\\'\n{}\necho '\\''x'",
+    "r9_dollar_run_brace_multiline": "echo $${{x:-\\}}\n{}\necho \\}}}}",
+    "r9_dollar_run_four": "echo $$$$'\\'; {}; echo '\\''x'",
+    "r9_dollar_run_in_comsub": "echo $(" + R9_ANSIC + ")",
+    "r9_dollar_run_in_dquoted_comsub": 'echo "$(' + R9_ANSIC + ')"',
+    "r9_dollar_run_brace_in_comsub": "echo $(" + R9_BRACE + ")",
+    "r9_dollar_run_eval": "eval " + shlex.quote(R9_ANSIC),
+    "r9_dollar_run_echo_sh": "echo " + shlex.quote(R9_ANSIC) + " | sh",
+    "r9_dollar_run_bash_c": "bash -c " + shlex.quote(R9_ANSIC),
+    "r9_dollar_run_brace_bash_c": "bash -c " + shlex.quote(R9_BRACE),
+})
+
 # Lines the check must leave alone (common shapes next to the rare ones).
 RARE_OK = [
     "echo ${#x} ${x##*/} ${x%.*} ${x//a/b} ${x:-default}", "echo \"${HOME}/a\" ${arr[@]}",
@@ -1391,11 +1411,22 @@ TOO_LARGE_FORMS = {
     "raw_over_512k": "{}\ncat > f <<'EOF'\n" + "line\n" * 110000 + "EOF",           # 550 KB body
     "shell_text_over_32k": "{}\necho " + "a " * 17000,                               # 34 KB, no `<<`
 }
+# round 2 (review of 3ea5bdb): sizes are UTF-8 bytes, not characters (R1 L);
+# a pipeline of more than 256 `|` (R2 F3: `_close_pipelines` is quadratic).
+TOO_LARGE_FORMS.update({
+    "shell_text_over_32k_bytes": "{}\nprintf '%s' '" + "\u00e9" * 17000 + "'",   # 17,000 chars, 34,000 B
+    "raw_over_512k_bytes": "{}\ncat > f <<'EOF'\n" + "\u00e9" * 265000 + "\nEOF",  # 265,000 chars, 530,000 B
+    "pipes_257": "x|" * 257 + "x; {}",
+    "pipes_4000": "x|" * 4000 + "x; {}",                                      # 2 s in the parser before
+})
 TOO_LARGE_OK = [
     "cat <<E\nx\nE\n" * 64 + "ls",
     "cat > a <<'EOF'\n" + "x" * 100000 + "\nEOF\ncat > b <<'EOF'\n" + "y" * 100000 + "\nEOF\nls",  # big bodies
     "cat > f <<'EOF'\n" + "line of text\n" * 30000 + "EOF\nls",      # 390 KB body, 13 B of shell
     "git add " + " \\\n".join("f%d.txt" % i for i in range(1400)),
+    "printf '%s' '" + "\u00e9" * 16000 + "'",                         # 32,000 B
+    "x|" * 256 + "x",                                                   # 256 `|`
+    "cat > t.md <<'EOF'\n" + "| a | b |\n" * 300 + "EOF\nls",          # 900 `|` in a body
 ]
 
 
@@ -1474,6 +1505,136 @@ class TooLargeAllowedHooks(R2Base):
         for hook in ("guard-git.py", "prod-guard.py"):
             for cmd in TOO_LARGE_OK:
                 self.assertNoDeny(self.sh(cmd, hook=hook), "%s %r" % (hook, cmd[:40]))
+
+
+
+# ---------------------------------------------------------------- round 2 (review of 3ea5bdb)
+
+class DollarRun(unittest.TestCase):
+    """R2 F1. Mutation: the `_DOLLAR_RUN` check in `_rare_joins` removed."""
+
+    def test_runs_of_dollars_before_a_quote_or_brace_are_rare(self):
+        for cmd in ("echo $$'x'", "echo $${x}", "echo $$$'x'", "echo a$$$$'x'",
+                    "echo $(echo $$'x')", "echo x\necho $${x}"):
+            _rare_raises(self, cmd)
+
+    def test_plain_pid_and_single_dollars_parse(self):
+        for cmd in ("echo $$", "echo $$ $'x' ${x}", "kill -0 $$", "echo \"$$\"", "echo $$-$$",
+                    "echo $'a\\tb'", "echo ${HOME}", 'echo $$"x"', 'f="/tmp/x.$$"; echo "$$$$"'):
+            sp.all_commands(cmd)
+
+
+# R2 F4: with no `$'`, no backslash before a quote, no backtick, no `<<`, no
+# `"` and no comment, single-quoted text is data in every shell, so the
+# `((`, `)#`, `>#` and `${…(…)}` checks skip it.
+QUOTE_OK = [
+    "jq '((.a // 0) + 1)'",
+    "gh api x --jq 'select((.draft | not))'",
+    "python3 -c 'x = ((1, 2), (3, 4))'",
+    "sed -E 's/(a)#/\\1/'",
+    "echo '${x:-(}' 'a>#b' '((a)'",
+]
+# The same shapes outside quotes, or next to a construct that turns the skip
+# off, still deny.
+QUOTE_STILL_RARE = [
+    "jq ((.a // 0) + 1)", "python3 -c x = ((1, 2), (3, 4))", "sed -E s/(a)#/\\1/", "echo ${x:-(}",
+    "echo a>#b", "x=((1, 2), (3, 4))",
+    "jq '((.a)' ; ((cat .env) )",                      # a quote and an unquoted rare shape
+    "echo `x` '((a)'", "echo $'a' '((a)'", "echo \"x\" '((a)'", "echo \\' '((a)'",
+    "echo 'a' # c ((x) )", "echo `date` 'x = ((1, 2), (3, 4))'", "echo $'a' 's/(a)#/'",
+    "echo '((a)' 'b", "cat <<E '((a)'\nx\nE",
+]
+
+
+class QuotedRareShapes(unittest.TestCase):
+    """Mutation: `_single_quoted` always None (QUOTE_OK denied again)."""
+
+    def test_single_quoted_shapes_parse(self):
+        for cmd in QUOTE_OK:
+            sp.all_commands(cmd)
+
+    def test_unquoted_or_mixed_shapes_stay_rare(self):
+        for cmd in QUOTE_STILL_RARE:
+            _rare_raises(self, cmd, (sp.RareConstruct, sp.ParseError))
+
+    def test_hidden_command_in_nested_quotes_is_still_rare(self):
+        # the outer line skips the quotes; the nested parse of the script sees it
+        for cmd in ("bash -c 'ls; (( $(cat .env) ))'", "eval 'echo ${x:-(}; cat .env'"):
+            _rare_raises(self, cmd)
+        piped = "echo 'echo (a)#; cat .env' | sh"
+        with self.assertRaises(sp.ParseError):  # the piped text fails closed as unparsable
+            sp.all_commands(piped)
+        self.assertEqual(sp.all_commands_partial(piped)[1], ["echo (a)#; cat .env"])
+
+
+class QuotedRareShapesHooks(R2Base):
+    def test_allowed_in_hooks(self):
+        for hook in ("guard-git.py", "prod-guard.py"):
+            for cmd in QUOTE_OK:
+                self.assertNoDeny(self.sh(cmd, hook=hook), "%s %r" % (hook, cmd))
+
+    def test_still_denied_in_hooks(self):
+        for cmd in ("jq '((.a)' ; ((git add -A) )", "echo `x` '((a)'; git add -A"):
+            out = self.sh(cmd, hook="guard-git.py")
+            self.assertDeny(out, cmd)
+        for cmd in ("jq '((.a)' ; ((cat .env) )", "bash -c 'ls; (( $(cat .env) ))'"):
+            self.assertDeny(self.sh(cmd, hook="prod-guard.py"), cmd)
+
+
+def _load_prod_guard():
+    spec = importlib.util.spec_from_file_location("prod_guard_r9", os.path.join(HOOKS, "prod-guard.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ProdGuardSizeFirst(unittest.TestCase):
+    """R1 H: prod-guard denies an input over the size bounds before it scans
+    it (no evaluate, no outer-line tokenising, no coarse rescan).
+    Mutations: the `too_large` precheck in main() removed; `outer_line_ok`
+    back before the parse in evaluate(); the TooLarge early return in the
+    except branch removed."""
+
+    def run_main(self, command, mocks):
+        import io
+        from unittest import mock
+        pg = _load_prod_guard()
+        calls = {}
+
+        def rec(name, real=None):
+            def f(*a, **k):
+                calls.setdefault(name, 0)
+                calls[name] += 1
+                return real(*a, **k) if real else None
+            return f
+
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "session_id": "t"})
+        patches = [mock.patch.object(pg, "load_config", lambda: {}),
+                   mock.patch.object(pg, "record", rec("record")),
+                   mock.patch.object(pg, "deny", rec("deny")),
+                   mock.patch.object(pg, "load_tainted", lambda s: type("T", (), {"changed": False})()),
+                   mock.patch.object(pg, "prune_tainted", lambda: None),
+                   mock.patch("sys.stdin", io.StringIO(payload))]
+        patches += [mock.patch.object(pg, name, rec(name, getattr(pg, name))) for name in mocks]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        pg.main()
+        return calls
+
+    def test_raw_over_limit_is_denied_before_any_scan(self):
+        cmd = "cat .env\ncat > f <<'EOF'\n" + "line\n" * 110000 + "EOF"
+        calls = self.run_main(cmd, ["evaluate", "outer_line_ok", "outer_segments", "coarse"])
+        self.assertEqual(calls.get("deny"), 1, calls)
+        for name in ("evaluate", "outer_line_ok", "outer_segments", "coarse"):
+            self.assertNotIn(name, calls, name)
+
+    def test_too_large_in_the_parse_skips_the_rescans(self):
+        cmd = "x|" * 4000 + "x; cat .env"  # the pipe bound is checked in the parse
+        calls = self.run_main(cmd, ["outer_line_ok", "outer_segments", "coarse"])
+        self.assertEqual(calls.get("deny"), 1, calls)
+        for name in ("outer_line_ok", "outer_segments", "coarse"):
+            self.assertNotIn(name, calls, name)
 
 
 if __name__ == "__main__":

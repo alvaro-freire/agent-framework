@@ -12,6 +12,25 @@ from unittest import mock
 
 from test_guards import HOOKS, PAST, TODAY, HookCase
 
+
+def _remote_is_rare(cmd):
+    """True when the kubectl exec remote script (after `--`) is a #74 rare construct."""
+    import shlex
+    import sys
+    sys.path.insert(0, os.path.join(HOOKS, "lib"))
+    import shellparse
+    argv = shlex.split(cmd)
+    if "--" not in argv:
+        return False
+    remote = argv[argv.index("--") + 1:]
+    try:
+        shellparse.all_commands(" ".join(shlex.quote(a) for a in remote))
+    except shellparse.RareConstruct:
+        return True
+    except ValueError:
+        return False
+    return False
+
 K = "kubectl --context gke_x_prodcluster"
 AM = "amtool --alertmanager.url=http://localhost:9093"
 
@@ -551,6 +570,12 @@ class ProdExecReadOnly(HookCase):
             if any(r["kind"] == "error" and r.get("reason", "").startswith("RareConstruct(") for r in new):
                 continue  # #74 option (b): `(( $(…) ))` is a rare construct, denied before any route
             kinds = {r["kind"] for r in new}
+            if _remote_is_rare(cmd):
+                # #74 option (b): the rare construct sits in the single-quoted remote
+                # script, so the outer line parses; exec_leak cannot parse the remote
+                # and fails closed, which the secret rule owns.
+                self.assertIn("secret", kinds, cmd)
+                continue
             # `env` / `printenv` are owned by the secret rule, the rest are prod-exec
             self.assertTrue(kinds & {"prod-exec", "secret"}, cmd)
             if "&&" not in cmd:  # in the two-exec line the first exec is allowed
