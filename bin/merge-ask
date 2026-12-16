@@ -14,6 +14,7 @@ bin/merge-watch marks it and wakes the thread when the PR is merged. After writi
 finish your turn; do not poll and never ask the person to say "merged".
 """
 import argparse
+import datetime
 import fcntl
 import importlib.machinery
 import importlib.util
@@ -32,26 +33,42 @@ def load_watch():
     return mod
 
 
+def history_key(fields):
+    # Watcher updates happen in place, so file dates do not order events.
+    state = fields.get("state")
+    stamps = []
+    for key in ("asked", "started") if state == "open" else ("asked", "started", "at"):
+        try:
+            dt = datetime.datetime.fromisoformat(fields[key].replace("Z", "+00:00"))
+        except (KeyError, ValueError):
+            continue
+        stamps.append(dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc))
+    when = max(stamps, default=datetime.datetime.min.replace(tzinfo=datetime.timezone.utc))
+    # Prefer terminal history on ties. File and line order break remaining ties.
+    priority = {"open": 0, "expired": 1, "closed": 2, "merged": 4}
+    return when, priority.get(state, 3)
+
+
 def existing(w, inbox, pr):
     # Include historical records outside the watcher's polling window.
-    latest = active = None
-    for path in sorted(inbox.glob("*.md"), reverse=True):
+    latest = latest_key = None
+    for path in sorted(inbox.glob("*.md")):
         if path.is_symlink() or not path.is_file():
             continue
         with path.open(encoding="utf-8", newline="") as f:
             fcntl.flock(f, fcntl.LOCK_SH)
-            for raw in reversed(f.readlines()):
+            for raw in f:
                 parsed = w.parse(raw)
-                if parsed and dict(parsed[1])["pr"].lower() == pr.lower():
-                    entry = path, raw.rstrip("\n"), parsed
-                    state = dict(parsed[1]).get("state")
-                    if state == "merged":
-                        return entry
-                    if state == "open" and not active:
-                        active = entry
-                    if not latest:
-                        latest = entry
-    return active or latest
+                if not parsed:
+                    continue
+                fields = dict(parsed[1])
+                if fields["pr"].lower() != pr.lower():
+                    continue
+                key = history_key(fields)
+                if latest_key is None or key >= latest_key:
+                    latest_key = key
+                    latest = path, raw.rstrip("\n"), parsed
+    return latest
 
 
 def record(w, inbox, a, after):
@@ -66,6 +83,8 @@ def record(w, inbox, a, after):
             sys.exit("merge-ask: PR already merged. Run post-merge steps now.")
         if state == "closed" and not a.reopen:
             sys.exit("merge-ask: PR closed. Do not wait. Use --reopen only if the PR has reopened.")
+        if state == "superseded":
+            sys.exit("merge-ask: PR watch superseded. Check the inbox for its replacement.")
         if state not in ("open", "expired", "closed"):
             sys.exit("merge-ask: unknown state, check inbox")
     if found and state == "open":
@@ -83,8 +102,13 @@ def record(w, inbox, a, after):
     pairs = [("pr", a.pr), ("thread", a.thread or "none")]
     if a.fallback:
         pairs.append(("fallback", a.fallback))
-    pairs += [("state", "open"), ("after", after), ("asked", w.iso_min(w.now_utc())),
+    now = w.now_utc()
+    pairs += [("state", "open"), ("after", after), ("asked", w.iso_min(now)),
               ("readiness", "not ready yet" if a.auto else "ready")]
+    if found:
+        # Keep asked in the watcher's minute format, but order a restart
+        # after a closure or expiry in that same minute.
+        pairs.append(("started", now.isoformat()))
     line = w.fmt("   ", pairs)
     w.inbox_append(a.inbox_heading, [line])
     return line

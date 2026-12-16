@@ -205,6 +205,46 @@ gh pr create -R Innogando/k8s-infra --base main --head fix/1176-drop-main-rumi2-
     def test_explicit_reopen(self):
         self.check_restart("closed", "--reopen")
 
+    def test_archived_open_cannot_override_newer_closure(self):
+        stale = ask_line(pr=URL, days=365) + "\n"
+        self.write_inbox(stale, "2020-01-01")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        closed = ask_line(pr=URL, state="closed", days=1) + f" at={now.isoformat()}\n"
+        self.write_inbox(closed)
+        self.assertEqual(self.hook(), "")
+        self.manual(error="closed. Do not wait. Use --reopen")
+        self.assertEqual(self.read_inbox(), closed)
+        self.assertEqual(self.read_inbox("2020-01-01"), stale)
+        self.manual("--reopen")
+        self.manual()
+        self.assertTrue(self.read_inbox().startswith(closed))
+        self.assertEqual(self.read_inbox().count("state=open"), 1)
+        self.assertEqual(self.read_inbox("2020-01-01"), stale)
+
+    def test_terminal_time_beats_file_order_and_stale_open(self):
+        opened = f"MERGE-ASK pr={URL} state=open asked=2025-01-01T10:00Z\n"
+        self.write_inbox(opened)
+        for state, error in (("closed", "--reopen"), ("merged", "already merged"),
+                             ("superseded", "superseded")):
+            with self.subTest(state=state):
+                terminal = (f"MERGE-ASK pr={URL} state={state} asked=2024-12-01T00:00Z "
+                            "at=2025-01-01T09:00:00.001-01:00\n")
+                self.write_inbox(terminal, "2020-01-01")
+                self.manual(error=error)
+                self.assertEqual(self.read_inbox("2020-01-01"), terminal)
+                self.assertEqual(self.read_inbox(), opened)
+
+    def test_newer_open_in_older_file_after_closure(self):
+        closed = f"MERGE-ASK pr={URL} state=closed asked=2025-01-01T11:00+01:00\n"
+        self.write_inbox(closed)
+        opened = f"MERGE-ASK pr={URL} state=open asked=2025-01-01T10:00Z\n"
+        self.write_inbox(opened, "2020-01-01")
+        self.manual(error="--reopen")
+        self.write_inbox(opened.replace("10:00Z", "10:01Z"), "2020-01-01")
+        self.manual()
+        self.assertIn("readiness=ready", self.read_inbox("2020-01-01"))
+        self.assertEqual(self.read_inbox(), closed)
+
     def check_renewal(self, age):
         name = (datetime.date.today() - datetime.timedelta(days=age)).isoformat()
         neighbors = ""
