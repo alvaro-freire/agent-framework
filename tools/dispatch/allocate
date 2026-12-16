@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Allocate one subscription launch. Only the host can execute it."""
 import argparse
+from contextlib import closing
 from collections import Counter
 import json
 from pathlib import Path
@@ -91,8 +92,10 @@ def allocate(db, args):
         return dict(released=bool(changed.rowcount))
     if args.role == "status":
         return {"action": "tool"}
-    if args.role not in TIERS or not args.risk:
-        return MANUAL
+    if args.role not in TIERS:
+        return dict(action="manual", reason="unsupported-role")
+    if not args.risk:
+        return dict(action="manual", reason="missing-risk")
     if (args.instance is not None and not args.instance.strip()) or any(
             not item.strip() for item in args.available or []):
         return MANUAL
@@ -175,11 +178,42 @@ def allocate(db, args):
                 tier=tier, alias=dispatch.ROLES[args.role], target=target)
 
 
+def observe(args, result):
+    """Best effort after lease commit. Never persist free-form arguments."""
+    role = getattr(args, "role", None)
+    if role not in (*TIERS, "release", "status"):
+        role = "unknown"
+    action = result.get("action")
+    reason = result.get("reason", "")
+    if role == "release":
+        action = "released" if result.get("released") else "release-failed"
+    request_id = None
+    if action == "spawn":
+        if role not in ("implement", "extract"):
+            reason = "outside-sample"
+        elif args.instance or args.vendor:
+            reason = "pinned"
+        else:
+            reason = "candidate"
+            request_id = secrets.token_hex(16)
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    with closing(sqlite3.connect(dispatch.private_path("decisions.sqlite3"), timeout=1)) as db:
+        dispatch.coverage_schema(db)
+        with db:
+            db.execute("""INSERT INTO allocations VALUES(?,?,?,?,1)
+                ON CONFLICT(day,role,action,reason) DO UPDATE SET n=n+1""", (day, role, action, reason))
+            if request_id:
+                db.execute("INSERT INTO candidates VALUES(?,?,?,NULL)", (dispatch._id(request_id), day, role))
+    if request_id:
+        result["request_id"] = request_id
+
+
 if __name__ == "__main__":
     parser = Parser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("role")
+    parser.add_argument("role", help=", ".join((*TIERS, "implementer (= implement)", "status", "release")))
     parser.add_argument("key")
-    parser.add_argument("--risk", action=Singleton, choices=["small", "risky"])
+    parser.add_argument("--risk", action=Singleton, choices=["small", "risky"],
+                        help="required except for status and release")
     parser.add_argument("--vendor", action=Singleton, choices=VENDORS)
     parser.add_argument("--instance", action=Singleton)
     parser.add_argument("--available", action="append")
@@ -188,8 +222,11 @@ if __name__ == "__main__":
     parser.add_argument("--slot", action=Singleton, choices=["primary", "adversarial"])
     for flag in ["warm", "fresh", "catalog"]:
         parser.add_argument("--" + flag, action=Singleton, nargs=0)
+    args = argparse.Namespace()
     try:
-        args = parser.parse_args()
+        parser.parse_args(namespace=args)
+        if args.role == "implementer":
+            args.role = "implement"
         if args.catalog:
             args.catalog = json.load(sys.stdin, object_pairs_hook=unique_object)
             if not isinstance(args.catalog, dict) or any(not isinstance(m, dict) for m in args.catalog.values()):
@@ -198,4 +235,8 @@ if __name__ == "__main__":
             result = allocate(db, args)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
         result = dict(action="manual", reason="check-config-or-state")
+    try:
+        observe(args, result)
+    except (OSError, sqlite3.Error, ValueError):
+        print("allocate: local counts unavailable", file=sys.stderr)
     print(json.dumps(result))

@@ -31,8 +31,8 @@ for examples so they stay out of real measurements.
   `t3:` and `native:` prefixes for hook attempts and T3 history respectively.
   Optional metadata includes `parent_id`, `instance`, `surface` (cli/root/t3/native),
   `effort`, `vendor` and `risky`. Use opaque IDs without task content.
-- Roles are status (tool), extract (fast), implement (default), design
-  (architect), debug (reasoning), review (code-review) and unknown (manual).
+- Roles are status (tool), extract (fast), implement (default), design,
+  pm and director (architect), debug (reasoning), review (code-review) and unknown (manual).
   A caller may assert `duplicate` only for matching pending work,
   `warm` only for a still-eligible owner and `verified_failure` only after
   reproducing an implementation failure. Risky non-review actions need manual
@@ -115,7 +115,7 @@ experiment with no network or credentials, run the following in a scratch home.
 - `request` records the allocator's role tier at medium effort and the
   parent's independent proposal. Output contains only state and fixed typed
   questions for [decision models](https://developers.cloudflare.com/workers-ai/concepts/decision-models/).
-  Use a spawn role, small risk (risky allowed only for review), scope
+  Use implement, extract, design, debug or review, small risk (risky allowed only for review), scope
   single/multi/cross_repo, complexity routine/moderate/novel, tier
   small/normal/top and effort low/medium/high. Set `"synthetic":true`
   for a probe excluded from reports. Spend limits still apply.
@@ -131,6 +131,19 @@ experiment with no network or credentials, run the following in a scratch home.
   measured counts known token totals. Each source shares the same actual
   launch outcomes. Don't sum across sources or infer how an alternative
   would have performed. Unresolved counts attempts without predictions.
+- `allocations` groups allocator calls by UTC day, role, action and reason.
+  Unknown role text is discarded. Spawns are reservations, not confirmed
+  handoffs. Pinned and outside-sample spawns are excluded from `coverage`,
+  which groups candidate IDs by reservation day, role and status. A status
+  of `requested` records a matching real request, `skip:REASON` records an
+  [explicit skip](allocation.md#optional-shadow-sample-after-handoff) and
+  `unsampled` means neither has been recorded. Tracking starts on upgrade.
+- `missing` counts real requests with no suggestion row per provider, including
+  unused providers, failures before reservation and weekly blocks. `failures`
+  counts distinct real request/source pairs per reason since upgrade. A
+  `weekly-cap` block takes no reservation. A `daily-spend` check failure
+  or `provider` failure leaves an unresolved reservation. Crashes can leave
+  unresolved rows without a known cause. These counts overlap.
   Keep `~/.claude/dispatch/decisions.sqlite3` private and persistent. It
   contains hashed IDs, categories, counts and the spend reservation history.
 

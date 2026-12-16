@@ -10,6 +10,13 @@ the project lives and how to resume it. The chain is director -> PM -> workers:
 your only children are PMs, one per workstream, started with `delegate_task`
 and a brief that opens with "Act as the PM" (see `direct`).
 
+For each managed T3 choice with a configured pool, follow
+`~/.claude/agent-framework/docs/allocation.md`. Run
+`~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog`
+with the eligible live catalog on stdin. Use `--risk risky` for risky work.
+Only `spawn` permits launch. Never bypass `manual` or `queue`. Release on handoff,
+abandonment or failure. Include the direct skill's PM brief preflight instructions.
+
 ## Where things are
 
 `~/.claude/projects.local.md` (private, not in the framework repo) holds the

@@ -21,3 +21,14 @@ Checks and reviews: T3 `watch_pull_request` in a top-level thread; elsewhere a b
 - Conventional commits.
 - Workers: one repo per session, in a worktree. Directors may run from a
   parent folder but never edit repos there; they delegate.
+
+## Managed T3 launches
+
+With a configured pool and host choice, follow
+`~/.claude/agent-framework/docs/allocation.md` before each child. Run
+`~/.claude/agent-framework/tools/dispatch/allocate ROLE KEY --risk small --catalog`
+with the eligible live catalog on stdin. Use `--risk risky` for risky work.
+Use director only for an authorized director launch. Directors launch only pm.
+PMs use implement, extract, design, debug or review. Keep host and user pins
+and review constraints. Only `spawn` permits launch. Never bypass `manual` or
+`queue`. Release on handoff, abandonment or failure.

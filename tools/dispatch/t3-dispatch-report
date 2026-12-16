@@ -77,6 +77,8 @@ def report(source, since, until, shadow):
             ((since - timedelta(seconds=1)).isoformat(), (until + timedelta(seconds=1)).isoformat())):
         match = re.match(r"Act as the (review|implementation|design) sub-agent for ", prefix or "", re.I)
         role = match[1].lower() if match else "unknown"
+        if re.match(r"Act as the PM\b", prefix or "", re.I):
+            role = "pm"
         children[child].append((utc(stamp), parent, "implement" if role == "implementation" else role))
     # Include competing requests even outside this slice. A launch may already be
     # one second beyond the window and its competing request one second further.

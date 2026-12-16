@@ -25,15 +25,19 @@ slots. Disable by moving the pool file aside. The original host rules and
 
 ## Caller protocol
 
-Run only within existing permissions and budgets. When a director cannot
-run this check, keep its existing rules and let PMs preflight their workers.
+For a configured pool and managed T3 choice use
+`~/.claude/agent-framework/tools/dispatch/allocate ROLE KEY --risk small --catalog`
+with verified live JSON on stdin. Classify risk first. Substitute `--risk risky`
+when required, even when that means manual handling. Missing risk blocks the
+launch. Use `pm` for a PM and `director` only when an authorized host starts
+a director. Directors launch only PMs. If a guard or budget prevents preflight,
+save the blocker and wake condition. Never bypass it by launching directly.
 
 1. Obey user, host, review and spending rules first. Check live capabilities
    as the host directs. Exclude unsupported models, unavailable instances,
-   paid API routes and any instance outside the requested scope. If none are
-   eligible, queue. Pass `--available ID` for each eligible instance
-   or `--catalog` with a live approved map on stdin. Omit only if all pool
-   entries qualify. Pin `--vendor` or `--instance` when
+   paid API routes and any instance outside the requested scope. Pass an empty map `{}` if none
+   are eligible. For legacy callers `--available ID` filters instances without
+   binding a model. Use `--catalog` for managed choices. Pin `--vendor` or `--instance` when
    required. Use a stable opaque work key covering repo, task, base, scope,
    criteria and policy version. Do not send briefs, tokens or secrets.
 2. Run the preflight. Pass the head on revision-specific work. For a known
@@ -48,9 +52,10 @@ run this check, keep its existing rules and let PMs preflight their workers.
 
 ```sh
 a="$HOME/.claude/agent-framework/tools/dispatch/allocate"
-"$a" implement repo42-unit7-v1 --risk small
-"$a" extract repo42-map-v1 --risk small --vendor claude
-"$a" review repo42-pr8-v1 --risk risky --head "$HEAD_SHA" --author codex --slot primary --fresh
+"$a" pm repo42-plan-v1 --risk small --catalog < "$LIVE_CATALOG"
+"$a" implement repo42-unit7-v1 --risk small --catalog < "$LIVE_CATALOG"
+"$a" extract repo42-map-v1 --risk small --vendor claude --catalog < "$LIVE_CATALOG"
+"$a" review repo42-pr8-v1 --risk risky --head "$HEAD_SHA" --author codex --slot primary --fresh --catalog < "$LIVE_CATALOG"
 "$a" release "$LEASE"
 ```
 
@@ -84,7 +89,9 @@ a="$HOME/.claude/agent-framework/tools/dispatch/allocate"
 
 Status uses a tool. For a still-eligible warm owner, `--warm --instance ID`
 allows inline work within scope. Extract uses small, implement normal,
-debug/design top. Risky non-review and unknown work stay manual. Review
+debug/design/pm/director top. Both coordination roles use architect at
+medium effort. `implementer` is accepted as `implement` with the same lease
+identity. Use `extract` for scoped scout work and `review` for reviewers. Risky non-review and unknown work stay manual. Review
 requires a full head, known author, fresh context and a named slot. Primary
 always crosses vendors. Adversarial requires risky and uses the other vendor
 from primary. Run both required slots independently. Quota exceptions need
@@ -109,7 +116,9 @@ effort is ambiguous, note your own proposal before preflight. If the operator
 has installed an executable `~/.claude/dispatch/clef-shadow`, after successful
 `spawn`, actual handoff and lease release, send it one JSON line as below.
 Only sample launches using the normal role tier and medium effort. Skip pins,
-retries, reviews, joins and sensitive work. Use a stable opaque ID per child.
+retries, reviews, joins and sensitive work. Replace example7 throughout with
+the allocator's random `request_id`. Never send the lease. Only unpinned
+implement/extract spawns with working local tracking receive this ID.
 
 ```sh
 s="$HOME/.claude/dispatch/clef-shadow"
@@ -122,4 +131,17 @@ The optional private wrapper runs [shadow request and predict](dispatch.md#compa
 and forwards outcomes. Its presence enables paid sampling under the limits
 below in that guide. Never use its output to change a target, authorize work,
 retry, alter effort or revise a verdict. Skip on failure and continue the
-normal workflow. Without that wrapper no new step is required.
+normal workflow. For an unsampled candidate with a known reason, record it
+locally once. Use only `unambiguous`, `sensitive`, `retry`, `pinned`,
+`unavailable` (including missing wrapper) or `abandoned` (handoff failed).
+A recorded request and a skip are mutually exclusive.
+
+```sh
+d="$HOME/.claude/agent-framework/tools/dispatch/shadow"
+echo '{"request_id":"example7","reason":"unambiguous"}' | "$d" skip
+"$d" report
+```
+
+Local counts are best effort after each decision, including parser errors.
+They never authorize launches or block release. Use an isolated HOME for
+simulations. See [report fields](dispatch.md#compare-decisions).

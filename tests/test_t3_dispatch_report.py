@@ -65,6 +65,16 @@ class T3DispatchReport(unittest.TestCase):
         self.assertEqual(codex["errors"], {"throttle": 1})
         self.assertEqual(codex["elapsed_ms"], 3000)
 
+    def test_only_anchored_pm_prefix(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        for prefix, roles in [("Act as the PM for private", {"pm":1,"unknown":1}),
+                              ("Act as the PMO", {"unknown":2}), ("x Act as the PM", {"unknown":2})]:
+            with db:
+                db.execute("UPDATE orchestration_v2_projection_subagents SET payload_json=? WHERE subagent_id='a'",
+                           (json.dumps({"prompt":prefix}),))
+            self.assertEqual(json.loads(self.report())["instances"][-1]["roles"], roles)
+
     def test_no_role_reuse_across_report_windows(self):
         db = sqlite3.connect(self.db)
         self.addCleanup(db.close)
