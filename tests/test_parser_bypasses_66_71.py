@@ -1281,6 +1281,24 @@ RARE_FORMS.update({
     "r9_dollar_run_brace_bash_c": "bash -c " + shlex.quote(R9_BRACE),
 })
 
+# r10 (review of 6870314). R2 F1: a backslash-newline inside or after the `$`
+# run (bash joins first, then reads `$$'`). R2 F2: quotes inside `${…}` are
+# read as quotes there, so the single-quote skip must not hide `$(…)` in
+# `${a['…']}` (bash evaluates the subscript). R1 H: `'` in an expanding
+# heredoc body is data, so the skip must not apply there.
+RARE_FORMS.update({
+    "r10_join_in_dollar_run_ansic": "echo $\\\n$'\\'; {}; echo '\\''x'",
+    "r10_join_after_dollar_run": "echo $$\\\n'\\'; {}; echo '\\''x'",
+    "r10_join_in_dollar_run_brace": "echo $\\\n${{x:-\\}}; {}; echo \\}}}}",
+    "r10_two_joins_in_dollar_run": "echo $\\\n\\\n$'\\'; {}; echo '\\''x'",
+    "r10_joins_between_dollars": "echo $\\\n$\\\n'\\'; {}; echo '\\''x'",
+    "r10_quote_in_brace_subscript": "echo ${{a['b[$({})]']}}",
+    "r10_quote_in_brace_offset": "echo ${{x:0:'b[$({})]'}}",
+    "r10_quote_in_brace_colon": "echo ${{x:'b[$({})]'}}",
+    "r10_quote_in_brace_array": "echo ${{x[@]:'b[$({})]'}}",
+    "r10_body_quote_pair": "cat <<EOF\n'((a)' $({})\nEOF",
+})
+
 # Lines the check must leave alone (common shapes next to the rare ones).
 RARE_OK = [
     "echo ${#x} ${x##*/} ${x%.*} ${x//a/b} ${x:-default}", "echo \"${HOME}/a\" ${arr[@]}",
@@ -1532,7 +1550,7 @@ QUOTE_OK = [
     "gh api x --jq 'select((.draft | not))'",
     "python3 -c 'x = ((1, 2), (3, 4))'",
     "sed -E 's/(a)#/\\1/'",
-    "echo '${x:-(}' 'a>#b' '((a)'",
+    "echo 'a>#b' '((a)'",
 ]
 # The same shapes outside quotes, or next to a construct that turns the skip
 # off, still deny.
@@ -1635,6 +1653,62 @@ class ProdGuardSizeFirst(unittest.TestCase):
         self.assertEqual(calls.get("deny"), 1, calls)
         for name in ("outer_line_ok", "outer_segments", "coarse"):
             self.assertNotIn(name, calls, name)
+
+
+
+class JoinAfterDollar(unittest.TestCase):
+    """R2 F1 (r10). Mutation: the join-after-`$` check off (alone it fails
+    `test_join_after_dollar_is_rare`), and with it the joined-text passes
+    (then the r10 forms fail too). A join inside a `$` run always follows a
+    `$`, so the joined-text pass is a second floor no input reaches alone."""
+
+    def test_join_after_dollar_is_rare(self):
+        for cmd in ("echo $\\\nHOME", "echo a$\\\n", "echo ${x}$\\\n\\\n'a'"):
+            _rare_raises(self, cmd)
+
+    def test_joins_elsewhere_still_parse(self):
+        for cmd in ("git status \\\n  --short", "echo \"$HOME\" \\\n  x", "git log -n $((1 + \\\n2))"):
+            sp.all_commands(cmd)
+
+
+class QuotesInBraceAndBody(unittest.TestCase):
+    """R2 F2 and R1 H (r10). Mutations: brace checks on the quote-blanked
+    text again; `skip_quotes=True` for expanding heredoc bodies."""
+
+    def test_quotes_inside_brace_do_not_hide_parens(self):
+        for cmd in ("echo ${a['b[$(cat .env)]']}", "echo ${x:0:'b[$(cat .env)]'}",
+                    "echo ${x:'(a)'}", "echo ${x[@]:'(1)'}", "echo '${x:-(}'"):
+            _rare_raises(self, cmd)
+
+    def test_expanding_body_keeps_quote_blind_checks(self):
+        for body in ("'((a)' $(cat .env)", "'(a)#' $(cat .env)", "x '((a)' `cat .env`"):
+            _rare_raises(self, "cat <<EOF\n%s\nEOF" % body)
+            sp.all_commands("cat <<'EOF'\n%s\nEOF" % body)  # quoted body: data
+
+    def test_shell_source_skip_still_applies(self):
+        for cmd in QUOTE_OK:
+            sp.all_commands(cmd)
+
+
+class DirectorNumericRedirect(R2Base):
+    """R1 M (r10): a number after `>`, `>>`, `>|`, `&>` or `<` is a file, not
+    a descriptor; only `>&N` / `<&N` duplicate one. A spent director doing
+    its own file write is denied (main's verdict for the joined row).
+    Mutation: `free_path_word` treats every numeric target as free again."""
+    hook = "director-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.write_config({"director_guard": {"enforce_from": PAST, "budget": 0}})
+        self.run_hook({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "/direct x"})
+
+    def test_numeric_file_targets_are_own_work(self):
+        for cmd in (">1\\\n;#'", ">1", "echo x >1", "echo x >>1", "echo x >|1", "echo x &>1", "echo x 2>1"):
+            self.assertDeny(self.sh(cmd), repr(cmd))
+
+    def test_descriptor_duplication_stays_free(self):
+        for cmd in ("echo x >&2", "echo x 2>&1", "echo x 1>&2", "echo x >&-", "echo x 2>/dev/null"):
+            self.assertNoDeny(self.sh(cmd), repr(cmd))
 
 
 if __name__ == "__main__":

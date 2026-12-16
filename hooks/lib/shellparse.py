@@ -942,7 +942,7 @@ def _cut_heredocs(command):
                 body.append(ln)
             bodies[key] = "\n".join(body)
             if not quoted and re.search(r"\$[({[]|`", bodies[key]):
-                _rare_shapes(bodies[key])  # an unquoted body expands these
+                _rare_shapes(bodies[key], skip_quotes=False)  # an unquoted body expands these; `'` is data
     text = "\n".join(out)
     if len(text) > _MAX_SHELL_TEXT or _nbytes(text) > _MAX_SHELL_TEXT:
         raise TooLarge("too large to check in time: over %d KiB (UTF-8 bytes) of shell text outside "
@@ -989,19 +989,24 @@ def _rare_joins(command):
     `${` or `$[`, or puts a `#` at the join (`(\\⏎(`: bash joins and may read
     arithmetic, zsh runs subshells). Checked on the raw text, before any
     quote or comment state, so it holds whichever way a shell reads the line.
-    Also fails closed on a run of two or more `$` right before `'` or `{`:
+    Also fails closed on a backslash-newline right after a `$`, and on a run
+    of two or more `$` right before `'` or `{` (in the raw text, and in the
+    text with every backslash-newline removed):
     bash reads `$$` (the PID) and then a plain quote or brace, while this
     parser read `$` and then `$'…'` or `${…}`. (`$$"` is left alone: `$"…"`
     and `"…"` quote alike, so both readings agree, and `"…$$"` is common.)"""
-    m = _DOLLAR_RUN.search(command)
-    if m:
-        _rare("`%s` (bash reads `$$` and then a plain `%s`)" % (m.group(0), m.group(0)[-1]))
+    for text in (command, command.replace("\\\n", "")) if "\\\n" in command else (command,):
+        m = _DOLLAR_RUN.search(text)  # on the raw text and on the text with every join removed
+        if m:
+            _rare("`%s` (bash reads `$$` and then a plain `%s`)" % (m.group(0), m.group(0)[-1]))
     if "\\\n" not in command:
         return
     for m in re.finditer(r"(?:\\\n)+", command):
         a, b = m.start(), m.end()
         prev = command[a - 1] if a else ""
         nxt = command[b : b + 1]
+        if prev == "$":
+            _rare("a backslash-newline right after `$`")
         if nxt == "#" or (prev + nxt) in _RARE_JOINS:
             _rare("a backslash-newline that joins `%s` and `%s`" % (prev, nxt))
 
@@ -1040,7 +1045,17 @@ def _single_quoted(s):
     return spans
 
 
-def _rare_shapes(s):
+def _rare_shapes(s, skip_quotes=True):
+    """`_rare_shapes1` on `s` and, when `s` has a backslash-newline, on `s`
+    with every backslash-newline removed (the shells join them before they
+    read any of these constructs). `skip_quotes=False` for text where `'` is
+    not a quote (an expanding heredoc body)."""
+    _rare_shapes1(s, skip_quotes)
+    if "\\\n" in s:
+        _rare_shapes1(s.replace("\\\n", ""), skip_quotes)
+
+
+def _rare_shapes1(s, skip_quotes=True):
     """Fail closed (RareConstruct) when `s` holds one of the constructs where
     this parser and the shells kept disagreeing in PR #74's review rounds 2-7.
     One quote-blind pass plus O(1) work per construct, so linear in `s`:
@@ -1061,9 +1076,11 @@ def _rare_shapes(s):
     Braces and parentheses are matched without regard to quotes or comments:
     that is what makes it a floor whichever way a shell reads them. The one
     exception: when `_single_quoted` finds the single-quoted strings safe to
-    read, a `((`, `)#`, `>#`, `<#` or `${…}` inside one is literal text and
-    skipped (`jq '((.a // 0) + 1)'`); `((` spans that start outside quotes
-    are still matched quote-blind (zsh looks for `))` without regard to them)."""
+    read, a `((`, `)#`, `>#` or `<#` inside one is literal text and skipped
+    (`jq '((.a // 0) + 1)'`); `((` spans that start outside quotes are still
+    matched quote-blind (zsh looks for `))` without regard to them). `${…}`
+    is always checked on the raw text: quotes inside it are read differently
+    in and out of double quotes (`${a['(']}`)."""
     if "$[" in s:
         _rare("`$[…]`")
     has_paren = "((" in s
@@ -1073,7 +1090,7 @@ def _rare_shapes(s):
     n = len(s)
     # `t` is `s` with the contents of single-quoted strings blanked out, when
     # reading them is trivially safe (`_single_quoted`); else `t` is `s`.
-    spans = _single_quoted(s) if "'" in s else None
+    spans = _single_quoted(s) if skip_quotes and "'" in s else None
     t = s
     if spans:
         parts, last = [], 0
@@ -1086,8 +1103,7 @@ def _rare_shapes(s):
     for m in re.finditer(r"[)<>\r]#", t):
         _rare("a `#` right after `%s`" % t[m.start()].replace("\r", "\\r"))
     has_paren = "((" in t
-    has_brace = "${" in t
-    if not (has_paren or has_brace):
+    if not (has_paren or has_brace):  # `${…}` is always checked on `s`
         return
     # Quote-blind matching of ( ) and { } in one pass each.
     pmatch, bmatch, pst, bst = {}, {}, [], []
@@ -1134,18 +1150,7 @@ def _rare_shapes(s):
             if b - a > 1 and dsub[b - 1] - dsub[a]:
                 _rare("`$(…)` inside `((…))` (its command is not read)")
     if has_brace:
-        if t is not s:  # match braces and count in `t`, where quoted text is blanked
-            bmatch, bst = {}, []
-            for i, c in enumerate(t):
-                if c == "{":
-                    bst.append(i)
-                elif c == "}" and bst:
-                    bmatch[bst.pop()] = i
-            bad, paren, btick = _prefix(t, "'\"\\`"), _prefix(t, "()"), _prefix(t, "`")
-            word_hash = [0]
-            for i, c in enumerate(t):
-                word_hash.append(word_hash[-1] + (c == "#" and i > 0 and t[i - 1] in _WORD_START))
-        for m in re.finditer(r"\$\{", t):
+        for m in re.finditer(r"\$\{", s):
             a = m.end()
             e = bmatch.get(a - 1, n)
             if bad[e] - bad[a]:

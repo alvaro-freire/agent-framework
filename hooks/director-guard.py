@@ -348,8 +348,13 @@ def free_path(path):
     return bool(MEMORY_DIR.search(p) or SCRATCH_DIR.search(p))
 
 
-def free_path_word(word, cwd):
-    if word in ("/dev/null", "/dev/stdout", "/dev/stderr") or word.startswith("&") or re.fullmatch(r"\d+", word):
+def free_path_word(word, cwd, op=None):
+    """`op` is the redirection operator when `word` is its target. A number
+    (or `-`, `N-`) is a descriptor only after `>&` / `<&`; after `>`, `>>`,
+    `>|`, `&>` or `<` it is a file named by that number."""
+    if word in ("/dev/null", "/dev/stdout", "/dev/stderr") or word.startswith("&"):
+        return True
+    if op in (">&", "<&") and re.fullmatch(r"\d+-?|-", word):
         return True
     return free_path(shellparse.resolve(word, cwd))
 
@@ -442,7 +447,7 @@ def free_command(c, cwd, moved=False):
     for op, _fd, t in c.redirects:
         if op in ("<<", "<<-", "<<<"):
             continue
-        if not free_path_word(t, cwd):
+        if not free_path_word(t, cwd, op):
             return False  # writes or reads a non-free file
     if not c.argv:
         return True
