@@ -23,6 +23,8 @@ PAST = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
 FUTURE = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
 LIMIT = 4.0  # wall clock, interpreter start-up included; the hook timeout is 5 s
 REASON = "guard deadline reached"
+WHY = {"deadline": REASON, "setup": "guard watchdog could not start",
+       "reply": "guard ended without a valid decision"}
 CATASTROPHIC = r"(a+)+$"  # exponential backtracking on "a"*40 + "b": one long C call
 
 # Loads a hook as a module, swaps one name on its decision path for a slow
@@ -35,6 +37,20 @@ RUNNER = textwrap.dedent(r"""
     spec.loader.exec_module(mod)
     if mode == "pattern":  # a real call site meets a backtracking regex
         setattr(mod, name, re.compile(sys.argv[4]))
+    elif mode == "nofork":  # the watchdog can't start
+        import os
+        def no_fork():
+            raise OSError(11, "fork refused")
+        os.fork = no_fork
+    elif mode == "fifo-config":  # the config turns into a FIFO while the guard runs
+        import os
+        orig = getattr(mod, name)
+        def slow(*a, **k):
+            os.remove(sys.argv[4])
+            os.mkfifo(sys.argv[4])
+            time.sleep(10)
+            return orig(*a, **k)
+        setattr(mod, name, slow)
     else:
         orig = getattr(mod, name)
         def slow(*a, **k):
@@ -110,7 +126,7 @@ class Base(unittest.TestCase):
         except OSError:
             return []
 
-    def assertDeadline(self, p, took, hook, key="pre", log=None):
+    def assertDeadline(self, p, took, hook, key="pre", log=None, why="deadline"):
         self.assertEqual(p.returncode, 0, p.stderr)
         objs = objects(p.stdout)
         self.assertEqual(len(objs), 1, p.stdout)
@@ -121,11 +137,12 @@ class Base(unittest.TestCase):
         else:
             self.assertEqual(objs[0]["decision"], "block")
             reason = objs[0]["reason"]
-        self.assertIn(hook + ": " + REASON, reason)
+        self.assertIn(hook + ": " + WHY[why], reason)
         self.assertLess(took, LIMIT)
         ev = [e for e in self.events(log) if e.get("event") == "deadline"]
         self.assertEqual(len(ev), 1, self.events(log))
         self.assertEqual(ev[0]["hook"], hook)
+        self.assertEqual(ev[0].get("why", "deadline"), why)
 
     def assertFastAllow(self, p, took):
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -147,9 +164,9 @@ def bash(command, cwd, **extra):
 class Helper(Base):
     """hooks/lib/deadline.py on its own, through a tiny script."""
 
-    def script(self, body, payload=None):
-        code = "import sys; sys.path.insert(0, %r)\nimport deadline, json, re, time, subprocess\n" % LIB
-        code += "deadline.start('t')\n" + textwrap.dedent(body)
+    def script(self, body, payload=None, pre="", args=""):
+        code = "import sys; sys.path.insert(0, %r)\nimport deadline, json, os, re, time, subprocess\n" % LIB
+        code += textwrap.dedent(pre) + "deadline.start('t'%s)\n" % args + textwrap.dedent(body)
         return self.run_argv([sys.executable, "-I", "-c", code], payload or bash("ls", "/"))
 
     def test_deadline_fast_decision_single_write(self):
@@ -212,11 +229,48 @@ class Helper(Base):
         p, took = self.script("pass\n")
         self.assertFastAllow(p, took)
 
-    def test_deadline_crash_keeps_today_s_behaviour(self):
-        p, _ = self.script("raise RuntimeError('boom')\n")
-        self.assertEqual(p.stdout, "")
-        self.assertEqual(p.returncode, 1)
+    # Review round 1 (A1): a reply that is not a clean, complete decision
+    # fails closed instead of passing for an allow.
+    def test_deadline_crash_denies(self):
+        p, took = self.script("raise RuntimeError('boom')\n")
+        self.assertDeadline(p, took, "t", why="reply")
         self.assertIn("boom", p.stderr)
+
+    def test_deadline_early_exit_without_reply_denies(self):
+        p, took = self.script("sys.stdout.flush(); os._exit(0)\n")
+        self.assertDeadline(p, took, "t", why="reply")
+
+    def test_deadline_nonzero_exit_denies(self):
+        p, took = self.script("print(json.dumps({'decision': 'main'})); sys.exit(1)\n")
+        self.assertDeadline(p, took, "t", why="reply")
+
+    def test_deadline_invalid_reply_denies(self):
+        for body in ("print('not json')\n", "print('{}'); print('{}')\n", "print('[1]')\n",
+                     "sys.stdout.write('{\"decision\": ')\n"):
+            with self.subTest(body=body):
+                open(self.log, "w").close()
+                p, took = self.script(body)
+                self.assertDeadline(p, took, "t", why="reply")
+
+    # A3: a watchdog that can't start gives a bounded decision, not an unbounded guard.
+    def test_deadline_setup_failure_denies(self):
+        p, took = self.script("time.sleep(10)\n", pre="def nofork():\n    raise OSError(11, 'no')\nos.fork = nofork\n")
+        self.assertDeadline(p, took, "t", why="setup")
+        self.assertLess(took, 1.5)
+
+    # C2: the fallback write can't be cut short by a timer: rc 0 and one object.
+    def test_deadline_big_fallback_still_written(self):
+        pre = """
+            BIG = {"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "t: guard deadline reached",
+                   "pad": [i / 7 for i in range(2000000)]}}  # json.dumps: ~0.8 s
+            def big(data, why=None):
+                return BIG
+        """
+        p, took = self.script("time.sleep(10)\n", pre=pre, args=", None, big")
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        objs = objects(p.stdout)
+        self.assertEqual(len(objs), 1)
+        self.assertEqual(objs[0]["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_deadline_event_goes_to_home(self):
         env = dict(self.env)
@@ -293,6 +347,80 @@ class Guards(Base):
         self.assertEqual(p.stdout, "")
         self.assertLess(took, LIMIT)
         self.assertEqual([e["effect"] for e in self.events() if e["event"] == "deadline"], ["observe"])
+
+
+class ReviewRound1(Base):
+    """PR #83 review round 1: A2, A3, C1, C3."""
+
+    def payloads(self):
+        self.config({"director_guard": {"enforce_from": PAST, "budget": 0},
+                     "prod_guard": {"enforce_from": PAST}, "effort_guard": {"enforce_from": PAST},
+                     "ask_guard": {"enforce_from": PAST}})
+        t = os.path.join(self.home, "t.jsonl")
+        with open(t, "w") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Should I push the branch and open the PR?"}]}}) + "\n")
+        return [
+            ("guard-git.py", bash("git add -A", self.home), "pre"),
+            ("prod-guard.py", bash("cat .env", self.home), "pre"),
+            ("director-guard.py", bash("ls", self.home), "pre"),
+            ("effort-guard.py", Guards.effort(self), "pre"),
+            ("ask-guard.py", {"session_id": "s1", "transcript_path": t, "cwd": self.home,
+                              "hook_event_name": "Stop"}, "stop"),
+        ]
+
+    def test_c1_stdin_after_the_deadline(self):
+        # Claude Code's stdin arrives late: no input inside the deadline is a
+        # deny (block), whatever the event would have been.
+        for name, payload, key in self.payloads():
+            with self.subTest(hook=name):
+                open(self.log, "w").close()
+                t = time.monotonic()
+                proc = subprocess.Popen([sys.executable, "-I", os.path.join(HOOKS, name)], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+                ended = None
+                while time.monotonic() - t < 3.5:
+                    if ended is None and proc.poll() is not None:
+                        ended = time.monotonic() - t
+                    time.sleep(0.01)
+                try:
+                    proc.stdin.write(json.dumps(payload))
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                out, err = proc.communicate(timeout=8)
+                p = subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+                self.assertDeadline(p, ended if ended is not None else time.monotonic() - t, name[:-3], key=key)
+
+    def test_a3_watchdog_cannot_start(self):
+        for name, payload, key in self.payloads():
+            with self.subTest(hook=name):
+                open(self.log, "w").close()
+                p, took = self.hook(name, payload, slow="x", mode="nofork")
+                self.assertDeadline(p, took, name[:-3], key=key, why="setup")
+
+    def test_a2_ask_guard_fallback_does_no_io(self):
+        # The config turns into a FIFO after start(): the fallback must not read it.
+        payload = self.payloads()[-1][1]
+        p, took = self.hook("ask-guard.py", payload, slow="classify", mode="fifo-config", arg=self.cfg)
+        self.assertDeadline(p, took, "ask-guard", key="stop")
+
+    def test_c3_two_thousand_heredocs(self):
+        # Main: 5.8 s (guard-git, allow) to 11.6 s (director-guard). Never past 4 s now.
+        self.config({"director_guard": {"enforce_from": PAST, "budget": 0}, "prod_guard": {"enforce_from": PAST}})
+        start = {"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "/direct x"}
+        self.hook("director-guard.py", start)
+        cmd = "".join("cat <<EOF%d\nx\nEOF%d\n" % (i, i) for i in range(2000)) + "cat .env"
+        for name in ("guard-git.py", "prod-guard.py", "director-guard.py"):
+            with self.subTest(hook=name):
+                p, took = self.hook(name, bash(cmd, self.home))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertLess(took, LIMIT)
+                objs = objects(p.stdout)
+                if name == "guard-git.py" and not objs:
+                    continue  # a fast machine: guard-git allows this line, as on main
+                self.assertEqual(len(objs), 1, p.stdout)
+                self.assertEqual(objs[0]["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
 # ---------------------------------------------------------------- real inputs

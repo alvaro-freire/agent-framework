@@ -762,11 +762,12 @@ def count_own(data, cfg, st, sid, tool, inp, enforced):
     return None
 
 
-def deadline_deny(data):
-    """Out of time: deny a PreToolUse call; other events only log."""
-    if data.get("hook_event_name") != "PreToolUse":
+def deadline_deny(data, why="deadline"):
+    """Out of time: deny a PreToolUse call, or a call whose event is unknown
+    (stdin never arrived); other events only log."""
+    if data.get("hook_event_name") not in (None, "PreToolUse"):
         return None
-    return deadline.deny_pretooluse("director-guard")(data)
+    return deadline.deny_pretooluse("director-guard")(data, why)
 
 
 def main():

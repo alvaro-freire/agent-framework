@@ -12,10 +12,17 @@ and the only writer of stdout; the guard runs on in a forked child:
   * the child gets that input as `sys.stdin`, fd 1 on /dev/null and
     `sys.stdout` captured; at exit it sends what it printed (its decision, or
     nothing for an allow) through a pipe, ended by a NUL byte;
-  * the watchdog waits on the pipe until the deadline. A complete decision in
-    time is copied to stdout as is (a fast allow prints nothing and logs
-    nothing). Otherwise it SIGKILLs the child's process group, writes the
-    expiry decision itself and logs a `deadline` event.
+  * the watchdog waits on the pipe until the deadline. A complete reply from
+    a child that exited 0, holding nothing (an allow) or one JSON object, is
+    copied to stdout as is (a fast allow prints nothing and logs nothing).
+    Otherwise it SIGKILLs the child's process group, writes the fallback
+    decision itself and logs a `deadline` event (`why`: deadline, setup or
+    reply). Fail closed throughout: a watchdog that can't start, or a child
+    that crashes, exits early or prints anything but one JSON object, gets
+    the same fallback as a deadline.
+
+The fallback (`on_expire(data, why)`) must be pure: no I/O, so it can't run
+out of time itself. A guard that needs config for it reads it before start().
 
 One process reads the pipe and one writes stdout, so stdout carries at most one
 decision whichever side gets there first. The roles are this way round (the
@@ -38,9 +45,13 @@ import time
 
 GUARD_DEADLINE = 3.0  # seconds; the hooks run with "timeout": 5 (README § Install)
 END = b"\0"  # json.dumps escapes NUL, so it can't occur inside a decision
-EXPIRE_BUDGET = 0.5  # for on_expire() and the log write, after the deadline
-REASON = ("{hook}: guard deadline reached; command denied to fail closed. "
-          "Split or shorten the command.")
+REAP_BUDGET = 0.5  # for the child to exit once it has sent its reply
+WHY = {
+    "deadline": "guard deadline reached",
+    "setup": "guard watchdog could not start",
+    "reply": "guard ended without a valid decision",
+}
+REASON = "{hook}: {what}; command denied to fail closed. Split or shorten the command."
 
 
 def default_log():
@@ -48,15 +59,38 @@ def default_log():
         os.path.expanduser("~"), ".claude", "hook-observe.jsonl")
 
 
+def reason(hook, why="deadline"):
+    return REASON.format(hook=hook, what=WHY.get(why, WHY["deadline"]))
+
+
 def deny_pretooluse(hook):
-    """The default expiry decision: a PreToolUse deny."""
-    def payload(data):
+    """The default fallback: a PreToolUse deny."""
+    def payload(data, why="deadline"):
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": REASON.format(hook=hook),
+            "permissionDecisionReason": reason(hook, why),
         }}
     return payload
+
+
+def read_json(path, limit=1 << 20):
+    """A JSON object from `path`, read without blocking (a FIFO reads as empty),
+    or {}. For guards that need config to build their fallback before start()."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return {}
+    try:
+        import stat
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return {}
+        d = json.loads(os.read(fd, limit) or b"{}")
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+    finally:
+        os.close(fd)
 
 
 def _read_stdin(deadline):
@@ -88,7 +122,7 @@ def _reap(pid, until):
         try:
             done, status = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
-            return 0
+            return None
         if done:
             return os.waitstatus_to_exitcode(status)
         if time.monotonic() >= until:
@@ -105,37 +139,35 @@ def _kill(pid):
     _reap(pid, time.monotonic() + 0.5)
 
 
-class _Budget(Exception):
-    pass
-
-
-def _on_alarm(signum, frame):
-    raise _Budget()
-
-
-def _expire(hook, raw, on_expire, log_path, seconds):
-    """Write the expiry decision and log a `deadline` event. Never returns."""
+def _valid(out):
+    """The child's stdout is an allow (nothing) or exactly one JSON object."""
+    text = out.decode("utf-8", "replace").strip()
+    if not text:
+        return True
     try:
-        signal.signal(signal.SIGALRM, _on_alarm)
-        signal.setitimer(signal.ITIMER_REAL, EXPIRE_BUDGET)
-    except (OSError, ValueError):
-        pass
-    data, payload = {}, None
+        return isinstance(json.loads(text), dict)
+    except ValueError:  # two objects, a partial write or anything else
+        return False
+
+
+def _fallback(hook, raw, on_expire, log_path, seconds, why):
+    """Write the fallback decision, log a `deadline` event, exit 0. Never returns."""
+    data = payload = None
     try:
         data = json.loads(raw or b"{}")
-        data = data if isinstance(data, dict) else {}
     except BaseException:
-        data = {}
+        pass
+    data = data if isinstance(data, dict) else {}
     try:
-        payload = on_expire(data)
+        payload = on_expire(data, why)
     except BaseException:
         pre = data.get("hook_event_name") in (None, "PreToolUse")
-        payload = deny_pretooluse(hook)(data) if pre else None
-    if payload:
-        try:
+        payload = deny_pretooluse(hook)(data, why) if pre else None
+    try:
+        if payload:
             _write_all(1, (json.dumps(payload) + "\n").encode())
-        except OSError:
-            pass
+    except BaseException:
+        pass
     try:
         inp = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
         what = inp.get("command") or inp.get("file_path") or inp.get("description") or ""
@@ -143,6 +175,7 @@ def _expire(hook, raw, on_expire, log_path, seconds):
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "hook": hook,
             "event": "deadline",
+            "why": why,
             "session": data.get("session_id"),
             "hook_event": data.get("hook_event_name"),
             "tool": data.get("tool_name"),
@@ -167,27 +200,32 @@ def start(hook, log_path=None, on_expire=None, seconds=GUARD_DEADLINE):
 
     Returns only in the forked child, which carries on with the guard as
     before: it reads its input from `sys.stdin` and prints its decision to
-    `sys.stdout`. `on_expire(data)` builds the decision written when the
-    deadline passes (None: write nothing, only log); the default is a
-    PreToolUse deny. If fork fails, the guard runs on without a deadline.
+    `sys.stdout`. `on_expire(data, why)` builds the fallback decision (None:
+    write nothing, only log); the default is a PreToolUse deny. It must do no
+    I/O. `data` is {} when stdin never arrived.
     """
     deadline = time.monotonic() + seconds
     log_path = log_path or default_log()
     expire = on_expire or deny_pretooluse(hook)
+    r = w = None
+    raw = b""
     try:
-        raw = _read_stdin(deadline)
-    except (OSError, ValueError):
-        return  # no usable stdin: the guard reads it as before
-    if raw is None:
-        _expire(hook, b"", expire, log_path, seconds)
-    try:
+        got_in = _read_stdin(deadline)
+        if got_in is None:
+            _fallback(hook, b"", expire, log_path, seconds, "deadline")
+        raw = got_in
         sys.stdout.flush()
         sys.stderr.flush()
         r, w = os.pipe()
         pid = os.fork()
-    except OSError:
-        sys.stdin = io.StringIO(raw.decode("utf-8", "replace"))
-        return
+    except Exception:
+        for fd in (r, w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        _fallback(hook, raw, expire, log_path, seconds, "setup")
     if pid == 0:
         _child(raw, r, w, seconds)
         return
@@ -197,8 +235,8 @@ def start(hook, log_path=None, on_expire=None, seconds=GUARD_DEADLINE):
     except OSError:
         pass
     got = bytearray()
-    complete = False
-    while not complete:
+    eof = False
+    while not eof:
         left = deadline - time.monotonic()
         if left <= 0:
             break
@@ -209,23 +247,24 @@ def start(hook, log_path=None, on_expire=None, seconds=GUARD_DEADLINE):
         if not ready:
             break
         chunk = os.read(r, 1 << 16)
-        if not chunk:
-            break  # the child ended without a decision (a crash): no output
+        eof = not chunk
         got += chunk
-        complete = got.endswith(END)
-    if not complete and time.monotonic() >= deadline:
+    if not eof:
         _kill(pid)
-        _expire(hook, raw, expire, log_path, seconds)
-    if complete and len(got) > 1:
-        try:
-            _write_all(1, bytes(got[:-1]))
-        except OSError:
-            pass
-    code = _reap(pid, time.monotonic() + EXPIRE_BUDGET)
+        _fallback(hook, raw, expire, log_path, seconds, "deadline")
+    code = _reap(pid, min(deadline, time.monotonic() + REAP_BUDGET))
     if code is None:
         _kill(pid)
-        code = 0
-    os._exit(code if 0 <= code < 256 else 1)
+        why = "deadline" if time.monotonic() >= deadline else "reply"
+        _fallback(hook, raw, expire, log_path, seconds, why)
+    out = bytes(got[:-1])
+    if code != 0 or not got.endswith(END) or END in out or not _valid(out):
+        _fallback(hook, raw, expire, log_path, seconds, "reply")
+    try:
+        _write_all(1, out)
+    except OSError:
+        pass
+    os._exit(0)
 
 
 def _child(raw, r, w, seconds):

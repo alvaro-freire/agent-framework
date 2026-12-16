@@ -501,24 +501,34 @@ def decide(data):
     return reason_for(verb, is_director(sid))
 
 
-DEADLINE_MSG = ("ask-guard: guard deadline reached while checking your last message. If it asks "
-                "the person for permission to do Do / Do and log work, do that work now and report "
-                "the result; otherwise end the turn again.")
+DEADLINE_MSG = ("ask-guard: {what} while checking your last message. If it asks the person for "
+                "permission to do Do / Do and log work, do that work now and report the result; "
+                "otherwise end the turn again.")
 
 
-def deadline_block(data):
-    """Out of time: block when enforcing (as a flagged ask would), else only log."""
-    if data.get("stop_hook_active"):
-        return None
-    cfg = load_config(load_all())
-    if not enforcing(cfg, data) or str(cfg.get("on_flag") or "block").lower() == "inbox":
-        return None
-    return {"decision": "block", "reason": DEADLINE_MSG}
+def deadline_policy():
+    """Whether a fallback blocks: settled before the deadline starts, from a
+    non-blocking config read, so the fallback itself does no I/O (issue #81)."""
+    cfg = load_config(deadline.read_json(CONFIG))
+    try:
+        on = datetime.date.today() >= datetime.date.fromisoformat(str(cfg.get("enforce_from") or DEFAULT_ENFORCE_FROM))
+    except ValueError:  # an unreadable date keeps observing
+        on = False
+    return on and str(cfg.get("on_flag") or "block").lower() != "inbox"
+
+
+def deadline_block(block):
+    """Out of time (or no valid decision): block when enforcing, else only log."""
+    def payload(data, why="deadline"):
+        if not block or data.get("stop_hook_active"):
+            return None
+        return {"decision": "block", "reason": DEADLINE_MSG.format(what=deadline.WHY.get(why, deadline.WHY["deadline"]))}
+    return payload
 
 
 def main():
     if deadline:
-        deadline.start("ask-guard", OBSERVE_LOG, deadline_block)
+        deadline.start("ask-guard", OBSERVE_LOG, deadline_block(deadline_policy()))
     try:
         data = json.loads(sys.stdin.read())
         if not isinstance(data, dict):
