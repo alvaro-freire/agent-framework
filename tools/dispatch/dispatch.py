@@ -6,19 +6,25 @@ import sqlite3
 import time
 
 VERSION = 1
+TIERS = {"implement": "normal", "extract": "small", "design": "top",
+         "debug": "top", "review": "top"}
 ROLES = {"unknown": None, "status": None, "extract": "fast", "implement": "default",
          "design": "architect", "debug": "reasoning", "review": "code-review"}
 VENDORS = ("unknown", "claude", "codex", "cursor", "other")
 EFFORT = ("unknown", "low", "medium", "high", "xhigh", "max")
 
 
-def open_db():
+def private_path(filename):
     root = Path.home() / ".claude" / "dispatch"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = root / "shadow.sqlite3"
+    path = root / filename
     if root.is_symlink() or path.is_symlink() or root.stat().st_mode & 0o077:
         raise ValueError("private dispatch directory required")
-    db = sqlite3.connect(path, timeout=0.25)
+    return path
+
+
+def open_db():
+    db = sqlite3.connect(private_path("shadow.sqlite3"), timeout=0.25)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS routes(
             id TEXT PRIMARY KEY, ts INTEGER, parent TEXT, surface TEXT, role TEXT,

@@ -95,3 +95,58 @@ Test preflight separately from low-risk routing. Consider expanding only after
 15% lower median fresh input, improved allowance or blocked time, at most
 10% worse p90 and no observed quality loss. Stop on any gate bypass. Keep the
 baseline when the sample is inconclusive.
+
+## Compare decisions
+
+`tools/dispatch/shadow` is separate from launch and review. For a local
+experiment with no network or credentials, run the following in a scratch home.
+
+```sh
+(
+  export HOME="$(mktemp -d)"
+  d=tools/dispatch/shadow
+  echo '{"request_id":"a","role":"extract","risk":"small","scope":"single","complexity":"routine","parent":{"tier":"small","effort":"low"}}' | "$d" request
+  echo '{"request_id":"a","source":"jev","choice":{"tier":"normal","effort":"medium"}}' | "$d" import
+  echo '{"request_id":"a","result":"rework","tokens":2100}' | "$d" outcome
+  "$d" report
+)
+```
+
+- `request` records the allocator's role tier at medium effort and the
+  parent's independent proposal. Output contains only state and fixed typed
+  questions for [decision models](https://developers.cloudflare.com/workers-ai/concepts/decision-models/).
+  Use a spawn role, small risk (risky allowed only for review), scope
+  single/multi/cross_repo, complexity routine/moderate/novel, tier
+  small/normal/top and effort low/medium/high. Set `"synthetic":true`
+  for a probe excluded from reports. Spend limits still apply.
+- Before outcome, `import` a normalized choice from clef or jev, or run
+  `predict` with just `request_id` and `source` to call the provider.
+  One prediction per source per child. Identical records replay, conflicts
+  fail. Never send a brief, model, instance, account or credential on stdin.
+- `outcome` records first_pass (accepted without changes), rework (accepted
+  after fixes) or failed. Optionally supply observed total child tokens
+  including fixes, omitting unknown counts. Final outcomes are immutable.
+- `report` compares each source against local policy. Either tier or effort
+  differing counts as disagreement. Samples include pending outcomes,
+  measured counts known token totals. Each source shares the same actual
+  launch outcomes. Don't sum across sources or infer how an alternative
+  would have performed. Unresolved counts attempts without predictions.
+  Keep `~/.claude/dispatch/decisions.sqlite3` private and persistent. It
+  contains hashed IDs, categories, counts and the spend reservation history.
+
+### Paid prediction opt-in
+
+Only `predict` can contact a provider. Set `SHADOW_LIVE=1` for that process
+and provide credentials through the private environment. For Clef Flash
+use `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` and `SHADOW_CF_MODEL`
+(full Workers AI ID). For Jev use `TYPESAFE_API_KEY` and `SHADOW_JEV_MODEL`
+(System One selector). Verify the intended product and pricing before enabling.
+Both use fixed HTTPS destinations with no redirects. A private operator
+wrapper can run `request` and then `predict` for the same ID after handoff,
+with `outcome` passed through unchanged. No wrapper is installed by default.
+
+Each live attempt reserves $0.01 against $3 per rolling seven days across
+both providers on this host, then runs the engineering-platform daily
+spend check with `--record`. Any failure stops the call. A failed check,
+timeout or crash can consume a reservation. Never retry a missing prediction
+under another ID. Keep the same HOME and database throughout the experiment.

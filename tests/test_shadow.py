@@ -1,0 +1,127 @@
+"""Offline typed decision experiments. Mock both spend and HTTPS."""
+import json
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+TOOL = Path(__file__).resolve().parents[1] / "tools/dispatch/shadow"
+shadow = runpy.run_path(str(TOOL))
+PARENT = dict(tier="normal", effort="medium")
+SAMPLE = dict(role="implement", risk="small", scope="single", complexity="routine", parent=PARENT)
+OTHER = dict(tier="small", effort="low")
+
+
+class Shadow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, HOME=tmp.name, SHADOW_LIVE="1", SHADOW_JEV_MODEL="private",
+                         TYPESAFE_API_KEY="secret", CLOUDFLARE_API_TOKEN="secret",
+                         CLOUDFLARE_ACCOUNT_ID="a"*32, SHADOW_CF_MODEL="@cf/cloudflare/private")
+        env.start()
+        self.addCleanup(env.stop)
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        for name, target in [("web", "http.client.HTTPSConnection"), ("check", "subprocess.run")]:
+            mock = patch(target)
+            setattr(self, name, mock.start())
+            self.addCleanup(mock.stop)
+        self.response = self.web.return_value.getresponse.return_value
+        self.response.status = 200
+        self.body = dict(answers={k: dict(choice=v) for k, v in OTHER.items()})
+        self.request = self.call("request", **SAMPLE)
+
+    def call(self, mode, request_id="sensitive", **req):
+        return shadow["process"](self.db, mode, dict(req, request_id=request_id))
+
+    def test_import_replay_and_report(self):
+        self.assertEqual(self.call("request", **SAMPLE), self.request)
+        for _ in range(2):
+            self.call("import", source="jev", choice=OTHER)
+            self.call("outcome", result="rework", tokens=100)
+        self.call("request", "probe", synthetic=True, **SAMPLE)
+        self.call("outcome", "probe", result="first_pass")
+        report = self.call("report")["by_source"]
+        self.assertEqual(report["parent"]["agree"], report["jev"]["disagree"])
+        self.assertEqual(report["parent"]["agree"], dict(samples=1, first_pass=0, failed=0,
+                                                           rework=1, measured=1, tokens=100))
+        with self.assertRaises(ValueError):
+            self.call("import", source="jev", choice=PARENT)
+        with self.assertRaises(ValueError):
+            self.call("outcome", result="failed")
+        with self.assertRaises(ValueError):
+            self.call("predict", source="clef")
+        self.web.assert_not_called()
+        self.check.assert_not_called()
+
+    def test_sanitized_live_requests(self):
+        for source in ("jev", "clef"):
+            body = self.body if source == "jev" else dict(success=True, result=self.body)
+            self.response.read.return_value = json.dumps(body).encode()
+            for _ in range(2):
+                self.assertEqual(self.call("predict", source=source), {"choice": OTHER})
+            args = self.web.return_value.request.call_args.args
+            self.assertEqual(json.loads(args[2]), dict(self.request, model="private"))
+            self.assertEqual(self.request["state"], {k: v for k, v in SAMPLE.items() if k != "parent"})
+            self.assertEqual(self.check.call_args.args[0][3:5], ["0.01", "--record"])
+        self.assertEqual(self.check.call_count, 2)
+        self.assertEqual(self.web.call_count, 2)
+        data = str(list(self.db.iterdump()))
+        for value in ("sensitive", "private", "secret", "a"*32):
+            self.assertNotIn(value, data)
+
+    def test_spend_denied(self):
+        self.check.side_effect = subprocess.CalledProcessError(1, "check")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.call("predict", source="clef")
+        self.web.assert_not_called()
+
+    def test_opt_in_and_budget(self):
+        os.environ["SHADOW_LIVE"] = "0"
+        with self.assertRaises(ValueError):
+            self.call("predict", source="jev")
+        os.environ["SHADOW_LIVE"] = "1"
+        with self.db:
+            self.db.executemany("INSERT INTO suggestions VALUES(?,'jev',NULL,9999999999)",
+                                [(i,) for i in range(300)])
+        with self.assertRaises(ValueError):
+            self.call("predict", source="clef")
+        self.check.assert_not_called()
+        self.web.assert_not_called()
+
+    def test_malformed_and_replays(self):
+        for mode, req in [("request", dict(SAMPLE, brief="sensitive")),
+                          ("request", dict(SAMPLE, parent=OTHER)),
+                          ("request", dict(SAMPLE, complexity="sensitive")),
+                          ("import", dict(source="jev", choice=dict(OTHER, model="sensitive"))),
+                          ("outcome", dict(result="rework", tokens=True))]:
+            with self.assertRaises(ValueError):
+                self.call(mode, **req)
+        self.response.status = 302
+        with self.assertRaises(ValueError):
+            self.call("predict", source="clef")
+        self.response.status = 200
+        self.response.read.return_value = b'{"answers":{"tier":{"choice":"unknown"}}}'
+        with self.assertRaises(KeyError):
+            self.call("predict", source="jev")
+        for source in ("jev", "clef"):
+            with self.assertRaises(ValueError):
+                self.call("predict", source=source)
+        self.assertEqual(self.web.call_count, 2)
+        self.assertEqual(self.call("report")["unresolved"], 2)
+
+
+class ShadowCLI(unittest.TestCase):
+    def test_invalid_input_stays_private(self):
+        with tempfile.TemporaryDirectory() as home:
+            run = subprocess.run([sys.executable, "-IB", TOOL, "request"], text=True,
+                                 env=dict(os.environ, HOME=home), capture_output=True,
+                                 input='{"request_id":"private","request_id":"other"}')
+            self.assertEqual(run.returncode, 1)
+            self.assertNotIn("private", run.stderr + run.stdout)
