@@ -28,6 +28,7 @@ class T3DispatchReport(unittest.TestCase):
                 provider_instance_id,requested_at,completed_at,payload_json);
             CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,provider,
                 provider_instance_id,started_at,completed_at,payload_json,origin,child_thread_id);
+            CREATE TABLE orchestration_v2_projection_messages(run_id,role,payload_json);
             CREATE TABLE orchestration_v2_projection_turn_items(run_id,type,status,updated_at,payload_json);
         """)
         opts = json.dumps({"modelSelection": {"model": "private",
@@ -63,6 +64,43 @@ class T3DispatchReport(unittest.TestCase):
         self.assertEqual(codex["roles"], {"review": 1, "unknown": 1})
         self.assertEqual(codex["errors"], {"throttle": 1})
         self.assertEqual(codex["elapsed_ms"], 3000)
+
+    def test_no_role_reuse_across_report_windows(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        db.execute("""UPDATE orchestration_v2_projection_runs
+            SET requested_at='2026-12-10T00:00:00.500Z' WHERE run_id='private3'""")
+        db.commit()
+        split = "2026-12-10T00:00:00.250Z"
+
+        def roles(*args):
+            return json.loads(self.report(*args))["instances"][-1]["roles"]
+
+        self.assertEqual(roles(), {"review": 1, "unknown": 2})
+        self.assertEqual(roles("--since", split), {"unknown": 1})
+        db.execute("""UPDATE orchestration_v2_projection_subagents
+            SET started_at='2026-12-10T00:00:00.200Z' WHERE origin='app_owned'""")
+        db.commit()
+        self.assertEqual(roles(), {"unknown": 3})
+        self.assertEqual(roles("--until", split), {"unknown": 2})
+        self.assertEqual(roles("--since", split), {"unknown": 1})
+
+    def test_monthly_exhaustion_requires_same_run_assistant_notice_and_rate_error(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        notice = "You've hit your org's monthly spend limit. private"
+        db.executemany("INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?)", [
+            ("private1", "user", json.dumps({"text": notice})),
+            ("private2", "assistant", json.dumps({"text": notice})),
+            ("private1", "assistant", json.dumps({"text": "Discussion of " + notice}))])
+        db.commit()
+        self.assertEqual(json.loads(self.report())["instances"][-1]["errors"], {"throttle": 1})
+        db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?)",
+                   ("private1", "assistant", json.dumps({"text": notice})))
+        db.commit()
+        output = self.report()
+        self.assertNotIn(b"private", output)
+        self.assertEqual(json.loads(output)["instances"][-1]["errors"], {"exhausted": 1})
 
     def test_shadow_idempotent_and_no_capacity_writes(self):
         self.report("--shadow")

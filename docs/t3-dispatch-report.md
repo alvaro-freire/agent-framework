@@ -20,13 +20,17 @@ to one seat, user or allowance. Missing counter keys mean zero.
   records supply metadata only. These counts do not measure unique conversations.
 - `effort` reflects requested options. `roles` matches only standard T3 review,
   implementation and design prefixes in the first 48 characters of the
-  delegation prompt, linked by child thread and one matching start within
-  one second. This heuristic does not establish risk, author identity or review
+  delegation prompt. Within one child thread, the launch and request must
+  uniquely match each other within one second, preferring exact timestamps.
+  Competing events outside the window still count when checking ambiguity. This heuristic does not establish risk, author identity or review
   eligibility. Other roles and absent effort stay unknown.
 - `errors` counts distinct runs with failed error items updated in the interval,
-  even for runs requested earlier. A message containing “out of credits” takes
-  precedence over “rate limit”, then other errors. A match cannot identify
-  the plan or prove that a shared allowance is exhausted.
+  even for runs requested earlier. “Out of credits” counts as exhaustion. A
+  “rate limit” failure also counts as exhaustion if an assistant message for
+  that run starts with the provider notice “You've hit your org's monthly
+  spend limit”. Only the match is used. Remaining rate limits count as
+  throttles. Exhaustion takes precedence over throttles and other failures.
+  These signals cannot identify the plan, remaining balance or reset time.
 - `elapsed_ms` sums elapsed time for the `finished` subset that ended inside the
   window. It includes queue and wait time. Concurrent work overlaps.
 

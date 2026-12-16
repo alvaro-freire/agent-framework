@@ -35,6 +35,12 @@ def effort(options):
     return "unknown"
 
 
+def unique_match(events, start):
+    nearby = [event for event in events if abs((event[0] - start).total_seconds()) < 1]
+    matches = [event for event in nearby if event[0] == start] or nearby
+    return matches[0] if len(matches) == 1 else None
+
+
 def report(source, since, until, shadow):
     # Never export prompt text, tool contents or assistant replies.
     bounds = (since.isoformat(), until.isoformat())
@@ -61,6 +67,16 @@ def report(source, since, until, shadow):
         match = re.match(r"Act as the (review|implementation|design) sub-agent for ", prefix or "", re.I)
         role = match[1].lower() if match else "unknown"
         children[child].append((utc(stamp), parent, "implement" if role == "implementation" else role))
+    # Include competing requests even outside this slice. A launch may already be
+    # one second beyond the window and its competing request one second further.
+    requests = defaultdict(list)
+    for thread, stamp, run in source.execute(f"""
+        SELECT thread_id,requested_at,run_id FROM {PREFIX}runs
+        WHERE {window.format('requested_at','requested_at')}""",
+            ((since - timedelta(seconds=2)).isoformat(), (until + timedelta(seconds=2)).isoformat())):
+        if thread in children:
+            requests[thread].append((utc(stamp), run))
+
     for table, ident, stamp, condition in (
             ("runs", "run_id", "requested_at", "1"),
             ("subagents", "subagent_id", "started_at", "origin='provider_native'")):
@@ -78,9 +94,11 @@ def report(source, since, until, shadow):
             native = table == "subagents"
             surface = "native" if native else (
                 "t3" if thread in children or thread.startswith("thread:delegated") else "root")
-            launches = [(parent, role) for stamp, parent, role in children.get(thread, ())
-                        if abs((start - stamp).total_seconds()) < 1]
-            parent, role = launches[0] if not native and len(launches) == 1 else (None, "unknown")
+            parent, role = None, "unknown"
+            if surface == "t3":
+                launch = unique_match(children.get(thread, ()), start)
+                if launch and unique_match(requests[thread], launch[0]) == (start, row["id"]):
+                    _, parent, role = launch
             options = row["options"]
             level = effort(json.loads(options)) if options else "unknown"
             stats["roles"][role] += 1
@@ -107,6 +125,13 @@ def report(source, since, until, shadow):
         )
         SELECT provider,provider_instance_id,
           max(CASE WHEN msg LIKE '%out of credits%' THEN 2
+                   WHEN msg LIKE '%rate limit%' AND EXISTS (
+                     SELECT 1 FROM {PREFIX}messages m
+                     WHERE m.run_id=failures.run_id AND m.role='assistant'
+                       AND json_valid(m.payload_json)
+                       AND lower(json_extract(m.payload_json,'$.text'))
+                           LIKE 'you''ve hit your org''s monthly spend limit%')
+                     THEN 2
                    WHEN msg LIKE '%rate limit%' THEN 1 ELSE 0 END) AS severity
         FROM failures JOIN {PREFIX}runs USING(run_id) GROUP BY run_id""", bounds):
         stats = bucket(row)
