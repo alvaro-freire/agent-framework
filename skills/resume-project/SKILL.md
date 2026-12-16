@@ -40,7 +40,8 @@ read only the block or blocks with the newest date.
 - Waiting on Slack: run `~/.claude/bin/slack-wait.sh <channel> <oldest_ts> [thread_ts]`
   in the background, once per thread. In a busy channel or DM, set
   `SLACK_WAIT_FROM=<user_id>` and/or `SLACK_WAIT_MATCH=<regex>` so only the reply
-  you need wakes you. Never use `/loop`, cron or watcher agents; they go idle. PR waits belong to the PM.
+  you need wakes you. Never use `/loop`, cron or watcher agents; they go idle. In T3, PMs return
+  the PR, head, checks and next action. Only the top-level thread uses `watch_pull_request`.
 - Every inbox item that waits on the person's merge gets a MERGE-ASK line (`bin/merge-ask`, through the PM).
 - Message the person only through the inbox: numbered questions, each with a
   default. Write it as soon as an item would block work.
