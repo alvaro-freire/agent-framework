@@ -624,11 +624,17 @@ def direct_work(tool, inp, cwd=None):
                 found.append((kind, " ".join(c.argv)[:200]))
         for c in (x for _t, b in bodies for x in b):
             try:
-                kind = work_kind(c) or (None if shellparse.trap_static_ok(c) else "unparsable-trap")
+                kind = work_kind(c)
             except Exception:  # fail closed: a body command that cannot be classified
                 kind = "unparsable-trap"
             if kind:
                 found.append((kind, (" ".join(c.argv) or c.text or "?")[:200]))
+        # round b2: shellparse's verdict on the bodies (the static table, an
+        # alias, PATH/IFS, a function, a body variable set by `read`/`for`, a
+        # standalone mktemp), the same as guard-git and prod-guard: own work
+        if bodies and not any(k == "unparsable-trap" for k, _w in found):
+            for why in shellparse.trap_findings(cmds, cmd)[:1]:
+                found.append(("unparsable-trap", why[:200]))
     seen, out = set(), []
     for item in found:
         if item not in seen:

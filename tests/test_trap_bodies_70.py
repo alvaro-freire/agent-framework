@@ -29,7 +29,7 @@ import test_pysafe_hardening as tph  # noqa: E402
 PROD = "kubectl --context gke_x_prodcluster delete pod p"
 NO_FALSE_DENY = [
     "trap - EXIT", "trap -p", "trap -p EXIT", "trap -l", "trap -P", "trap '' INT", "trap EXIT", "trap 2",
-    "trap 2 3", "trap", "trap -- 'rm -f \"$tmp\"' EXIT", "trap 'rm -f \"$tmp\"' EXIT",
+    "trap 2 3", "trap", "tmp=/tmp/x; trap -- 'rm -f \"$tmp\"' EXIT", "trap 'rm -f /tmp/x' EXIT",
     "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; echo hi > \"$tmp\"",
 ]
 DYNAMIC = ["trap \"$CMD\" EXIT", "trap \"$(cat f)\" EXIT", "trap \"`cat f`\" EXIT",
@@ -231,7 +231,7 @@ class DirectorTrap(unittest.TestCase):
         hits = self.dg.direct_work("Bash", {"command": "trap 'kubectl -n x delete pod p' EXIT"})
         self.assertIn(("kubectl", "kubectl -n x delete pod p"), hits)
         hits = self.dg.direct_work("Bash", {"command": "trap 'trap \"git push origin x\" INT' EXIT"})
-        self.assertEqual([k for k, _w in hits], ["git-write"])
+        self.assertEqual([k for k, _w in hits], ["git-write", "unparsable-trap"])
 
     def test_dynamic_body_is_a_finding(self):
         for cmd in DYNAMIC:
@@ -248,7 +248,7 @@ class DirectorTrap(unittest.TestCase):
         for line in ["trap 'cd /elsewhere; ls' EXIT; ls"] + NO_FALSE_DENY[:3]:
             self.assertFalse(dg.free_bash(line, "/start"), line)  # `trap` is not bookkeeping (as on main)
         hits = dg.direct_work("Bash", {"command": "trap 'cd /elsewhere; ls' EXIT; ls"})
-        self.assertIn(("unparsable-trap", "cd /elsewhere"), hits)  # outside the static table: own work
+        self.assertIn(("unparsable-trap", "trap body command not allowed: cd /elsewhere"), hits)  # outside the static table: own work
 
 
 DEEP = "echo " + '"$(echo ' * 550 + "true" + ')"' * 550  # round 1, item 1
@@ -318,7 +318,8 @@ class Round1(tg.R3Base):
         self.denied(["trap 'eval $X' EXIT; X='cat .env'", "trap '$X' EXIT; X='cat .env'",
                      "trap 'cat $F' EXIT; F=.env"])
         self.denied(["trap '$X' EXIT", "trap 'eval $X' EXIT", "trap 'source $X' EXIT"])  # unknown command
-        self.allowed(["trap 'rm -f \"$tmp\"' EXIT"])
+        self.allowed(["tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT"])
+        self.denied(["trap 'rm -f \"$tmp\"' EXIT"])  # round b2: no value on the line
         # round 2: reassigned after the trap: its value when the trap runs is not guessed
         self.denied(["tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT; tmp=/tmp/y"])
 
@@ -484,8 +485,8 @@ ITEM_B = ["trap 'cat ${F:-.env}' EXIT", "trap 'cat ${F:=.env}' EXIT", "trap 'cat
           "read -a F < f; trap 'cat $F' EXIT", "trap 'cat $_' EXIT; echo .env",
           "trap 'cat $BASH_REMATCH' EXIT; [[ .env =~ .* ]]", "trap 'cat $F' EXIT; ((F++))",
           "trap 'cat $F' EXIT; declare -n r=F; r=.env"]
-ITEM_E = ["trap 'rm -f \"$tmp\"' EXIT; echo tmp", "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; ls tmp; echo tmp",
-          "trap 'rm -f \"$tmp\"' EXIT; grep -r tmp ."]
+ITEM_E = ["tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT; echo tmp", "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; ls tmp; echo tmp",
+          "tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT; grep -r tmp ."]
 
 
 class Round3(tg.R3Base):
@@ -605,7 +606,7 @@ class Round3(tg.R3Base):
             self.assertTrue(bad, line)
         self.denied(ITEM_B)
         self.denied(["trap 'git push --force origin ${B:-main}' EXIT"], hook="guard-git.py")
-        self.allowed(["trap 'rm -f \"${tmp}\"' EXIT"])
+        self.allowed(["tmp=/tmp/x; trap 'rm -f \"${tmp}\"' EXIT"])
 
     def test_r3_4c_walk_time_errors_fail_closed(self):
         def boom(*_a, **_k):
@@ -635,7 +636,7 @@ class Round3(tg.R3Base):
         dg = tg.load_hook("director-guard")
         for line in ("cd \"$D\"; trap 'ls' EXIT", "cd -; trap 'ls' EXIT", "popd; trap 'ls' EXIT",
                      "trap 'ls' EXIT; trap 'pwd' INT"):
-            self.assertIn(("unparsable-trap", "ls"), dg.direct_work("Bash", {"command": line}), line)
+            self.assertIn(("unparsable-trap", "trap body command not allowed: ls"), dg.direct_work("Bash", {"command": line}), line)
         self.assertEqual(dg.direct_work("Bash", {"command": "trap 'rm -f /tmp/x' EXIT; trap 'kill $!' INT"}), [])
         orig = dg.shellparse.trap_static_ok
         try:
@@ -791,7 +792,7 @@ class Round4(tg.R3Base):
             self.assertTrue(bodies_of(line)[1], line)
         self.denied(LATE_DYNAMIC)
         self.denied([SELF_LATE % ("rm -rf", os.path.join(self.dir, ".claude", "hooks"))])
-        self.allowed(["f=/tmp/x; trap 'rm -f $f' EXIT; declare -r G=1",
+        self.allowed(["f=/tmp/x; trap 'rm -f $f' EXIT; declare -r g=1",
                       "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; printf hi"])
 
 
@@ -802,10 +803,10 @@ FIFO_GG = "git add -A; trap 'git push' EXIT"                       # with .git/H
 FIFO_PG = ["trap 'psql -f q.sql' EXIT", "cat .env; trap 'psql -f q.sql' EXIT"]  # q.sql a FIFO: no decision
 NAMES_5000 = "trap 'echo " + " ".join("$v%d" % i for i in range(5000)) + "' EXIT"
 # Harmless cleanup traps: allowed by all three hooks, judged without any I/O.
-HARMLESS = ["trap 'rm -f \"$tmp\"' EXIT", "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT",
+HARMLESS = ["tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT", "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT",
             "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT", "pid=$!; trap 'kill $pid' EXIT",
-            "trap 'kill $pid; wait $pid' EXIT", "trap 'kill -s TERM %1' EXIT", "trap - EXIT", "trap '' INT",
-            "trap 'rc=$?; rm -rf \"$work_dir\" 2>/dev/null; echo \"done $?\" >&2; exit $rc' EXIT",
+            "sleep 9 & pid=$!; trap 'kill $pid; wait $pid' EXIT", "trap 'kill -s TERM %1' EXIT", "trap - EXIT", "trap '' INT",
+            "work_dir=$(mktemp -d); trap 'rc=$?; rm -rf \"$work_dir\" 2>/dev/null; echo \"done $?\" >&2; exit $rc' EXIT",
             "d=/tmp/x.$$; trap 'rm -rf $d' EXIT", "trap 'rm -f /tmp/a /private/tmp/b' EXIT",
             "trap ':' INT; trap 'trap - INT; exit 1' TERM", "trap 'printf \"%s\\n\" bye' EXIT"]
 # Body commands outside the static table (each alone in a body): denied.
@@ -874,7 +875,15 @@ class RoundB(tg.R3Base):
         cfg = {"prod_patterns": ["^gke_x_prodcluster$"]}
         lines = ([GLOB_BODY.split("; ", 1)[1], FIFO_GG.split("; ", 1)[1], NAMES_5000] + FIFO_PG[:1]
                  + [SPAWN_GG[0].split("; ", 1)[1], SPAWN_PG[0].split("; ", 1)[1], EVAL_BIG.split("; ", 1)[1]]
-                 + ["trap %s EXIT" % shlex.quote(c) for c in OUTSIDE] + HARMLESS)
+                 + ["trap %s EXIT" % shlex.quote(c) for c in OUTSIDE + KILL_BAD] + POISON + RM_VARS + MKTEMP_BAD
+                 + ASSIGN_BAD + HARMLESS)
+        # round b2: lines that also run other commands (alias, read, PATH=…) are
+        # checked in their trap pass only, like prod-guard: guard-git may look up
+        # the branch for a `git push` it parses out of `alias kill='git push'`
+        mixed = set(POISON + RM_VARS) - set(HARMLESS)
+
+        def whole(line, fn):
+            return fn if line in mixed else during(fn)
         calls, active = [], []
 
         def trip(name, orig):
@@ -903,9 +912,9 @@ class RoundB(tg.R3Base):
             p.start()
         try:
             for line in lines:
-                verdicts[line] = (during(gg.evaluate)(line, "/nonexistent-b"),
+                verdicts[line] = (whole(line, gg.evaluate)(line, "/nonexistent-b"),
                                   [k for k, _r in pg.evaluate(line, cfg, "/nonexistent-b")],
-                                  during(dg.direct_work)("Bash", {"command": line}))
+                                  whole(line, dg.direct_work)("Bash", {"command": line}))
         finally:
             for p in patches:
                 p.stop()
@@ -927,6 +936,84 @@ class RoundB(tg.R3Base):
         self.denied(["trap %s EXIT" % shlex.quote(b) for b in OUTSIDE], hook="guard-git.py", word="trap")
         self.allowed(HARMLESS)
         self.allowed(HARMLESS, hook="guard-git.py")
+
+
+# Option (b), review round 2 (R1 = Astra, R2 = adversarial Claude).
+# F1: the line changes what an allowed body runs (aliases, options, PATH/IFS, functions).
+POISON = ["alias true='git push --force origin main'; trap true EXIT",       # R2's alias repros
+          "alias rm='cat .env'; trap 'rm -f /tmp/x' EXIT",
+          "alias echo='rm -rf ~/.claude/hooks'; trap 'echo done' EXIT",
+          "shopt -s expand_aliases; alias kill='git push'; trap 'kill $!' EXIT",
+          "setopt aliases; trap 'true' EXIT", "unsetopt x; trap 'true' EXIT",  # zsh
+          "aliases[true]='git push'; trap true EXIT", "functions[rm]='cat .env'; trap 'rm -f /tmp/x' EXIT",
+          "BASH_ALIASES[true]='git push'; trap true EXIT", "unalias -a; trap true EXIT",  # bash
+          "builtin enable -n echo; trap 'echo hi' EXIT", "enable -n kill; trap 'kill 1' EXIT",
+          "hash -p /tmp/sh rm; trap 'rm -f /tmp/x' EXIT", "shopt -u nullglob; trap true EXIT",
+          "source ./x; trap true EXIT", ". ./x; trap true EXIT", "trap true EXIT; source ./x",
+          "PATH=/tmp/e:$PATH; trap 'rm -f /tmp/x' EXIT", "IFS=/; trap true EXIT", "BASH_ENV=/x; trap true EXIT",
+          "ENV=/x; trap true EXIT", "CDPATH=/x; trap true EXIT", "export PATH; trap true EXIT",
+          "read IFS <<< x; trap true EXIT", "for PATH in /x; do trap true EXIT; done",
+          "export GIT_DIR=/x; trap true EXIT", "declare -x FOO=1; trap true EXIT", "readonly BAR; trap true EXIT",
+          "true() { git push; }; trap true EXIT", "function rm { cat .env; }; trap 'rm -f /tmp/x' EXIT",
+          "trap 'alias true=x; true' EXIT", "X='alias true=x'; eval \"$X\"; trap true EXIT",
+          "$CMD true=x; trap true EXIT"]
+# R1 H + R2 F3: rm of a variable without one known temp value on the line.
+RM_VARS = ["trap 'rm -rf \"$cleanup_dir\"' EXIT",                                  # R1: no value on the line
+           "read -r d <<< ~/.claude/hooks; trap 'rm -rf \"$d\"' EXIT",             # R2
+           "for d in ~/.claude/hooks; do trap 'rm -rf \"$d\"' EXIT; done",
+           "d=/tmp/x; read d; trap 'rm -rf \"$d\"' EXIT", "printf -v d %s /x; trap 'rm -rf \"$d\"' EXIT",
+           "mapfile -t d < f; trap 'rm -rf \"$d\"' EXIT", "getopts ab d; trap 'rm -rf \"$d\"' EXIT",
+           "local d=/tmp/x; trap 'rm -rf \"$d\"' EXIT", "export d=/tmp/x; trap 'rm -rf \"$d\"' EXIT",
+           "d=/tmp/x; eval 'true'; trap 'rm -rf \"$d\"' EXIT", "d=~/.claude/hooks; trap 'rm -rf \"$d\"' EXIT",
+           "d=$(mktemp -p /x); trap 'rm -rf \"$d\"' EXIT", "d=/tmp/x/y; trap 'rm -rf \"$d\"' EXIT"]
+RM_OK = ["tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT", "trap 'rm -rf /tmp/x' EXIT", "d=/tmp/x; trap 'rm -rf \"$d\"' EXIT",
+         "tmp=$(mktemp /tmp/x.XXXX); trap 'rm -f \"$tmp\"' EXIT"]
+# R1 H + R2 F5: kill of a group, every process or an unknown pid.
+KILL_BAD = ["kill -1", "kill 0", "kill -- -$$", "kill -9 -1", "kill -- -5", "kill -5", "kill -TERM 0", "kill $pid",
+            "kill", "kill -9", "kill -s TERM", "kill $$", "kill %0", "wait 0", "wait -1", "kill -s TERM -- -1"]
+KILL_OK = ["kill 123", "kill $!", "kill -9 $!", "kill -s TERM 123", "kill -KILL %1", "kill -- 123", "wait",
+           "wait 123 $!"]
+# R1 L: a standalone mktemp; R2 F2: body assignments other than lower-case names.
+MKTEMP_BAD = ["trap 'mktemp' EXIT", "trap 'mktemp -d' EXIT", "trap 'mktemp; rm -f $(mktemp)' EXIT",
+              "trap 'x=$(mktemp)' EXIT", "tmp=$(mktemp); trap 'mktemp; rm -f \"$tmp\"' EXIT"]
+ASSIGN_BAD = ["trap 'IFS=/; rm -rf /tmp/x' EXIT", "trap 'PATH=/x; true' EXIT", "trap 'X=1' EXIT",
+              "trap 'IFS=/ rm -f /tmp/x' EXIT", "trap 'Rc=$?; exit 0' EXIT"]
+
+
+class RoundB2(tg.R3Base):
+    """Option (b) review round 2: a tighter static table, deny outright."""
+
+    def both(self, lines, allowed=False):
+        dg = tg.load_hook("director-guard")
+        if allowed:
+            self.allowed(lines)
+            self.allowed(lines, hook="guard-git.py")
+        else:
+            self.denied(lines, word="trap body")
+            self.denied(lines, hook="guard-git.py", word="trap")
+        for line in lines:
+            kinds = [k for k, _w in dg.direct_work("Bash", {"command": line})]
+            self.assertEqual("unparsable-trap" in kinds, not allowed, line)
+
+    def test_b2_1_line_poison(self):
+        self.both(POISON)
+        self.both(["alias ll='ls -l'; ls", "IFS=/ read a b <<< x/y"], allowed=True)  # no trap: main's verdict
+
+    def test_b2_2_rm_needs_one_known_temp_value(self):
+        self.both(RM_VARS)
+        self.both(RM_OK, allowed=True)
+
+    def test_b2_3_kill_one_process(self):
+        self.both(["trap %s EXIT" % shlex.quote(b) for b in KILL_BAD])
+        self.both(["trap %s EXIT" % shlex.quote(b) for b in KILL_OK] + ["pid=$!; trap 'kill $pid' EXIT"],
+                  allowed=True)
+
+    def test_b2_4_standalone_mktemp(self):
+        self.both(MKTEMP_BAD)
+
+    def test_b2_5_body_assignments_lower_case(self):
+        self.both(ASSIGN_BAD)
+        self.both(["trap 'rc=$?; exit $rc' EXIT", "trap 'work_dir=/tmp/x; rm -rf \"$work_dir\"' EXIT"], allowed=True)
 
 
 DRIVER = r"""

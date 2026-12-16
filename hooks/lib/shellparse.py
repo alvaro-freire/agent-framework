@@ -1097,10 +1097,9 @@ def all_commands_isolated(command):
 # wrapper, a pipe, a redirect to a file...) is denied outright. The directory
 # the trap runs in never matters: only absolute temp paths pass.
 TRAP_VAR = r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"
-# A script variable: its name has a lower-case letter (`$tmp`, `${work_dir}`).
-# An upper-case name may come from the environment (`$HOME`, `$PWD`,
-# `$CLAUDE_*`), which a hook would resolve: denied.
-TRAP_SCRIPT_VAR = re.compile(r"\$\{?(?=[A-Za-z0-9_]*[a-z])[A-Za-z_][A-Za-z0-9_]*\}?")
+# Round b2: a body may assign only lower-case script variables (`rc=$?`), never
+# IFS, PATH or any other upper-case name.
+TRAP_BODY_ASSIGN = re.compile(r"[a-z_][a-z0-9_]*")
 # One entry right under /tmp (`/tmp/x.$$`): no glob, no `..`, no `/` after it,
 # so no path runs through a symlink the line may have made (`rm -rf /tmp/l`
 # removes the link /tmp/l itself, never what it points to).
@@ -1109,16 +1108,38 @@ TRAP_TEMP_PATH = re.compile(r"/(?:private/)?tmp/(?!\.\.?(?:/|$))(?:[A-Za-z0-9_.+
 # as the parser fills it in (`tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT`).
 TRAP_MKTEMP_ARG = r"-[dqtu]+|[A-Za-z0-9_.]+|" + TRAP_TEMP_PATH.pattern
 TRAP_MKTEMP = re.compile(r"\$\(mktemp(?: (?:" + TRAP_MKTEMP_ARG + r"))*\)")
-TRAP_PID = re.compile(r"-?(?:\d+|%\d+|\$[!$]|" + TRAP_VAR + r")")
-TRAP_SIGNAL = re.compile(r"-(?:[A-Za-z0-9]+|-)|[A-Z][A-Z0-9+-]*")  # -9, -TERM, --, `-s` TERM
+# Round b2: a kill/wait target is one process: a positive integer, `$!` (also
+# from a lower-case `pid=$!`, as the parser fills it in) or a job `%N`. Never a
+# group or every process: `0`, `-1`, `-$$`, `-- -N`, an unresolved `$pid`.
+TRAP_TARGET = re.compile(r"[1-9][0-9]*|\$!|%[1-9][0-9]*")
+TRAP_SIGNAL = re.compile(r"-(?:[A-Z][A-Z0-9+-]*|[1-9][0-9]?)")  # -TERM, -KILL, -9
+TRAP_SIGNAL_NAME = re.compile(r"(?:SIG)?[A-Z][A-Z0-9+-]*|[1-9][0-9]?")  # after `-s`
 TRAP_STATUS = re.compile(r"\d+|\$\?|" + TRAP_VAR)
 TRAP_PRINT_DOLLAR = re.compile(r"\$(?![?!$])")  # any $ but $?, $!, $$
 TRAP_RM_FLAG = re.compile(r"-[rRfdv]+|--|--(?:force|recursive|dir|verbose)")
 
 
 def _trap_rm_arg(a):
-    return bool(TRAP_RM_FLAG.fullmatch(a) or TRAP_MKTEMP.fullmatch(a) or TRAP_SCRIPT_VAR.fullmatch(a)
-                or TRAP_TEMP_PATH.fullmatch(a))
+    """Round b2: a literal one-entry /tmp path or `$(mktemp …)`, as written or
+    filled in from a variable set once on the line. An unresolved `$var` (no
+    value on the line: it may come from the environment) is denied."""
+    return bool(TRAP_RM_FLAG.fullmatch(a) or TRAP_MKTEMP.fullmatch(a) or TRAP_TEMP_PATH.fullmatch(a))
+
+
+def _trap_kill_args(name, args):
+    """Round b2: `kill [-SIG | -s SIG | -9] [--] target…`, `wait [target…]`;
+    every target is one process (TRAP_TARGET)."""
+    i = 0
+    if name == "kill":
+        if args[:1] == ["-s"] and len(args) > 1 and TRAP_SIGNAL_NAME.fullmatch(args[1]):
+            i = 2
+        elif args[:1] and TRAP_SIGNAL.fullmatch(args[0]):
+            i = 1
+        if args[i:i + 1] == ["--"]:
+            i += 1
+        if i >= len(args):
+            return False  # no target (`kill -1` alone)
+    return all(TRAP_TARGET.fullmatch(a) for a in args[i:])
 
 
 def trap_static_ok(c):
@@ -1130,6 +1151,8 @@ def trap_static_ok(c):
         if not ((op in (">", ">>", ">|", "&>", "&>>") and target == "/dev/null")
                 or (op in (">&", "<&") and re.fullmatch(r"\d+|-", target))):
             return False
+    if not all(TRAP_BODY_ASSIGN.fullmatch(n) for n in c.assigns):
+        return False  # round b2: `IFS=/`, `PATH=…`: only lower-case names
     if not c.argv:
         return True  # `rc=$?`: an assignment (a `$(…)` in it is its own command)
     name, args = c.argv[0], c.argv[1:]
@@ -1141,32 +1164,139 @@ def trap_static_ok(c):
         return not any(TRAP_PRINT_DOLLAR.search(a) or "`" in a for a in args) and not (
             name == "printf" and any(a.startswith("-v") for a in args))
     if name in ("kill", "wait"):
-        return all(TRAP_PID.fullmatch(a) or TRAP_SIGNAL.fullmatch(a) for a in args)
+        return _trap_kill_args(name, args)
     if name == "rm":
         return bool(args) and all(_trap_rm_arg(a) for a in args)
-    if name == "mktemp":  # only from a `$(mktemp …)` filled into the body
-        return all(re.fullmatch(TRAP_MKTEMP_ARG, a) for a in args)
-    return False
+    return False  # round b2: a standalone `mktemp` too (see trap_static)
 
 
 def trap_static(bodies):
     """#70 option (b): the first trap body command outside the static table
-    (as text, for the deny message), or None when every one is in it."""
+    (as text, for the deny message), or None when every one is in it.
+    Round b2: a `mktemp` passes only as the `$(mktemp …)` of an `rm` operand
+    filled in from `tmp=$(mktemp …)` (one per such operand), never alone."""
     for _text, inner in bodies:
+        made = sum(1 for c in inner if c.argv and c.argv[0] == "rm" and not c.via
+                   for a in c.argv[1:] if TRAP_MKTEMP.fullmatch(a))
         for c in inner:
+            if (c.argv[:1] == ["mktemp"] and made > 0 and not c.via and not c.assigns and not c.redirects
+                    and not c.pipe_next and not c.piped_in
+                    and all(re.fullmatch(TRAP_MKTEMP_ARG, a) for a in c.argv[1:])):
+                made -= 1
+                continue
             if not trap_static_ok(c):
                 return " ".join(c.argv) or c.text or "?"
     return None
 
 
+# Round b2: what a line can do that changes what an allowed body runs when the
+# trap fires. Any of these anywhere on the line (bodies included) denies every
+# trap of the line, parsing only:
+# - commands that define aliases, shell options, hashed paths or builtins, or
+#   load code: `alias true='git push'; trap true EXIT` (zsh, bash expand_aliases);
+TRAP_POISON_CMDS = {"alias", "unalias", "shopt", "setopt", "unsetopt", "hash", "enable", "disable",
+                    "emulate", "source", ".", "autoload", "functions", "unfunction"}
+# - writes to variables the shell uses to find or split commands, or the
+#   alias / function / command tables (bash and zsh);
+TRAP_POISON_VARS = {"PATH", "IFS", "BASH_ENV", "ENV", "CDPATH", "BASH_ALIASES", "BASH_CMDS", "FPATH", "path",
+                    "fpath", "cdpath", "aliases", "galiases", "saliases", "functions", "commands", "builtins",
+                    "dis_aliases", "dis_functions", "dis_builtins", "reswords"}
+# - a function definition (`true() { …; }`, `function rm { …; }`);
+TRAP_FUNC_DEF = re.compile(r"(?:^|[\s;&|(){}])(?:function\s+\S|[^\s;&|()<>=$`'\"]+\s*\(\s*\))")
+# - an upper-case variable exported or declared (`export GIT_DIR=…`).
+DECLARER_TEXT = re.compile(r"^\s*(?:(?:builtin|command)\s+)*(?:export|declare|typeset|local|readonly)\b(.*)$", re.S)
+UPPER_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+
+
+def _declared_names(c):
+    m = DECLARER_TEXT.match(c.text or "")
+    if not m and c.argv and c.argv[0] in NAMEREF_DECLARERS | {"export"}:
+        m = DECLARER_TEXT.match(" ".join(c.argv))
+    if not m:
+        return set()
+    return set(re.findall(r"(?<![\w$/=.-])([A-Za-z_][A-Za-z0-9_]*)(?=[=\s+\[]|$)", m.group(1)))
+
+
+def _assigner_names(c):
+    """Names a command assigns other than by `name=value`: `read d`, `mapfile a`,
+    `printf -v d`, `getopts o d`, `for`/`select` (by text), declarers."""
+    names = _declared_names(c)
+    if c.argv and c.argv[0] in ASSIGNERS:
+        args = c.argv[1:]
+        for i, a in enumerate(args):
+            if c.argv[0] == "printf":
+                if not a.startswith("-v"):
+                    continue  # `printf '%s' x` assigns nothing
+                a = a[2:] or (args[i + 1] if i + 1 < len(args) else "")
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", a)
+            if m:
+                names.add(m.group(0))
+    return names
+
+
+def _trap_line_poison(cmds, bodies, command):
+    """Round b2: why the line may change what its trap bodies run, or None."""
+    every = list(cmds) + [x for _t, b in bodies for x in b]
+    for c in every:
+        if c.argv and (c.argv[0] in TRAP_POISON_CMDS or UNRESOLVED.search(c.argv[0]) or "`" in c.argv[0]):
+            return "the line runs %s" % c.argv[0][:40]
+        hit = (set(c.assigns) | _declared_names(c)) & TRAP_POISON_VARS
+        if hit:
+            return "the line sets %s" % sorted(hit)[0]
+        up = [n for n in _declared_names(c) if UPPER_NAME.fullmatch(n)]
+        if up:
+            return "the line exports or declares %s" % up[0]
+        if c.argv and c.argv[0] in ASSIGNERS and _assigner_names(c) & TRAP_POISON_VARS:
+            return "the line sets %s" % sorted(_assigner_names(c) & TRAP_POISON_VARS)[0]
+    for form in WRITE_FORMS:  # `((IFS=…))`, `for PATH in`, `aliases[true]=…`, `${IFS:=…}`
+        for m in form.finditer(command):
+            if m.group(1) in TRAP_POISON_VARS:
+                return "the line sets %s" % m.group(1)
+    if TRAP_FUNC_DEF.search(command) or any(TRAP_FUNC_DEF.search(t) for t, _b in bodies):
+        return "the line defines a function"
+    return None
+
+
+def _trap_reassigned(cmds, bodies, command):
+    """Round b2: a variable a body reads that some command on the line assigns
+    other than by a plain `name=value` (`read d`, `for d in`, `printf -v d`,
+    `mapfile`, `getopts`, `declare`/`local`/`export d`), or any read when the
+    line runs `eval`: its value when the trap runs is not the parsed one."""
+    read = set()
+    for text, _b in bodies:
+        read.update(VAR_REF.findall(text))
+    if not read:
+        return None
+    every = list(cmds) + [x for _t, b in bodies for x in b]
+    if any("eval" in c.via or c.argv[:1] == ["eval"] for c in every):
+        return "the line runs eval"
+    written = set()
+    for c in every:
+        written |= _assigner_names(c)
+    for m in WRITE_FORMS[3].finditer(command):  # `for d in …`, `select d in …`
+        written.add(m.group(1))
+    for text, _b in bodies:
+        for m in WRITE_FORMS[3].finditer(text):
+            written.add(m.group(1))
+    hit = read & written
+    return "%s is assigned by a command on the line" % sorted(hit)[0] if hit else None
+
+
 def trap_findings(cmds, command):
     """#70: why the trap bodies of a parsed line are denied ([] when they pass):
-    a body that cannot be checked (trap_bodies) or a body command outside the
-    static table. Any error: denied. Parsing only, no I/O."""
+    a body that cannot be checked (trap_bodies), a line that may change what a
+    body runs (round b2: aliases, PATH/IFS, functions, a body variable set by
+    `read`/`for`/…), or a body command outside the static table. Any error:
+    denied. Parsing only, no I/O."""
     try:
         bodies, bad = trap_bodies(cmds, command)
         if bad:
             return ["trap body cannot be checked: " + bad[0][:120]]
+        if not bodies:
+            return []
+        why = _trap_line_poison(cmds, bodies, command) or _trap_reassigned(cmds, bodies, command)
+        if why:
+            return ["trap body cannot be checked: " + why[:120]]
         unsafe = trap_static(bodies)
         return ["trap body command not allowed: " + unsafe[:120]] if unsafe else []
     except Exception as exc:
