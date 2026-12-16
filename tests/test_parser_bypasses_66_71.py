@@ -271,9 +271,11 @@ class DirectorGuardMissingParser(R2Base):
 
 
 def _copy_without_parser(self, hook):
-    """A copy of `hook` in a temp dir with no lib/ next to it: the import fails."""
+    """A copy of `hook` in a temp dir whose lib/ holds only deadline.py (the
+    deadline wiring of #83 must load), so the shellparse import fails."""
     d = os.path.join(self.dir, "noparser")
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(os.path.join(d, "lib"), exist_ok=True)
+    shutil.copy(os.path.join(HOOKS, "lib", "deadline.py"), os.path.join(d, "lib", "deadline.py"))
     dst = os.path.join(d, hook)
     shutil.copy(os.path.join(HOOKS, hook), dst)
     return dst
@@ -1632,7 +1634,8 @@ class ProdGuardSizeFirst(unittest.TestCase):
                    mock.patch.object(pg, "deny", rec("deny")),
                    mock.patch.object(pg, "load_tainted", lambda s: type("T", (), {"changed": False})()),
                    mock.patch.object(pg, "prune_tainted", lambda: None),
-                   mock.patch("sys.stdin", io.StringIO(payload))]
+                   mock.patch("sys.stdin", io.StringIO(payload)),
+                   mock.patch.object(pg.deadline, "start", lambda *a, **k: None)]  # in-process: no fork
         patches += [mock.patch.object(pg, name, rec(name, getattr(pg, name))) for name in mocks]
         for p in patches:
             p.start()
