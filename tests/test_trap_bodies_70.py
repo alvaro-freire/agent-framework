@@ -1,7 +1,11 @@
 """#70: commands inside a `trap` body are checked, each body as its own line.
 
-The body is parsed and judged in isolation (findings only). It never changes
-the surrounding line: cwd, pipes, redirects, secret-file taint, command order.
+Option (b): a body is judged by parsing alone. Each body command must be in
+shellparse's static table (`:`, true, false, exit, return, plain echo/printf,
+kill/wait of a pid, rm of a temp path, a nested trap); anything else denies.
+No hook check runs on a body (no glob, file access or subprocess), so a body
+can never push a hook past its timeout. The body never changes the
+surrounding line: cwd, pipes, redirects, secret-file taint, command order.
 A body that cannot be known before it runs fails closed.
 """
 
@@ -128,11 +132,12 @@ class PerfTrap(unittest.TestCase):
 class ProdGuardTrap(tg.R3Base):
     def test_trap_bodies_denied(self):
         self.denied([PROD], word="prod")  # the plain form, for parity
+        # option (b): a body command outside the static table is a `trap` finding
         self.denied(["trap '%s' EXIT" % PROD, "builtin trap '%s' EXIT" % PROD,
                      "command trap -- '%s' EXIT" % PROD, "trap 'trap \"%s\" INT' EXIT" % PROD,
-                     "trap 'true' EXIT; trap '%s' ERR; echo ok" % PROD], word="prod")
+                     "trap 'true' EXIT; trap '%s' ERR; echo ok" % PROD], word="trap body")
         self.denied(["trap 'cat .env' EXIT", "builtin trap 'cat .env' EXIT",
-                     "trap 'trap \"cat .env\" INT' EXIT", "trap 'sh -c \"cat .env\"' EXIT"], word="secret")
+                     "trap 'trap \"cat .env\" INT' EXIT", "trap 'sh -c \"cat .env\"' EXIT"], word="trap body")
 
     def test_dynamic_body_fails_closed(self):
         self.denied(DYNAMIC)
@@ -169,9 +174,9 @@ class ProdGuardTrapInProcess(unittest.TestCase):
         found = pg.evaluate("trap 'cat .env > o; cp .env p; cat .env; rm -f s' EXIT; true", cfg, d, t)
         self.assertEqual(t.d, before)
         self.assertFalse(t.changed)
-        self.assertIn("secret", [k for k, _r in found])  # the body's own secret read is judged
+        self.assertIn("trap", [k for k, _r in found])  # option (b): the body is denied, statically
 
-    def test_cd_in_body_does_not_move_cwd_and_globals_restored(self):
+    def test_body_never_reaches_the_per_command_checks(self):
         pg = self.pg
         seen = []
         orig = pg.prod_reason
@@ -182,12 +187,11 @@ class ProdGuardTrapInProcess(unittest.TestCase):
 
         pg.prod_reason = spy
         try:
-            pg.evaluate("trap 'cd /elsewhere; ls' EXIT; ls", {}, "/start")
+            found = pg.evaluate("trap 'cd /elsewhere; ls' EXIT; ls", {}, "/start")
         finally:
             pg.prod_reason = orig
-        self.assertEqual(seen, [("trap", "/start"), ("ls", "/start"), ("ls", "/elsewhere"), ("ls", "/elsewhere")])
-        pg.evaluate("ls", {}, "/a")
-        self.assertEqual(pg._EVAL_COMMAND, "ls")
+        self.assertEqual(seen, [("trap", "/start"), ("ls", "/start")])  # the line only
+        self.assertIn("trap", [k for k, _r in found])  # cd, ls: outside the static table
         pg.evaluate("trap 'cd /b; ls' EXIT; ls", {}, "/a")
         self.assertEqual(pg._EVAL_COMMAND, "trap 'cd /b; ls' EXIT; ls")
         self.assertEqual(pg._EVAL_CWD, "/a")
@@ -196,14 +200,12 @@ class ProdGuardTrapInProcess(unittest.TestCase):
 class GuardGitTrap(tg.R3Base):
     hook = "guard-git.py"
 
-    def test_force_push_parity(self):
+    def test_force_push_denied(self):
         plain = self.sh("git push --force origin main")
         self.assertIsNotNone(plain)
         for cmd in ("trap 'git push --force origin main' EXIT", "command trap 'git push -f origin main' EXIT",
                     "trap 'trap \"git push --force origin main\" INT' EXIT"):
-            out = self.sh(cmd)
-            self.assertIsNotNone(out, cmd)
-            self.assertEqual(out["permissionDecision"], plain["permissionDecision"], cmd)
+            self.assertDeny(self.sh(cmd), cmd)  # option (b): at least as strict as the plain form
 
     def test_dynamic_body_denied(self):
         self.denied(DYNAMIC, word="trap")
@@ -211,12 +213,13 @@ class GuardGitTrap(tg.R3Base):
     def test_no_false_deny(self):
         self.allowed(NO_FALSE_DENY)
 
-    def test_cd_in_body_does_not_move_cwd(self):
+    def test_body_never_reaches_check_segment(self):
         gg = tg.load_hook("guard-git")
         seen = []
         gg.check_segment = lambda argv, cwd: seen.append((argv[0], cwd))
-        gg.evaluate("trap 'cd /elsewhere; git status' EXIT; git status", "/start")
-        self.assertEqual(seen, [("trap", "/start"), ("git", "/start"), ("git", "/elsewhere"), ("git", "/elsewhere")])
+        v = gg.evaluate("trap 'cd /elsewhere; git status' EXIT; git status", "/start")
+        self.assertEqual(seen, [("trap", "/start"), ("git", "/start")])  # the line only
+        self.assertEqual(v, ("deny", gg.UNPARSABLE_TRAP_MSG))
 
 
 class DirectorTrap(unittest.TestCase):
@@ -240,12 +243,12 @@ class DirectorTrap(unittest.TestCase):
         for cmd in NO_FALSE_DENY:
             self.assertEqual(self.dg.direct_work("Bash", {"command": cmd}), [], cmd)
 
-    def test_cd_in_body_does_not_move_cwd(self):
+    def test_trap_line_is_never_free(self):
         dg = tg.load_hook("director-guard")
-        seen = []
-        dg.free_command = lambda c, cwd, moved=False: seen.append((c.argv[0], cwd)) or True
-        dg.free_bash("trap 'cd /elsewhere; ls' EXIT; ls", "/start")
-        self.assertEqual(seen, [("trap", "/start"), ("ls", "/start"), ("ls", "/elsewhere"), ("ls", "/elsewhere")])
+        for line in ["trap 'cd /elsewhere; ls' EXIT; ls"] + NO_FALSE_DENY[:3]:
+            self.assertFalse(dg.free_bash(line, "/start"), line)  # `trap` is not bookkeeping (as on main)
+        hits = dg.direct_work("Bash", {"command": "trap 'cd /elsewhere; ls' EXIT; ls"})
+        self.assertIn(("unparsable-trap", "cd /elsewhere"), hits)  # outside the static table: own work
 
 
 DEEP = "echo " + '"$(echo ' * 550 + "true" + ')"' * 550  # round 1, item 1
@@ -293,7 +296,8 @@ class Round1(tg.R3Base):
         self.assertTrue(bad)  # 66 KB of UTF-8 > 64 KiB
 
     def test_3_body_local_assignment(self):
-        self.denied(["F=.env; cat $F", "F=public; trap 'F=.env; cat $F' EXIT"], word="secret")
+        self.denied(["F=.env; cat $F"], word="secret")
+        self.denied(["F=public; trap 'F=.env; cat $F' EXIT"], word="trap body")
 
     def test_4_trap_through_a_variable(self):
         self.denied(["T=trap; $T \"$(cat f)\" EXIT", "T=trap; $T $'cat .env' EXIT",
@@ -307,8 +311,7 @@ class Round1(tg.R3Base):
         self.allowed(["X=; trap \"$X\" INT", "trap '' INT"])
 
     def test_6_zsh_dash_body(self):
-        self.denied(["trap '-x; cat .env' EXIT"], word="secret")
-        self.denied(["trap '-:; %s' EXIT" % PROD], word="prod")
+        self.denied(["trap '-x; cat .env' EXIT", "trap '-:; %s' EXIT" % PROD], word="trap body")
         self.allowed(["trap -lp", "trap -p EXIT"])
 
     def test_7_late_assignment(self):
@@ -319,22 +322,16 @@ class Round1(tg.R3Base):
         # round 2: reassigned after the trap: its value when the trap runs is not guessed
         self.denied(["tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT; tmp=/tmp/y"])
 
-    def test_8_body_judged_from_final_cwd_too(self):
+    def test_8_body_verdict_independent_of_cwd(self):
+        # option (b): a body's verdict never depends on the directory (only
+        # absolute temp paths pass), so no `cd` of the line can change it
         gg = tg.load_hook("guard-git")
-        seen = []
-        gg.check_segment = lambda argv, cwd: seen.append((argv[0], cwd))
-        gg.evaluate("cd /b && trap 'git status' EXIT", "/a")
-        self.assertEqual(seen, [("trap", "/b"), ("git", "/a"), ("git", "/b")])
-        dg = tg.load_hook("director-guard")
-        seen = []
-        dg.free_command = lambda c, cwd, moved=False: seen.append((c.argv[0], cwd)) or True
-        dg.free_bash("cd /b && trap 'ls' EXIT", "/a")
-        self.assertEqual(seen, [("trap", "/b"), ("ls", "/a"), ("ls", "/b")])
-        pg = tg.load_hook("prod-guard")
-        seen, orig = [], pg.prod_reason
-        pg.prod_reason = lambda c, cfg, cwd, *a, **k: seen.append((c.argv[0], cwd)) or orig(c, cfg, cwd, *a, **k)
-        pg.evaluate("cd /b && trap 'ls' EXIT", {}, "/a")
-        self.assertEqual(seen, [("trap", "/b"), ("ls", "/a"), ("ls", "/b")])
+        for line in ("cd /b && trap 'git status' EXIT", "cd /b && trap 'rm -rf hooks' EXIT",
+                     "false && cd /b; trap 'rm -f x' EXIT"):
+            self.assertEqual(gg.evaluate(line, "/a"), ("deny", gg.UNPARSABLE_TRAP_MSG), line)
+        self.assertIsNone(gg.evaluate("cd /b && trap 'rm -f /tmp/x' EXIT", "/a"))
+        self.denied(["cd /b && trap 'ls' EXIT", "cd {}/.claude && trap 'rm -rf hooks' EXIT".format(self.home)],
+                    word="trap body")
 
 
 SURROGATE = "\ud800"  # a lone surrogate: str.encode("utf-8") raises (round 2, item a)
@@ -374,7 +371,7 @@ class Round2(tg.R3Base):
         self.assertFalse(dg.free_bash(line, "/"))
 
     def test_r2_1_any_error_fails_closed(self):
-        orig_bodies, orig_plan = shellparse.trap_bodies, shellparse.trap_plan
+        orig_bodies, orig_static = shellparse.trap_bodies, shellparse.trap_static
 
         def boom(*_a, **_k):
             raise KeyError("x")
@@ -386,17 +383,25 @@ class Round2(tg.R3Base):
         finally:
             shellparse.trap_bodies = orig_bodies
         gg, dg, pg = tg.load_hook("guard-git"), tg.load_hook("director-guard"), tg.load_hook("prod-guard")
-        try:
-            gg.shellparse.trap_plan = dg.shellparse.trap_plan = pg.shellparse.trap_plan = boom
-            v = gg.evaluate("trap 'ls' EXIT", "/a")
-            self.assertEqual(v, ("deny", gg.UNPARSABLE_TRAP_MSG))
-            self.assertFalse(dg.free_bash("trap 'ls' EXIT", "/a"))
-            # round 3: an enforced `trap` finding (was a ParseError for main())
-            self.assertIn("trap", [k for k, _r in pg.evaluate("trap 'ls' EXIT", {}, "/a")])
-        finally:
-            gg.shellparse.trap_plan = dg.shellparse.trap_plan = pg.shellparse.trap_plan = orig_plan
+        mods = list({id(m): m for m in (shellparse, gg.shellparse, dg.shellparse, pg.shellparse)}.values())
+        for name, orig in (("trap_static", orig_static), ("trap_static_ok", shellparse.trap_static_ok),
+                           ("trap_bodies", orig_bodies)):
+            try:
+                for mod in mods:
+                    setattr(mod, name, boom)
+                line = "trap 'rm -f /tmp/x' EXIT"  # allowed without the fault
+                v = gg.evaluate(line, "/a")
+                self.assertEqual(v, ("deny", gg.UNPARSABLE_TRAP_MSG), name)
+                self.assertFalse(dg.free_bash(line, "/a"), name)
+                if name != "trap_static":  # director-guard asks trap_static_ok per command
+                    self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})], name)
+                # round 3: an enforced `trap` finding (was a ParseError for main())
+                self.assertIn("trap", [k for k, _r in pg.evaluate(line, {}, "/a")], name)
+            finally:
+                for mod in mods:
+                    setattr(mod, name, orig)
 
-    def test_r2_2_bounded_and_branch_cached(self):
+    def test_r2_2_bounded_and_no_branch_lookup(self):
         for line in (SLOW, SLOW_DISTINCT):
             t = time.time()
             out = self.sh(line, hook="guard-git.py")
@@ -404,33 +409,18 @@ class Round2(tg.R3Base):
             self.assertDeny(out, line[:40])
         gg = tg.load_hook("guard-git")
         calls = []
-        orig = gg._current_branch
-        gg._current_branch = lambda cwd: calls.append(cwd) or orig(cwd)
-        gg.evaluate(SLOW_DISTINCT.replace("git add -A; ", ""), self.dir)
-        self.assertLessEqual(len(calls), 2)  # one lookup per cwd (/tmp and the start)
+        orig = gg.current_branch
+        gg.current_branch = lambda cwd: calls.append(cwd) or orig(cwd)
+        v = gg.evaluate(SLOW_DISTINCT.replace("git add -A; ", ""), self.dir)
+        self.assertEqual((v, calls), (("deny", gg.UNPARSABLE_TRAP_MSG), []))  # option (b): no lookup at all
 
-    def test_r2_2_over_budget_denies(self):
+    def test_r2_2_bodies_outside_the_table_deny(self):
         gg, pg = tg.load_hook("guard-git"), tg.load_hook("prod-guard")
-        line = "trap 'git status' EXIT; trap 'git log' INT"
-        self.assertIsNone(gg.evaluate(line, "/a"))
-        saved = shellparse.TRAP_MAX_JUDGEMENTS
-        try:
-            gg.shellparse.TRAP_MAX_JUDGEMENTS = 1
-            self.assertEqual(gg.evaluate(line, "/a"), ("deny", gg.UNPARSABLE_TRAP_MSG))
-            self.assertIsNone(gg.shellparse.trap_plan(*self._plan_args(line)))
-        finally:
-            gg.shellparse.TRAP_MAX_JUDGEMENTS = saved
-        gg.TRAP_DEADLINE = pg.TRAP_DEADLINE = -1.0
+        line = "trap 'git status' EXIT; trap 'git log' INT"  # round 4 allowed these after a git lookup
         self.assertEqual(gg.evaluate(line, "/a"), ("deny", gg.UNPARSABLE_TRAP_MSG))
-        self.assertIn("trap", [k for k, _r in pg.evaluate(line, {}, "/a")])  # round 3: a finding
-        many_cd = "".join("cd /d%d; " % i for i in range(shellparse.TRAP_MAX_CWDS)) + "trap 'ls' EXIT"
-        self.assertIsNone(shellparse.trap_plan(*self._plan_args(many_cd)))
+        self.assertIn("trap", [k for k, _r in pg.evaluate(line, {}, "/a")])
+        many_cd = "".join("cd /d%d; " % i for i in range(16)) + "trap 'ls' EXIT"
         self.denied([many_cd])
-
-    @staticmethod
-    def _plan_args(line):
-        cmds, _b, bodies, _bad = shellparse.all_commands_isolated(line)
-        return cmds, bodies, "/a"
 
     def test_r2_3_variable_chain_linear(self):
         sizes = {}
@@ -459,37 +449,20 @@ class Round2(tg.R3Base):
         self.denied(["trap 'git push --force origin $B' EXIT; B=main"], hook="guard-git.py")
 
     def test_r2_4_every_cd_target(self):
-        gg = tg.load_hook("guard-git")
-        seen = []
-        gg.check_segment = lambda argv, cwd: seen.append((argv[0], cwd))
-        gg.evaluate("false && cd /b; trap 'git status' EXIT", "/a")
-        self.assertEqual([c for a, c in seen if a == "git"], ["/a", "/b"])
-        seen.clear()
-        gg.evaluate("cd /b; cd /nonexistent; trap 'git status' EXIT", "/a")
-        self.assertEqual([c for a, c in seen if a == "git"], ["/a", "/b", "/nonexistent"])
-        seen.clear()
-        gg.evaluate("trap 'cd /b' INT; trap 'git status' EXIT", "/a")
-        self.assertIn(("git", "/b"), seen)
-        pg = tg.load_hook("prod-guard")
-        seen, orig = [], pg.prod_reason
-        pg.prod_reason = lambda c, cfg, cwd, *a, **k: seen.append((c.argv[0], cwd)) or orig(c, cfg, cwd, *a, **k)
-        pg.evaluate("false && cd /b; trap 'ls' EXIT", {}, "/a")
-        self.assertEqual([c for a, c in seen if a == "ls"], ["/a", "/b"])
-        dg = tg.load_hook("director-guard")
-        seen = []
-        dg.free_command = lambda c, cwd, moved=False: seen.append((c.argv[0], cwd)) or True
-        dg.free_bash("false && cd /b; trap 'ls' EXIT", "/a")
-        self.assertEqual([c for a, c in seen if a == "ls"], ["/a", "/b"])
-        for line in ("cd \"$D\"; trap 'ls' EXIT", "cd -; trap 'ls' EXIT", "popd; trap 'ls' EXIT",
-                     "cd ~/x*; trap 'ls' EXIT", "cd ~root; trap 'ls' EXIT"):
-            self.assertIsNone(shellparse.trap_plan(*self._plan_args(line)), line)
+        # round 2 judged each body from every directory; option (b) needs no
+        # directory: a relative path in a body is outside the table
+        gg, dg = tg.load_hook("guard-git"), tg.load_hook("director-guard")
+        for line in ("false && cd /b; trap 'git status' EXIT", "cd /b; cd /nonexistent; trap 'git status' EXIT",
+                     "trap 'cd /b' INT; trap 'git status' EXIT", "cd \"$D\"; trap 'ls' EXIT", "cd -; trap 'ls' EXIT",
+                     "popd; trap 'ls' EXIT", "cd ~/x*; trap 'ls' EXIT", "cd ~root; trap 'ls' EXIT",
+                     "cd \"$D\"; trap 'rm -f x' EXIT", "trap 'cd /b' INT; trap 'rm -f x' EXIT"):
             self.assertEqual(gg.evaluate(line, "/a"), ("deny", gg.UNPARSABLE_TRAP_MSG), line)
             self.assertFalse(dg.free_bash(line, "/a"), line)
-        self.denied(["cd \"$D\"; trap 'ls' EXIT"])
+        self.denied(["cd \"$D\"; trap 'ls' EXIT", "false && cd /b; trap 'ls' EXIT"])
 
     def test_r2_5_plain_bodies_still_allowed(self):
         ok = NO_FALSE_DENY + ["tmp=$(mktemp /tmp/x.XXXX); trap 'rc=$?; rm -f \"$tmp\"; exit $rc' EXIT; make",
-                              "trap 'kill $!' EXIT", "cd /tmp && trap 'rm -f x' EXIT",
+                              "trap 'kill $!' EXIT", "cd /tmp && trap 'rm -f /tmp/x' EXIT",
                               "trap 'true' EXIT\n" + NO_FALSE_DENY[-1] + "\ntrap - EXIT"]  # per-trap, not first-trap
         self.allowed(ok)
         self.allowed(ok, hook="guard-git.py")
@@ -624,7 +597,7 @@ class Round3(tg.R3Base):
             self.assertTrue(bad, line)
         self.denied(ITEM_A)
         self.denied(["trap 'echo B; git push --force origin $B' EXIT; B=main"], hook="guard-git.py")
-        self.allowed(["F=public; trap 'F=x; cat $F' EXIT; F=y", "trap 'rc=$?; rm -f x; exit $rc' EXIT; rc=1"])
+        self.allowed(["f=/tmp/p; trap 'f=/tmp/x; rm -f $f' EXIT; f=y", "trap 'rc=$?; rm -f /tmp/x; exit $rc' EXIT; rc=1"])
 
     def test_r3_4b_operator_and_array_forms(self):
         for line in ITEM_B:
@@ -658,24 +631,18 @@ class Round3(tg.R3Base):
                 for mod in mods:
                     setattr(mod, name, orig)
 
-    def test_r3_4d_director_reports_plan_failures(self):
+    def test_r3_4d_director_reports_body_commands(self):
         dg = tg.load_hook("director-guard")
-        for line in ("cd \"$D\"; trap 'ls' EXIT", "cd -; trap 'ls' EXIT", "popd; trap 'ls' EXIT"):
-            self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})], line)
-        line = "trap 'ls' EXIT; trap 'pwd' INT"
-        self.assertEqual(dg.direct_work("Bash", {"command": line}), [])
-        saved = dg.shellparse.TRAP_MAX_JUDGEMENTS
+        for line in ("cd \"$D\"; trap 'ls' EXIT", "cd -; trap 'ls' EXIT", "popd; trap 'ls' EXIT",
+                     "trap 'ls' EXIT; trap 'pwd' INT"):
+            self.assertIn(("unparsable-trap", "ls"), dg.direct_work("Bash", {"command": line}), line)
+        self.assertEqual(dg.direct_work("Bash", {"command": "trap 'rm -f /tmp/x' EXIT; trap 'kill $!' INT"}), [])
+        orig = dg.shellparse.trap_static_ok
         try:
-            dg.shellparse.TRAP_MAX_JUDGEMENTS = 1
-            self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})])
+            dg.shellparse.trap_static_ok = lambda *_a: 1 / 0
+            self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": "trap 'true' EXIT"})])
         finally:
-            dg.shellparse.TRAP_MAX_JUDGEMENTS = saved
-        orig = dg.shellparse.trap_plan
-        try:
-            dg.shellparse.trap_plan = lambda *_a: 1 / 0
-            self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})])
-        finally:
-            dg.shellparse.trap_plan = orig
+            dg.shellparse.trap_static_ok = orig
 
     def test_r3_4e_plain_word_is_not_a_write(self):
         for line in ITEM_E:
@@ -701,7 +668,6 @@ LATE_DYNAMIC = ["F=x; trap 'cat $F' EXIT; printf -vF .env", "F=x; trap 'cat $F' 
                 "declare -gn R=F; F=x; trap 'cat $F' EXIT; R=.env", "F=x; trap 'cat $F' EXIT; local -rn R=F; R=.env"]
 # `F=x; trap 'rm -rf $F' EXIT; printf -vF <home>/.claude/hooks`, built at run time
 SELF_LATE = "F=x; trap '%s $F' EXIT; printf -vF %s"
-SPAWN_KNOBS = ("TRAP_MAX_BODY_COMMANDS", "TRAP_MAX_LINE_COMMANDS", "TRAP_MAX_JUDGED_COMMANDS", "TRAP_MAX_SPAWNS")
 
 
 class _Raise:
@@ -711,14 +677,15 @@ class _Raise:
         raise KeyError("fault")
 
 
-def _slow(fn):
-    return lambda *a: time.sleep(0.01) or fn(*a)
+def _slow(fn, seconds=1.2):
+    return lambda *a, **k: time.sleep(seconds) or fn(*a, **k)
 
 
 class Round4(tg.R3Base):
-    """PR #79 review round 3 findings: a deadline from the hook's start checked
-    per command, command and subprocess caps, the whole trap path fail closed,
-    UTF-8 byte caps, a remembered cap failure, `printf -vF` and namerefs."""
+    """PR #79 review round 3 findings: command caps, the whole trap path fail
+    closed, UTF-8 byte caps, a remembered cap failure, `printf -vF` and
+    namerefs. (Round 4's deadline, spawn cap and lookup caches are gone in
+    option (b): bodies start no lookup at all, see RoundB.)"""
 
     SLOW = 1.0
     director_deny = Round3.director_deny
@@ -755,79 +722,6 @@ class Round4(tg.R3Base):
             self.assertDeny(out, line[:40])
             self.assertLess(took - base, self.SLOW, (line[:40], took, base))
 
-    def test_r4_1_spawn_cap_and_caches(self):
-        gg, pg = tg.load_hook("guard-git"), tg.load_hook("prod-guard")
-        n = shellparse.TRAP_MAX_SPAWNS
-        merges = "trap '" + "gh pr merge 1 -R o/tools; " * n + "' EXIT"
-        self.assertEqual(gg.evaluate(merges, self.dir)[0], "ask")  # judged (tools: not internal in-process)
-        self.assertEqual(gg.evaluate(merges.replace("' EXIT", "gh pr merge 1 -R o/tools' EXIT"), self.dir),
-                         ("deny", gg.UNPARSABLE_TRAP_MSG))
-        kube = "trap '" + "kubectl get po; " * n + "' EXIT"
-        self.assertEqual(pg.evaluate(kube, {}, self.dir), [])
-        self.assertIn("trap", [k for k, _r in pg.evaluate(kube.replace("' EXIT", "kubectl get po' EXIT"),
-                                                          {}, self.dir)])
-        # one subprocess per cwd and run (guard-git), one per run (prod-guard)
-        calls = []
-        orig_o, orig_k = gg._origin_repo, pg._kube_current_context
-        gg._origin_repo = lambda cwd: calls.append(cwd) or orig_o(cwd)
-        pg._kube_current_context = lambda: calls.append("kube") or orig_k()
-        try:
-            gg.evaluate("trap '" + "gh pr merge 1; " * n + "' EXIT", self.dir)
-            pg.evaluate("trap '" + "kubectl delete po x; " * n + "' EXIT; kubectl delete po y", {}, self.dir)
-        finally:
-            gg._origin_repo, pg._kube_current_context = orig_o, orig_k
-        self.assertEqual(calls, [self.dir, "kube"])
-
-    def test_r4_1_deadline_from_hook_start(self):
-        gg, pg, dg = tg.load_hook("guard-git"), tg.load_hook("prod-guard"), tg.load_hook("director-guard")
-        line = "trap 'ls' EXIT"
-        late = time.monotonic() - gg.TRAP_DEADLINE - 0.01  # the hook started a deadline ago
-        self.assertIsNone(gg.evaluate(line, self.dir))
-        self.assertEqual(gg.evaluate(line, self.dir, late), ("deny", gg.UNPARSABLE_TRAP_MSG))
-        self.assertEqual(pg.evaluate(line, {}, self.dir), [])
-        self.assertIn("trap", [k for k, _r in pg.evaluate(line, {}, self.dir, None, late)])
-        self.assertEqual(dg.direct_work("Bash", {"command": line}), [])
-        dg._RUN["start"] = late
-        try:
-            self.assertFalse(dg.free_bash(line, self.dir))
-            self.assertIn("unparsable-trap", [k for k, _w in dg.direct_work("Bash", {"command": line})])
-        finally:
-            dg._RUN["start"] = None
-        for name in ("guard-git", "prod-guard", "director-guard"):
-            fresh = tg.load_hook(name)  # the first run of a process counts from module load
-            self.assertEqual(fresh.hook_start(), fresh.HOOK_START, name)
-            self.assertGreater(fresh.hook_start(), fresh.HOOK_START, name)  # later in-process runs: now
-
-    def test_r4_1_deadline_per_command(self):
-        """One body of 300 slow commands (caps lifted) stops at the deadline,
-        not after the whole body: 300 x 10 ms = 3 s without the check."""
-        gg, pg, dg = tg.load_hook("guard-git"), tg.load_hook("prod-guard"), tg.load_hook("director-guard")
-        body = "trap '" + "git push; " * 300 + "' EXIT"
-        saved = {k: getattr(shellparse, k) for k in SPAWN_KNOBS}
-        orig = gg.check_segment, pg.sets_xtrace, dg.gh_kind
-        try:
-            for k in saved:
-                setattr(shellparse, k, 10 ** 6)
-            gg.check_segment, pg.sets_xtrace, dg.gh_kind = (_slow(f) for f in orig)
-            t = time.time()
-            soon = time.monotonic() - gg.TRAP_DEADLINE + 0.2  # 0.2 s left
-            self.assertEqual(gg.evaluate(body, self.dir, soon), ("deny", gg.UNPARSABLE_TRAP_MSG))
-            self.assertLess(time.time() - t, 1.0)
-            t = time.time()
-            soon = time.monotonic() - pg.TRAP_DEADLINE + 0.2
-            self.assertIn("trap", [k for k, _r in pg.evaluate(body, {}, self.dir, None, soon)])
-            self.assertLess(time.time() - t, 1.0)
-            t = time.time()
-            dg._RUN["start"] = time.monotonic() - dg.TRAP_DEADLINE + 0.2
-            found = dg.direct_work("Bash", {"command": body.replace("git push", "gh pr view")})
-            self.assertIn(("unparsable-trap", "trap bodies: over the time budget"), found)
-            self.assertLess(time.time() - t, 1.0)
-        finally:
-            gg.check_segment, pg.sets_xtrace, dg.gh_kind = orig
-            dg._RUN["start"] = None
-            for k, v in saved.items():
-                setattr(shellparse, k, v)
-
     def test_r4_2_command_caps(self):
         n = 32  # shellparse.TRAP_MAX_BODY_COMMANDS
         ok = "trap '" + "rm -f x; " * n + "' EXIT"
@@ -837,7 +731,6 @@ class Round4(tg.R3Base):
             self.assertTrue(bodies_of(line)[1], line[:40])
         cmds, _b, bodies, bad = shellparse.all_commands_isolated("cd /a; cd /b; cd /c; cd /d; " + ok)
         self.assertEqual(bad, [])
-        self.assertIsNone(shellparse.trap_plan(cmds, bodies, "/x"))  # 32 commands x 5 directories
         repo = self.repo()
         for hook in ("prod-guard.py", "guard-git.py"):  # prod-guard took 4.6 s / 3.4 s more than main
             for line in (HEAVY, EVAL_BIG):
@@ -898,8 +791,141 @@ class Round4(tg.R3Base):
             self.assertTrue(bodies_of(line)[1], line)
         self.denied(LATE_DYNAMIC)
         self.denied([SELF_LATE % ("rm -rf", os.path.join(self.dir, ".claude", "hooks"))])
-        self.allowed(["F=x; trap 'cat $F' EXIT; declare -r G=1",
+        self.allowed(["f=/tmp/x; trap 'rm -f $f' EXIT; declare -r G=1",
                       "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; printf hi"])
+
+
+# Option (b) (PR #79 review round 4): every repro that made a hook time out by
+# running a slow check inside a trap body. Each must deny well under 1 s.
+GLOB_BODY = "cat .env; trap 'cat /System/*/*/*/*/*/*/*/x' EXIT"   # prod-guard 9.3 s on d71bc4c
+FIFO_GG = "git add -A; trap 'git push' EXIT"                       # with .git/HEAD a FIFO: 5.07 s
+FIFO_PG = ["trap 'psql -f q.sql' EXIT", "cat .env; trap 'psql -f q.sql' EXIT"]  # q.sql a FIFO: no decision
+NAMES_5000 = "trap 'echo " + " ".join("$v%d" % i for i in range(5000)) + "' EXIT"
+# Harmless cleanup traps: allowed by all three hooks, judged without any I/O.
+HARMLESS = ["trap 'rm -f \"$tmp\"' EXIT", "tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT",
+            "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT", "pid=$!; trap 'kill $pid' EXIT",
+            "trap 'kill $pid; wait $pid' EXIT", "trap 'kill -s TERM %1' EXIT", "trap - EXIT", "trap '' INT",
+            "trap 'rc=$?; rm -rf \"$work_dir\" 2>/dev/null; echo \"done $?\" >&2; exit $rc' EXIT",
+            "d=/tmp/x.$$; trap 'rm -rf $d' EXIT", "trap 'rm -f /tmp/a /private/tmp/b' EXIT",
+            "trap ':' INT; trap 'trap - INT; exit 1' TERM", "trap 'printf \"%s\\n\" bye' EXIT"]
+# Body commands outside the static table (each alone in a body): denied.
+OUTSIDE = ["rm -rf /tmp/a/b", "rm -rf /tmp/..", "rm -rf /tmp", "rm -rf $HOME", "rm -rf $PWD/x", "rm -f x",
+           "rm -f /tmp/x*", "rm -rf ~/.claude/hooks", "echo $GITHUB_TOKEN", "echo `cat .env`", "printf -v x y",
+           "kill $(cat pid)", "exit $(cat f)", "echo x > f", "echo x | sh", "sudo kill 1", "timeout 3 true",
+           "cat .env", "ls", "cd /tmp", "git push", "gh pr merge 1", "kubectl get po", "psql -f q.sql",
+           "curl -s x", "eval true", "sh -c true", "source ./x", "rm -f $(mktemp -p /x)", "mktemp -p /x",
+           "rm -f \"$(cat f)\"", "echo hi <<< x", "rm"]
+IO_NAMES = (("builtins", "open"), ("io", "open"), ("os", "open"), ("os", "stat"), ("os", "lstat"),
+            ("os", "listdir"), ("os", "scandir"), ("os", "readlink"), ("os", "access"), ("os", "system"),
+            ("os", "popen"), ("glob", "glob"), ("glob", "iglob"), ("subprocess", "run"),
+            ("subprocess", "Popen"), ("subprocess", "check_output"), ("subprocess", "call"))
+
+
+class RoundB(tg.R3Base):
+    """Option (b): trap bodies by parsing only (no glob, file, stat or subprocess)."""
+
+    SLOW = 1.0
+    director_deny = Round3.director_deny
+    decision_cost = Round4.decision_cost
+    timed_sh = Round4.timed_sh
+    repo = Round4.repo
+
+    def test_b_timeout_repros_deny_fast(self):
+        repo = self.repo()
+        head = os.path.join(repo, ".git", "HEAD")
+        os.remove(head)
+        os.mkfifo(head)  # a lookup of the branch would block on it
+        os.mkfifo(os.path.join(repo, "q.sql"))  # so would reading the SQL file
+        with open(os.path.join(repo, ".env"), "w") as f:
+            f.write("K=v\n")
+        for line in [FIFO_GG, NAMES_5000] + SPAWN_GG:
+            self.decision_cost(line, "guard-git.py", repo)
+        for line in [GLOB_BODY, NAMES_5000] + FIFO_PG + SPAWN_PG:
+            self.decision_cost(line, "prod-guard.py", repo)
+        base = self.director_deny("true")[1]
+        for line in [GLOB_BODY, FIFO_GG, NAMES_5000] + FIFO_PG + SPAWN_GG + SPAWN_PG:
+            out, took = self.director_deny(line)
+            self.assertDeny(out, line[:40])
+            self.assertLess(took - base, self.SLOW, (line[:40], took, base))
+
+    def test_b_slow_lookup_never_started(self):
+        """Astra r4: a lookup started by the last body command (stubbed to 1.2 s)
+        finished after the deadline. No body command starts one now."""
+        gg, pg = tg.load_hook("guard-git"), tg.load_hook("prod-guard")
+        gg.current_branch, gg.merge_repo = _slow(gg.current_branch), _slow(gg.merge_repo)
+        pg.kube_current_context = _slow(pg.kube_current_context)
+        for line in ("trap 'echo hi; git push origin x' EXIT", "trap 'echo hi; gh pr merge 1' EXIT"):
+            t = time.time()
+            self.assertEqual(gg.evaluate(line, self.dir), ("deny", gg.UNPARSABLE_TRAP_MSG), line)
+            self.assertLess(time.time() - t, 0.5, line)
+        t = time.time()
+        found = pg.evaluate("trap 'echo hi; kubectl delete po x' EXIT", {}, self.dir)
+        self.assertLess(time.time() - t, 0.5)
+        self.assertIn("trap", [k for k, _r in found])
+
+    def test_b_no_io_while_judging_trap_bodies(self):
+        """Every file, glob, stat and subprocess primitive raises while a trap
+        body is judged: guard-git's evaluate() and director-guard's direct_work()
+        on trap-only lines as a whole (the line's own `trap` command included),
+        prod-guard's trap pass (its line checks may stat guard paths, as on main)."""
+        import importlib
+        from unittest import mock
+        gg, pg, dg = tg.load_hook("guard-git"), tg.load_hook("prod-guard"), tg.load_hook("director-guard")
+        cfg = {"prod_patterns": ["^gke_x_prodcluster$"]}
+        lines = ([GLOB_BODY.split("; ", 1)[1], FIFO_GG.split("; ", 1)[1], NAMES_5000] + FIFO_PG[:1]
+                 + [SPAWN_GG[0].split("; ", 1)[1], SPAWN_PG[0].split("; ", 1)[1], EVAL_BIG.split("; ", 1)[1]]
+                 + ["trap %s EXIT" % shlex.quote(c) for c in OUTSIDE] + HARMLESS)
+        calls, active = [], []
+
+        def trip(name, orig):
+            def f(*a, **k):
+                if not active:
+                    return orig(*a, **k)
+                calls.append((name, a[:1]))
+                raise AssertionError("I/O while judging a trap body: " + name)
+            return f
+
+        def during(fn):
+            def g(*a, **k):
+                active.append(1)
+                try:
+                    return fn(*a, **k)
+                finally:
+                    active.pop()
+            return g
+
+        mods = {m: importlib.import_module(m) for m, _n in IO_NAMES}
+        patches = [mock.patch.object(mods[m], n, trip(m + "." + n, getattr(mods[m], n))) for m, n in IO_NAMES]
+        patches.append(mock.patch.object(pg.shellparse, "trap_findings", during(pg.shellparse.trap_findings)))
+        verdicts = {}
+        for p in patches:
+            p.start()
+        try:
+            for line in lines:
+                verdicts[line] = (during(gg.evaluate)(line, "/nonexistent-b"),
+                                  [k for k, _r in pg.evaluate(line, cfg, "/nonexistent-b")],
+                                  during(dg.direct_work)("Bash", {"command": line}))
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(calls, [])
+        for line in HARMLESS:
+            self.assertEqual(verdicts[line], (None, [], []), line)
+        for line in set(lines) - set(HARMLESS):
+            gv, kinds, hits = verdicts[line]
+            self.assertEqual(gv, ("deny", gg.UNPARSABLE_TRAP_MSG), line)
+            self.assertIn("trap", kinds, line)
+            self.assertTrue(hits, line)
+
+    def test_b_static_table(self):
+        for body in OUTSIDE:
+            line = "trap %s EXIT" % shlex.quote(body)
+            _c, _b, bodies, bad = shellparse.all_commands_isolated(line)
+            self.assertTrue(bad or any(not shellparse.trap_static_ok(c) for _t, b in bodies for c in b), body)
+        self.denied(["trap %s EXIT" % shlex.quote(b) for b in OUTSIDE], word="trap body")
+        self.denied(["trap %s EXIT" % shlex.quote(b) for b in OUTSIDE], hook="guard-git.py", word="trap")
+        self.allowed(HARMLESS)
+        self.allowed(HARMLESS, hook="guard-git.py")
 
 
 DRIVER = r"""

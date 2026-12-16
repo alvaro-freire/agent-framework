@@ -22,7 +22,6 @@ must treat what it can't follow (an unknown `$VAR`, a script file) as unknown.
 import functools
 import os
 import re
-import time
 
 HOME = os.path.expanduser("~")
 
@@ -60,10 +59,6 @@ MAX_DEPTH = 6
 # #70: a trap body is checked as its own line. Budget per checked line.
 TRAP_MAX_BODIES = 200
 TRAP_MAX_BYTES = 64 * 1024
-# The whole trap judgement: (distinct body variants) x (directories) per line,
-# and the directories a line can `cd` to. Over either: fail closed.
-TRAP_MAX_JUDGEMENTS = 400
-TRAP_MAX_CWDS = 16
 # Round 3: hard caps checked on the text alone, BEFORE any variable work on a
 # body (finding its names, reads, late writes). Over any cap: fail closed.
 # A real trap body is a cleanup line of tens to a few hundred characters that
@@ -75,26 +70,10 @@ TRAP_MAX_BODY_BYTES = 32 * 1024   # one body, as written or as filled in ($X exp
 TRAP_MAX_BODY_NAMES = 64          # distinct $names in one body
 TRAP_MAX_LINE_BYTES = 64 * 1024   # all distinct bodies of one line, nested ones included
 TRAP_MAX_LINE_NAMES = 256         # distinct $names summed over those bodies
-# Round 4: command caps, checked once a body is parsed and before any hook
-# judges it. A real cleanup body runs 1-5 commands (`rm -f "$tmp"; kill $pid`);
-# 32 per body is ~6x that. Judging one command costs ~1-15 ms in prod-guard on a
-# loaded host (more with many redirects or a long body), so 128 judged commands
-# per line (each body command x each directory it is judged from) bounds the
-# judgement at well under a second even before the deadline below stops it.
+# Round 4: command caps, checked once a body is parsed. A real cleanup body
+# runs 1-5 commands (`rm -f "$tmp"; kill $pid`); 32 per body is ~6x that.
 TRAP_MAX_BODY_COMMANDS = 32
-TRAP_MAX_LINE_COMMANDS = 128      # commands in all bodies of a line, before the directories
-TRAP_MAX_JUDGED_COMMANDS = 128    # body commands x directories, in trap_plan
-TRAP_MAX_SPAWNS = 16              # judged commands that may start a subprocess (git push, gh pr merge, kubectl)
-
-
-class TrapTimeout(Exception):
-    """Round 4: the trap work of a hook ran past its deadline (fail closed)."""
-
-
-def trap_time_check(deadline):
-    """Raise TrapTimeout once `deadline` (time.monotonic() value) has passed."""
-    if deadline is not None and time.monotonic() > deadline:
-        raise TrapTimeout("trap bodies: over the time budget")
+TRAP_MAX_LINE_COMMANDS = 128      # commands in all bodies of a line
 
 
 def utf8_len(text):
@@ -996,7 +975,7 @@ class _Late:
                 or self.last_written(name) >= end)
 
 
-def trap_bodies(cmds, command="", deadline=None):
+def trap_bodies(cmds, command=""):
     """#70: the bodies of the `trap` commands in `cmds`, each as its OWN command
     list, never spliced into `cmds`: [(body text, commands)], plus the texts
     that cannot be checked (dynamic, unparsable, nested too deep, over the
@@ -1016,9 +995,11 @@ def trap_bodies(cmds, command="", deadline=None):
     when the trap is set, before any variable work) fails closed at once, and
     so does every other trap of the line: nothing more is analysed.
 
-    Round 4: `deadline` (a time.monotonic() value, from the hook's start) is
-    checked before each body; past it, or over TRAP_MAX_BODY_COMMANDS in one
-    body or TRAP_MAX_LINE_COMMANDS in all of them, the line fails closed."""
+    Round 4: over TRAP_MAX_BODY_COMMANDS in one body or TRAP_MAX_LINE_COMMANDS
+    in all of them, the line fails closed.
+
+    Option (b): this is parsing only (no file, glob, stat or subprocess). The
+    hooks never run their own checks on a body: see trap_findings()."""
     bodies, bad = [], []
     if not any(c.trap_dynamic or c.trap_body is not None or c.trap_over for c in cmds):
         return bodies, bad
@@ -1043,9 +1024,6 @@ def trap_bodies(cmds, command="", deadline=None):
     while k < len(queue):
         c = queue[k]
         k += 1
-        if deadline is not None and time.monotonic() > deadline:
-            bad.append("trap bodies: over the time budget")
-            return bodies, bad
         if c.trap_over:  # a nested body over a cap: stop here
             bad.append("trap body over the size cap: " + c.trap_over)
             return bodies, bad
@@ -1097,53 +1075,102 @@ def trap_bodies(cmds, command="", deadline=None):
     return bodies, bad
 
 
-def all_commands_isolated(command, deadline=None):
+def all_commands_isolated(command):
     """(cmds, piped_unparsable, trap_bodies, trap_unparsable): all_commands_partial
     plus the trap bodies, each a separate command list (see trap_bodies). Any
     error in the trap pass fails closed on the traps alone: the line's own
     commands are still returned."""
     cmds, bad = all_commands_partial(command)
     try:
-        bodies, trap_bad = trap_bodies(cmds, command, deadline)
+        bodies, trap_bad = trap_bodies(cmds, command)
     except Exception:
         bodies, trap_bad = [], ["unparsable-trap"]
     return cmds, bad, bodies, trap_bad
 
 
-def trap_plan(cmds, bodies, cwd):
-    """#70 round 2: [(body text, body commands, cwd)] to judge, or None (fail
-    closed). A trap may run after any `cd` of the line, taken or not (`false
-    && cd x`), and after a `cd` in another trap body: each body is judged from
-    every directory the line or its bodies may `cd` to. A target that cannot
-    be resolved (`cd "$D"`, `cd -`, `popd`, a glob), more than TRAP_MAX_CWDS
-    directories or more than TRAP_MAX_JUDGEMENTS judgements: None."""
-    if not bodies:
-        return []
-    cwds = [cwd]
-    for c in list(cmds) + [x for _t, b in bodies for x in b]:
-        if not c.argv or c.name not in ("cd", "pushd", "popd"):
-            continue
-        args = c.argv[1:]
-        while args and args[0] in ("-P", "-L", "-e", "-@", "--"):
-            args = args[1:]
-        if c.name == "popd" or len(args) > 1 or (c.name == "pushd" and not args):
-            return None
-        target = args[0] if args else "~"
-        if (target == "-" or target[:1] in "+-" and len(target) > 1 or re.search(r"[$`*?\[]", target)
-                or (target.startswith("~") and not re.match(r"~(/|$)", target))):
-            return None
-        for p in list(cwds):
-            q = resolve(target, p)
-            if q not in cwds:
-                cwds.append(q)
-        if len(cwds) > TRAP_MAX_CWDS:
-            return None
-    if len(bodies) * len(cwds) > TRAP_MAX_JUDGEMENTS:
-        return None
-    # Round 4: every body command is judged once per directory.
-    if sum(len(b) for _t, b in bodies) * len(cwds) > TRAP_MAX_JUDGED_COMMANDS:
-        return None
-    return [(t, b, at) for t, b in bodies for at in cwds]
+# #70 option (b): a trap body is judged by parsing alone. Judging a body with a
+# hook's own checks (a glob for secret paths, reading or stat-ing a named file,
+# a git, gh or kubectl lookup) can outlast the hook's 5 s timeout, and Claude
+# Code then runs the line (rounds 2-4). So a body passes only when each of its
+# commands is in this static table, judged from its words alone; every other
+# command (git, gh, kubectl, psql, cat, cp, curl, a relative path, a glob, a
+# wrapper, a pipe, a redirect to a file...) is denied outright. The directory
+# the trap runs in never matters: only absolute temp paths pass.
+TRAP_VAR = r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"
+# A script variable: its name has a lower-case letter (`$tmp`, `${work_dir}`).
+# An upper-case name may come from the environment (`$HOME`, `$PWD`,
+# `$CLAUDE_*`), which a hook would resolve: denied.
+TRAP_SCRIPT_VAR = re.compile(r"\$\{?(?=[A-Za-z0-9_]*[a-z])[A-Za-z_][A-Za-z0-9_]*\}?")
+# One entry right under /tmp (`/tmp/x.$$`): no glob, no `..`, no `/` after it,
+# so no path runs through a symlink the line may have made (`rm -rf /tmp/l`
+# removes the link /tmp/l itself, never what it points to).
+TRAP_TEMP_PATH = re.compile(r"/(?:private/)?tmp/(?!\.\.?(?:/|$))(?:[A-Za-z0-9_.+@%=,-]|\$\$)+")
+# `$(mktemp)`, `$(mktemp -d)`, `$(mktemp /tmp/x.XXXX)`: a path mktemp just made,
+# as the parser fills it in (`tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT`).
+TRAP_MKTEMP_ARG = r"-[dqtu]+|[A-Za-z0-9_.]+|" + TRAP_TEMP_PATH.pattern
+TRAP_MKTEMP = re.compile(r"\$\(mktemp(?: (?:" + TRAP_MKTEMP_ARG + r"))*\)")
+TRAP_PID = re.compile(r"-?(?:\d+|%\d+|\$[!$]|" + TRAP_VAR + r")")
+TRAP_SIGNAL = re.compile(r"-(?:[A-Za-z0-9]+|-)|[A-Z][A-Z0-9+-]*")  # -9, -TERM, --, `-s` TERM
+TRAP_STATUS = re.compile(r"\d+|\$\?|" + TRAP_VAR)
+TRAP_PRINT_DOLLAR = re.compile(r"\$(?![?!$])")  # any $ but $?, $!, $$
+TRAP_RM_FLAG = re.compile(r"-[rRfdv]+|--|--(?:force|recursive|dir|verbose)")
+
+
+def _trap_rm_arg(a):
+    return bool(TRAP_RM_FLAG.fullmatch(a) or TRAP_MKTEMP.fullmatch(a) or TRAP_SCRIPT_VAR.fullmatch(a)
+                or TRAP_TEMP_PATH.fullmatch(a))
+
+
+def trap_static_ok(c):
+    """True when one command of a trap body is harmless from its words alone
+    (the table above). It never reads a file, globs, stats or starts a process."""
+    if c.via or c.pipe_next or c.piped_in or c.trap_dynamic or c.trap_over:
+        return False
+    for op, _fd, target in c.redirects:
+        if not ((op in (">", ">>", ">|", "&>", "&>>") and target == "/dev/null")
+                or (op in (">&", "<&") and re.fullmatch(r"\d+|-", target))):
+            return False
+    if not c.argv:
+        return True  # `rc=$?`: an assignment (a `$(…)` in it is its own command)
+    name, args = c.argv[0], c.argv[1:]
+    if name in (":", "true", "false", "trap"):
+        return True  # a nested trap's body is its own entry in the bodies
+    if name in ("exit", "return"):
+        return len(args) <= 1 and all(TRAP_STATUS.fullmatch(a) for a in args)
+    if name in ("echo", "printf"):
+        return not any(TRAP_PRINT_DOLLAR.search(a) or "`" in a for a in args) and not (
+            name == "printf" and any(a.startswith("-v") for a in args))
+    if name in ("kill", "wait"):
+        return all(TRAP_PID.fullmatch(a) or TRAP_SIGNAL.fullmatch(a) for a in args)
+    if name == "rm":
+        return bool(args) and all(_trap_rm_arg(a) for a in args)
+    if name == "mktemp":  # only from a `$(mktemp …)` filled into the body
+        return all(re.fullmatch(TRAP_MKTEMP_ARG, a) for a in args)
+    return False
+
+
+def trap_static(bodies):
+    """#70 option (b): the first trap body command outside the static table
+    (as text, for the deny message), or None when every one is in it."""
+    for _text, inner in bodies:
+        for c in inner:
+            if not trap_static_ok(c):
+                return " ".join(c.argv) or c.text or "?"
+    return None
+
+
+def trap_findings(cmds, command):
+    """#70: why the trap bodies of a parsed line are denied ([] when they pass):
+    a body that cannot be checked (trap_bodies) or a body command outside the
+    static table. Any error: denied. Parsing only, no I/O."""
+    try:
+        bodies, bad = trap_bodies(cmds, command)
+        if bad:
+            return ["trap body cannot be checked: " + bad[0][:120]]
+        unsafe = trap_static(bodies)
+        return ["trap body command not allowed: " + unsafe[:120]] if unsafe else []
+    except Exception as exc:
+        return ["trap body cannot be checked: " + repr(exc)[:120]]
 
 
 def all_commands(command):

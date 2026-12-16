@@ -133,16 +133,6 @@ import subprocess
 import sys
 import time
 
-HOOK_START = time.monotonic()  # #70 round 4: the trap deadline counts from here
-_STARTS = [HOOK_START]
-
-
-def hook_start():
-    """When this run started: module load for the first run of the process
-    (a real hook run), the call itself for later in-process runs (tests)."""
-    return _STARTS.pop() if _STARTS else time.monotonic()
-
-
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
     import shellparse
@@ -3399,17 +3389,7 @@ def grep_names_only(args):
 # ---------------------------------------------------------------- prod
 
 
-_KUBE_CTX = {}  # KUBECONFIG -> current context, for one evaluate() run (#70 round 4)
-
-
 def kube_current_context():
-    key = os.environ.get("KUBECONFIG")
-    if key not in _KUBE_CTX:
-        _KUBE_CTX[key] = _kube_current_context()
-    return _KUBE_CTX[key]
-
-
-def _kube_current_context():
     try:
         out = subprocess.run(  # noqa: S603,S607 — fixed argv
             ["kubectl", "config", "current-context"],
@@ -4294,79 +4274,23 @@ def sets_xtrace(c):
         a == "-o" and args[i + 1 : i + 2] == ["xtrace"] for i, a in enumerate(args))
 
 
-# #70 round 4: trap work stops this many seconds after the hook started (not
-# after the trap pass started) and becomes an enforced `trap` finding. Claude
-# Code kills a hook at 5 s; a real trap body is judged in milliseconds, and the
-# line's own commands, the taint store and the interpreter start-up (0.2-0.4 s,
-# more on a loaded host) need the rest. With the command caps
-# (shellparse.TRAP_MAX_*_COMMANDS, TRAP_MAX_SPAWNS) the deadline is a backstop.
-TRAP_DEADLINE = 1.0
-
-
-def may_spawn(argv):
-    """Round 4: judging this command may start a subprocess (kubectl/helm read
-    the current context; cached once per run, still capped)."""
-    return os.path.basename(argv[0]) in ("kubectl", "helm")
-
-
-def evaluate(command, cfg, cwd=None, tainted_files=None, start=None):
+def evaluate(command, cfg, cwd=None, tainted_files=None):
+    global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
+    _EVAL_COMMAND = command
+    _OUTER_LINE_OK = outer_line_ok(command)
     """[(kind, reason)] for each offending simple command.
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
-    it deletes or overwrites with something else are dropped from it.
-    #70: each `trap` body is judged as its own line on throwaway state; only
-    its findings are kept. Round 3: a body that cannot be checked (or any error
-    in the trap pass) is a `trap` finding, always enforced; the line's own
-    commands are still judged (no slow coarse fallback).
-    Round 4: `start` is when the hook started; the trap deadline counts from
-    it and is checked before each body command."""
-    global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
-    deadline = (time.monotonic() if start is None else start) + TRAP_DEADLINE
-    _KUBE_CTX.clear()
-    cmds, piped_bad, bodies, trap_bad = shellparse.all_commands_isolated(command, deadline)
-    if piped_bad:
-        raise shellparse.ParseError("unparsable text piped to a shell")  # fail closed
-    if tainted_files is None:
-        tainted_files = Taint()
-    elif not isinstance(tainted_files, Taint):
-        tainted_files = Taint(tainted_files)
-    before = list(tainted_files)
-    found = evaluate_line(command, cmds, cfg, cwd, tainted_files)
-    if trap_bad:
-        found.append(("trap", "trap body cannot be checked: " + trap_bad[0][:120]))
-    elif bodies:
-        saved = (_EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK)
-        try:
-            # From every directory the line may `cd` to, on a read-only snapshot
-            # of what was tainted before or after the line (round 2: no guess
-            # of which `cd` ran; unknown directories or over budget: fail closed).
-            plan = shellparse.trap_plan(cmds, bodies, cwd or "/")
-            if plan is None:
-                raise shellparse.ParseError("trap body: directories unknown or over budget")
-            if sum(1 for _t, body, _at in plan for c in body if c.argv and may_spawn(c.argv)) \
-                    > shellparse.TRAP_MAX_SPAWNS:
-                raise shellparse.ParseError("trap bodies: over %d kubectl/helm commands" % shellparse.TRAP_MAX_SPAWNS)
-            for text, body, at in plan:
-                shellparse.trap_time_check(deadline)
-                snapshot = Taint(before + list(tainted_files))
-                for kind, reason in evaluate_line(text, body, cfg, at, snapshot, deadline):
-                    found.append((kind, "trap body: " + reason))
-        except Exception as exc:  # any error in the trap pass: fail closed, enforced finding
-            found.append(("trap", "trap body cannot be checked: " + repr(exc)[:120]))
-        finally:
-            _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK = saved
-    return found
-
-
-def evaluate_line(command, cmds, cfg, cwd, tainted_files, deadline=None):
-    """evaluate() for one line already parsed into `cmds`. Round 4: with a
-    `deadline` (a trap body), checked before each command (TrapTimeout)."""
-    global _EVAL_CWD, _EVAL_COMMAND, _OUTER_LINE_OK
-    _EVAL_COMMAND = command
-    _OUTER_LINE_OK = outer_line_ok(command)
+    it deletes or overwrites with something else are dropped from it."""
+    cmds = shellparse.all_commands(command)
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
+    # #70 option (b): trap bodies are judged by parsing alone, never with the
+    # checks below (no glob, file read or stat, no kubectl lookup, no taint
+    # change). A body command outside shellparse's static table, or a body
+    # that cannot be parsed, is a `trap` finding, always enforced.
+    found.extend(("trap", r) for r in shellparse.trap_findings(cmds, command))
     line = {"ro_wrapper": any(re.search(r"(^|[/\s;&|(])" + re.escape(w) + r"\b", command)
                               for w in setting(cfg, "read_only_wrappers"))}
     if tainted_files is None:
@@ -4387,7 +4311,6 @@ def evaluate_line(command, cmds, cfg, cwd, tainted_files, deadline=None):
         for p in c.pipe_next:
             upstream.setdefault(id(p), []).append(c)
     for c in cmds:
-        shellparse.trap_time_check(deadline)
         if not c.argv:
             shell_vars.update(c.assigns)
             for _fd, t in c.out_targets():
@@ -4643,7 +4566,7 @@ def decide(data, cfg, findings):
     gates = {}
     for kind, reason in findings:
         if kind in ("self", "trap"):
-            on = True  # a trap body that cannot be checked always denies (#70)
+            on = True  # a trap body that is not allowed always denies (#70)
         elif kind in ("secret", "store", "prod"):
             on = gates.setdefault("main", gate(cfg, "enforce_from", DEFAULT_ENFORCE_FROM, data))
         elif kind == "prod-exec":
@@ -4673,8 +4596,10 @@ def decide(data, cfg, findings):
     return "prod-guard: " + reason + ". " + hint
 
 
-TRAP_HINT = ("Write the trap body out literally in single quotes, short and with plain $NAME "
-             "variables set once before the trap, or run its commands directly.")
+TRAP_HINT = ("Trap bodies are checked by parsing only: each body command must be one of `:`, "
+             "true, false, exit, return, echo/printf of plain text, kill/wait of a pid, rm of a "
+             "temp path (/tmp/..., $(mktemp), a lower-case $var) or a nested trap, written "
+             "literally in single quotes. Run any other command directly.")
 UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
                "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
                "program; put code in a file or a quoted heredoc) and run the pieces separately.")
@@ -4689,7 +4614,6 @@ def deny(reason):
 
 
 def main():
-    start = hook_start()
     try:
         data = json.load(sys.stdin)
     except Exception:
@@ -4725,7 +4649,7 @@ def main():
             raise RuntimeError("shellparse unavailable")
         prune_tainted()
         tainted = load_tainted(session)
-        findings = evaluate(command, cfg, data.get("cwd"), tainted, start)
+        findings = evaluate(command, cfg, data.get("cwd"), tainted)
         if tainted.changed:
             save_tainted(session, tainted)
     except Exception as exc:

@@ -57,17 +57,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
-
-HOOK_START = time.monotonic()  # #70 round 4: the trap deadline counts from here
-_STARTS = [HOOK_START]
-
-
-def hook_start():
-    """When this run started: module load for the first run of the process
-    (a real hook run), the call itself for later in-process runs (tests)."""
-    return _STARTS.pop() if _STARTS else time.monotonic()
-
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
 try:
@@ -117,15 +106,6 @@ def merge_repo(args, cwd):
         m = re.search(r"github\.com/[^/]+/([^/]+)/pull/", a)
         if m:
             return m.group(1)
-    if cwd not in _ORIGIN:  # #70 round 4: one lookup per cwd and run
-        _ORIGIN[cwd] = _origin_repo(cwd)
-    return _ORIGIN[cwd]
-
-
-_ORIGIN = {}  # cwd -> origin repo name, for one evaluate() run
-
-
-def _origin_repo(cwd):
     try:
         out = subprocess.run(  # noqa: S603 — list argv, no shell
             [GIT, "-C", cwd, "remote", "get-url", "origin"],
@@ -137,16 +117,7 @@ def _origin_repo(cwd):
     return m.group(1) if m else None
 
 
-_BRANCH = {}  # cwd -> branch, for one evaluate() run (#70: bodies x cwds)
-
-
 def current_branch(cwd):
-    if cwd not in _BRANCH:
-        _BRANCH[cwd] = _current_branch(cwd)
-    return _BRANCH[cwd]
-
-
-def _current_branch(cwd):
     try:
         out = subprocess.run(  # noqa: S603 — list argv, no shell
             [GIT, "-C", cwd, "symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -289,84 +260,25 @@ UNPARSABLE_PIPED_MSG = (
     "parse, so it cannot tell what that shell would run. Write the commands "
     "out directly instead of piping them to a shell."
 )
-
-
 UNPARSABLE_TRAP_MSG = (
-    "guard-git: a `trap` body on this line cannot be checked (it is built when "
-    "the trap is set, does not parse, nests too deep, is over the cap of 32 KB, "
-    "64 variable names or 32 commands, or reads a variable that may change "
-    "before it runs). Write the trap body out literally in single quotes, short, "
-    "or run its commands directly."
+    "guard-git: a `trap` body on this line is not allowed. Trap bodies are "
+    "checked by parsing only: each body command must be one of `:`, true, false, "
+    "exit, return, echo/printf of plain text, kill/wait of a pid, rm of a temp "
+    "path (/tmp/..., $(mktemp), a lower-case $var) or a nested trap, written "
+    "literally in single quotes. Run any other command (git, gh, ...) directly."
 )
-# Round 4: trap work stops this many seconds after the hook started (not after
-# the trap pass started) and becomes a deny. Claude Code kills a hook at 5 s; a
-# real trap body is judged in milliseconds, and the line's own commands and the
-# interpreter start-up (0.1-0.3 s, more on a loaded host) need the rest. With
-# the command caps (shellparse.TRAP_MAX_*_COMMANDS, TRAP_MAX_SPAWNS) the deadline
-# is a backstop: a trap never adds more than ~1 s, nor pushes a hook past 5 s.
-TRAP_DEADLINE = 1.0
 
 
-def may_spawn(argv):
-    """Round 4: check_segment may start a subprocess for this command
-    (`git push` reads the branch, `gh pr merge` the origin remote)."""
-    name = os.path.basename(argv[0])
-    return (name == "git" and "push" in argv) or (name == "gh" and "merge" in argv)
-
-
-def judge_line(cmds, cwd, verdicts, deadline=None):
-    """Append the verdict of each simple command; `cd` moves only this line.
-    Round 4: with a `deadline` (trap bodies), checked before each command."""
-    for c in cmds:
-        if not c.argv:
-            continue
-        shellparse.trap_time_check(deadline)
-        if c.name == "cd" and len(c.argv) > 1:
-            cwd = os.path.join(cwd, c.argv[1])
-            continue
-        v = check_segment(c.argv, cwd)
-        if v:
-            verdicts.append(v)
-    return cwd
-
-
-def judge_traps(cmds, bodies, cwd, verdicts, deadline=None):
-    """#70: each trap body is its own line, judged from every directory the
-    line may `cd` to; a `cd` inside it does not move the commands around it.
-    False (fail closed) when the directories are unknown, the budget or the
-    deadline is exceeded, or anything raises. Round 4: also over
-    shellparse.TRAP_MAX_SPAWNS commands that may start a subprocess, and the
-    deadline is checked before each command."""
-    try:
-        if deadline is None:
-            deadline = time.monotonic() + TRAP_DEADLINE
-        plan = shellparse.trap_plan(cmds, bodies, cwd)
-        if plan is None:
-            return False
-        if sum(1 for _t, body, _at in plan for c in body if c.argv and may_spawn(c.argv)) \
-                > shellparse.TRAP_MAX_SPAWNS:
-            return False
-        for _text, body, at in plan:
-            judge_line(body, at, verdicts, deadline)
-        return True
-    except Exception:
-        return False
-
-
-def evaluate(command, cwd, start=None):
-    """The strongest verdict over every simple command: deny beats ask.
-    `start`: when the hook started (round 4: the trap deadline counts from it)."""
-    deadline = (time.monotonic() if start is None else start) + TRAP_DEADLINE
+def evaluate(command, cwd):
+    """The strongest verdict over every simple command: deny beats ask."""
     cwd = cwd or os.getcwd()
     hit = never_tier(command)
     if hit:
         return hit
     if shellparse is None:
         return None
-    _BRANCH.clear()
-    _ORIGIN.clear()
     try:
-        cmds, unparsable, bodies, trap_bad = shellparse.all_commands_isolated(command, deadline)
+        cmds, unparsable = shellparse.all_commands_partial(command)
     except ValueError:
         return None
     verdicts = []
@@ -374,10 +286,19 @@ def evaluate(command, cwd, start=None):
         # Fail closed for the piped-to-shell text alone: the commands parsed
         # from the rest of the line are still judged below.
         verdicts.append(("deny", UNPARSABLE_PIPED_MSG))
-    judge_line(cmds, cwd, verdicts)
-    # #70: the line's own verdicts come first; a trap that cannot be checked
-    # (or any error while judging the bodies) adds a deny, never an allow.
-    if trap_bad or (bodies and not judge_traps(cmds, bodies, cwd, verdicts, deadline)):
+    for c in cmds:
+        if not c.argv:
+            continue
+        if c.name == "cd" and len(c.argv) > 1:
+            cwd = os.path.join(cwd, c.argv[1])
+            continue
+        v = check_segment(c.argv, cwd)
+        if v:
+            verdicts.append(v)
+    # #70 option (b): trap bodies are judged by parsing alone, never with
+    # check_segment (no git or gh lookup, no file access): a body command
+    # outside shellparse's static table, or a body that cannot be parsed, denies.
+    if shellparse.trap_findings(cmds, command):
         verdicts.append(("deny", UNPARSABLE_TRAP_MSG))
     for want in ("deny", "ask"):
         for v in verdicts:
@@ -515,7 +436,6 @@ def emit(decision, reason):
 
 
 def main():
-    start = hook_start()
     try:
         data = json.load(sys.stdin)
         tool = str(data.get("tool_name") or "")
@@ -538,7 +458,7 @@ def main():
     except Exception:
         return
     try:
-        verdict = evaluate(command, data.get("cwd"), start)
+        verdict = evaluate(command, data.get("cwd"))
     except Exception:
         verdict = None
     if verdict is None or verdict[0] != "deny":
