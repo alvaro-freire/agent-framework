@@ -15,10 +15,9 @@
 #              nothing unless --load is also given (LAUNCHD_DIR and MERGE_WATCH_LABEL override
 #              the directory and label, for tests).
 #   --mcp-gateway  opt in to the local MCP gateway (docs/mcp-gateway-and-seats.md): copy
-#              templates/mcp-gateway/* into ~/.mcp-gateway (MCP_GATEWAY_DIR overrides it; files that
-#              exist are kept), create a random gateway token there if none exists (never printed),
+#              templates/mcp-gateway/* into ~/.mcp-gateway (files that exist are kept), create a random gateway token there if none exists (never printed),
 #              render templates/launchd/com.innogando.mcp-gateway.plist.example into
-#              ~/Library/LaunchAgents/ and print the `launchctl bootstrap` command. It loads nothing
+#              ~/Library/LaunchAgents/ (always regenerated) and print the `launchctl bootstrap` command. It loads nothing
 #              unless --load is also given (MCP_GATEWAY_LABEL overrides the label).
 #
 # It refuses to run from a git worktree (a checkout whose .git is a file):
@@ -112,7 +111,7 @@ if $launchd; then
   fi
 fi
 if $mcpgw; then
-  gw="${MCP_GATEWAY_DIR:-$HOME/.mcp-gateway}"
+  gw="$HOME/.mcp-gateway"
   label="${MCP_GATEWAY_LABEL:-com.innogando.mcp-gateway}"
   agents="${LAUNCHD_DIR:-$HOME/Library/LaunchAgents}"
   plist="$agents/$label.plist"
@@ -121,7 +120,12 @@ if $mcpgw; then
   if $dry; then
     echo "would: copy $src -> $gw (keeping existing files), create $gw/token if missing, render $tpl -> $plist"
   else
-    mcp_remote="$(command -v mcp-remote || echo /opt/homebrew/bin/mcp-remote)"
+    mcp_remote="$(command -v mcp-remote || true)"
+    if [ -z "$mcp_remote" ]; then
+      mcp_remote=/opt/homebrew/bin/mcp-remote
+      echo "warn   mcp-remote not found; servers.json points at $mcp_remote (npm i -g mcp-remote@0.18.3)"
+    fi
+    [ -x "$HOME/.local/bin/mcp-proxy" ] || echo "warn   $HOME/.local/bin/mcp-proxy not found (uv tool install mcp-proxy)"
     mkdir -p "$gw/auth" "$agents"
     chmod 700 "$gw" "$gw/auth"
     put() {  # put <template> <destination name> [render]

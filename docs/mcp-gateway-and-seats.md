@@ -65,7 +65,7 @@ already exist are kept), creates a random 0600 token there if none exists (it is
 printed), and renders `templates/launchd/com.innogando.mcp-gateway.plist.example` into
 `~/Library/LaunchAgents/`. It loads nothing and prints the `launchctl bootstrap`
 command; `--load` runs it. The paths in `servers.json` are filled in for your `$HOME`
-and your `mcp-remote` location.
+and your `mcp-remote` location. The plist is regenerated on every run; other files are never overwritten. Before loading, delete from `servers.json` the services you have not set up (HubSpot and Slack need their `*-client.json` files first). `run.sh` pins `PATH` to `/opt/homebrew/bin:/usr/bin:/bin` and expects `mcp-proxy` in `~/.local/bin`; edit `~/.mcp-gateway/run.sh` if your `node` (nvm, Volta) lives elsewhere.
 
 Credentials never live in the repo. Everything secret stays under `~/.mcp-gateway`:
 `token`, `auth/` and the `*-client.json` files below. Keep them out of git and out of
@@ -107,7 +107,7 @@ restart the gateway. Put a monthly reminder on it.
 ```
 
 `register.sh <name>` runs `claude mcp add -s user -t http` for the default seat and
-every directory in `CLAUDE_EXTRA_SEATS` (default `~/.claude-second`), and appends an
+every directory in `CLAUDE_EXTRA_SEATS` (default `~/.claude-second`; set it to an empty string for a single seat; a directory without a login is skipped), and appends an
 `[mcp_servers.<name>]` block to `~/.codex/config.toml` when Codex is installed. It reads
 the token from `~/.mcp-gateway/token` at run time, so the token is written only to those
 client configs on your machine, never to the repo or the output.
