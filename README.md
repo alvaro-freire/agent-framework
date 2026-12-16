@@ -142,7 +142,7 @@ entry is a second floor under guard-git for the GitHub MCP server's merge tool
 ```
 
 `limits.py` reads the context size from the transcript (hook input carries no
-token count) and keeps its state in `~/.claude/state/`. Tests: `python3 -m unittest discover -s tests`.
+token count) and keeps its state in `~/.claude/state/`. See [local tests](#local-tests).
 
 **Guard deadline (3 s).** Claude Code treats a hook that runs past its `timeout`
 as a non-blocking error and lets the tool call go ahead, so a slow guard would
@@ -413,7 +413,18 @@ is told to delegate), at most `max_blocks` (2) times per session and never when 
 }
 ```
 
-Run the hook tests with `python3 -m unittest discover -s tests -v`.
+## Local tests
+
+Use `tools/test-parallel` for a full local run on a clean framework commit.
+It discovers the unittest suite, keeps classes and modules with shared fixtures
+together, and runs isolated subprocesses (up to six by default, `-j 1` through
+`-j 8` to tune). It runs measured slow groups first. Share the summary with
+the environment and command. A pass requires the same clean head at both
+checks, exact test IDs, no failures or skips. Child output is discarded.
+
+For local edits, debugging, timing failures or possible isolation issues,
+run `python3 -m unittest discover -s tests -v` from the framework root.
+Investigate discrepancies before accepting a result. Required CI stays in force.
 
 ## License
 

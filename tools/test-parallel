@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Run the framework's unittest classes concurrently from a clean checkout."""
+import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+# A single test in MainDenyTable runs hundreds of subprocesses.
+SLOW = ("test_pysafe_hardening.MainDenyTable", "test_prod_exec_readonly.ProdExecReadOnly",
+        "test_cleanup", "test_coproc_77.CoprocHooks", "test_guards.Fix18ProdGuard")
+
+
+def flatten(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from flatten(item)
+        else:
+            yield item
+
+
+def discover():
+    groups = defaultdict(list)
+    unique = set()
+    loader = unittest.TestLoader()
+    suite = loader.discover("tests")
+    if loader.errors:
+        raise ValueError
+    for test in flatten(suite):
+        if test.id() in unique:
+            raise ValueError
+        unique.add(test.id())
+        cls = type(test)
+        key = cls.__module__
+        module = sys.modules[key]
+        if not (hasattr(module, "setUpModule") or hasattr(module, "tearDownModule")):
+            key += "." + cls.__name__
+        groups[key].append(test.id())
+    if not unique:
+        raise ValueError
+    return groups
+
+
+def run_group(ids):
+    class Recorder(unittest.TestResult):
+        def startTest(self, test):
+            seen.append(test.id())
+            super().startTest(test)
+
+        def stopTest(self, test):
+            stopped.append(test.id())
+            super().stopTest(test)
+
+    seen, stopped = [], []
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromNames(ids)
+    if loader.errors:
+        raise ValueError
+    result = Recorder()
+    suite.run(result)
+    if stopped != seen or result.testsRun != len(seen):
+        raise ValueError
+    bad = [test.id() for test, _ in result.failures + result.errors + result.skipped]
+    bad.extend(test.id() for test in result.unexpectedSuccesses)
+    return dict(seen=seen, bad=bad, skips=len(result.skipped), ok=result.wasSuccessful())
+
+
+def worker():
+    # Keep test chatter and tracebacks off the result pipe, including native writes.
+    with os.fdopen(os.dup(1), "w") as reply:
+        os.dup2(2, 1)
+        sys.path[:0] = [str(ROOT / "tests"), str(ROOT)]
+        ids = json.load(sys.stdin)
+        json.dump(discover() if ids is None else run_group(ids), reply)
+
+
+def call(ids):
+    p = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "--worker"],
+                       input=json.dumps(ids).encode(), stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, check=True)
+    return json.loads(p.stdout)
+
+
+def head():
+    def git(*args):
+        return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL).strip()
+    if git("status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
+        raise ValueError
+    return git("rev-parse", "--verify", "HEAD").decode()
+
+
+def priority(key):
+    return SLOW.index(key) if key in SLOW else len(SLOW)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-j", type=int, choices=range(1, 9), default=min(6, os.cpu_count() or 1))
+    args = parser.parse_args()
+    start = time.monotonic()
+    try:
+        sha = head()
+    except (ValueError, subprocess.CalledProcessError):
+        sys.exit("Clean Git checkout required. Use python3 -m unittest discover -s tests for local edits.")
+    groups = call(None)
+    keys = sorted(groups, key=lambda k: (priority(k), -len(groups[k])))
+    if not keys:
+        raise ValueError
+    jobs = min(args.j, len(keys))
+    actual = skips = 0
+    failed = []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {key: pool.submit(call, groups[key]) for key in keys}
+        for key, future in futures.items():
+            try:
+                report = future.result()
+                actual += len(report["seen"])
+                skips += report["skips"]
+                if (report["seen"] != groups[key] or report["ok"] is not True
+                        or report["bad"] or report["skips"]):
+                    failed.extend(report["bad"] or [key])
+            except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
+                failed.append(key)
+    expected = sum(map(len, groups.values()))
+    try:
+        unchanged = head() == sha
+    except (ValueError, subprocess.CalledProcessError):
+        unchanged = False
+    ok = unchanged and not failed and actual == expected
+    print(f"{'PASS' if ok else 'FAIL'} head={sha} clean={'yes' if unchanged else 'no'} "
+          f"jobs={jobs} groups={len(keys)} tests={actual} expected={expected} skips={skips} "
+          f"problems={len(failed)} elapsed={time.monotonic() - start:.1f}s")
+    for test in failed[:6]:
+        # Parameterized IDs may contain user data. Show just the dotted name.
+        name = re.match(r"[a-zA-Z0-9_.]+", test)
+        if name:
+            print("Rerun: PYTHONPATH=tests python3 -m unittest", name[0][:160])
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    if sys.argv[1:] == ["--worker"]:
+        worker()
+    else:
+        try:
+            sys.exit(main())
+        except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
+            sys.exit("Discovery, execution or checkout verification failed. Run python3 -m unittest discover -s tests")
