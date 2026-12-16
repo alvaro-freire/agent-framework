@@ -122,3 +122,46 @@ class T3DispatchReport(unittest.TestCase):
         self.assertEqual(db.execute("SELECT count(*) FROM routes").fetchone()[0], 3)
         self.assertEqual(db.execute("SELECT count(*) FROM limits").fetchone()[0], 0)
         self.assertNotIn("private", str(db.execute("SELECT * FROM routes").fetchall()))
+
+    def test_split_window_competing_request_beyond_one_second(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        db.execute("""UPDATE orchestration_v2_projection_subagents
+            SET started_at='2026-12-09T23:59:59.100Z' WHERE origin='app_owned'""")
+        db.commit()
+        self.assertEqual(json.loads(self.report())["instances"][-1]["roles"],
+                         {"review": 1, "unknown": 1})
+        db.execute("""UPDATE orchestration_v2_projection_runs
+            SET requested_at='2026-12-09T23:59:58.200Z' WHERE run_id='private3'""")
+        db.commit()
+        self.assertEqual(json.loads(self.report())["instances"][-1]["roles"], {"unknown": 2})
+        wider = self.report("--since", "2026-12-09T23:59:58Z")
+        self.assertEqual(json.loads(wider)["instances"][-1]["roles"], {"unknown": 3})
+
+    def test_session_and_budget_notices_only_for_matching_rate_failures(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        for notice, expected in [
+            ("You've hit your 5-hour limit · resets 6:50pm", "exhausted"),
+            ("You’ve hit your limit · resets 3pm", "exhausted"),
+            ("You’ve hit your org’s monthly spend limit", "exhausted"),
+            ("You've hit your org’s monthly spend limit", "exhausted"),
+            ("You've hit your limit", "throttle"),
+            ("Discussion of You've hit your limit · resets tomorrow", "throttle"),
+            ("Rate limit reached, retry later", "throttle"),
+        ]:
+            with self.subTest(notice=notice):
+                payload = json.dumps({"text": notice})
+                db.execute("DELETE FROM orchestration_v2_projection_messages")
+                db.executemany("INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?)",
+                               [("private1", "user", payload), ("private2", "assistant", payload)])
+                db.commit()
+                self.assertEqual(json.loads(self.report())["instances"][-1]["errors"], {"throttle": 1})
+                db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?)",
+                           ("private1", "assistant", payload))
+                db.commit()
+                before = self.db.read_bytes()
+                output = self.report()
+                self.assertEqual(self.db.read_bytes(), before)
+                self.assertNotIn(notice.encode(), output)
+                self.assertEqual(json.loads(output)["instances"][-1]["errors"], {expected: 1})

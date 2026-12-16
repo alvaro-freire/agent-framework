@@ -27,9 +27,11 @@ to one seat, user or allowance. Missing counter keys mean zero.
 - `errors` counts distinct runs with failed error items updated in the interval,
   even for runs requested earlier. “Out of credits” and failures beginning
   with “You've hit your usage limit” (straight or curly apostrophe) count as
-  exhaustion. A “rate limit” failure also counts as exhaustion if an assistant message for
-  that run starts with the provider notice “You've hit your org's monthly
-  spend limit”. Only the match is used. Remaining rate limits count as
+  exhaustion. A “rate limit” failure also counts as exhaustion when an
+  assistant message in that same run starts with “You've hit your org's
+  monthly spend limit”, “You've hit your 5-hour limit” or “You've hit
+  your limit” followed by a reset notice. Both apostrophe forms work
+  throughout. Only the match is used. Remaining rate limits count as
   throttles. Exhaustion takes precedence over throttles and other failures.
   These signals cannot identify the plan, remaining balance or reset time.
 - `elapsed_ms` sums elapsed time for the `finished` subset that ended inside the

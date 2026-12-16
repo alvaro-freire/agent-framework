@@ -17,8 +17,11 @@ OUT=<scratchpad>/review; mkdir -p "$OUT"
 python3 ~/.claude/skills/agent-usage-review/extract.py "$OUT" | sed -n '/KEY METRICS/,$p'
 ```
 
-It reads `~/.claude/projects/**/*.jsonl` modified in the last 14 days (minutes on
-large histories). Never print raw transcripts into the conversation.
+It scans `~/.claude/projects/**/*.jsonl` once per physical file and counts events
+timestamped within the last 14 days. Only sessions with an in-window event
+retain untimed titles, permission modes and cumulative cost snapshots. Those
+snapshots describe the whole session and never contribute to window token totals.
+Keep the output directory private. Never print raw transcripts into the conversation.
 
 ## 2. Compare with the baseline
 

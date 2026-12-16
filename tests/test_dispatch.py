@@ -134,3 +134,44 @@ class Dispatch(unittest.TestCase):
         self.assertTrue(sessions[0]["child"])
         self.assertEqual(sessions[0]["tok"]["input_tokens"], 42)
         self.assertEqual((self.home / "prompts.txt").read_text(), "")
+
+    def test_untimed_metadata_only_describes_eligible_sessions(self):
+        project = self.home / ".claude" / "projects" / "project"
+        project.mkdir(parents=True)
+        now = datetime.now(timezone.utc)
+        recent = (now - timedelta(days=1)).isoformat()
+        old = (now - timedelta(days=20)).isoformat()
+        cost = dict(type="cost-state", startTime=123, totalCostUSD=0.1,
+                    modelUsage={"default": {"inputTokens": 999}})
+        metadata = [
+            dict(type="permission-mode", permissionMode="default"),
+            dict(type="user", message={"content": "private untimed"}),
+            dict(type="assistant", message={"id": "untimed", "usage": {"input_tokens": 88}}),
+            dict(type="ai-title", aiTitle="AI summary"), cost,
+            dict(type="ai-title", timestamp=old, aiTitle="private previous"),
+            dict(type="permission-mode", timestamp="invalid", permissionMode="private bad"),
+            dict(type="cost-state", timestamp=old, totalCostUSD=80),
+        ]
+        for name, when in (("current", recent), ("custom", recent), ("old", old), ("none", None)):
+            rows = metadata.copy()
+            if when:
+                rows.insert(1, dict(type="user", timestamp=when, message={"content": "recent"}))
+            if name == "custom":
+                rows.insert(0, dict(type="custom-title", customTitle="Manual title"))
+            (project / (name + ".jsonl")).write_text("\n".join(map(json.dumps, rows)))
+        result = subprocess.run([sys.executable, ROOT / "skills/agent-usage-review/extract.py", self.home],
+                                check=True, capture_output=True, text=True)
+        sessions = json.loads((self.home / "sessions.json").read_text())
+        self.assertEqual(len(sessions), 2)
+        self.assertEqual({s["title"] for s in sessions}, {"AI summary", "Manual title"})
+        for session in sessions:
+            self.assertEqual(session["first"], recent)
+            self.assertEqual(session["last"], recent)
+            self.assertEqual(session["mode"], {"default": 1})
+            self.assertEqual(session["cost"], cost)
+            self.assertEqual(session["tok"], {})
+            self.assertEqual(session["prompts"], 1)
+        for name in ("sessions.json", "prompts.txt", "dropped.txt"):
+            self.assertNotIn("private", (self.home / name).read_text().replace(str(self.home), ""))
+        self.assertNotIn("private untimed", result.stdout)
+        self.assertNotIn("Manual title", result.stdout)

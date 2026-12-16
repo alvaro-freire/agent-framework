@@ -37,6 +37,22 @@ def text_of(content):
             out.append(c.get('text', ''))
     return '\n'.join(out)
 
+def session_metadata(session, entry):
+    # These are transcript-level records. A cumulative cost snapshot is never
+    # added to period usage, which comes exclusively from timed assistant events.
+    kind = entry.get("type")
+    if kind in ("ai-title", "custom-title"):
+        title = entry.get("customTitle" if kind == "custom-title" else "aiTitle") or entry.get("title")
+        if isinstance(title, str) and title:
+            session["custom_title" if kind == "custom-title" else "title"] = title
+    elif kind == "permission-mode":
+        mode = entry.get("permissionMode")
+        if isinstance(mode, str) and mode:
+            session["mode"][mode] += 1
+    elif kind == "cost-state":
+        session["cost"] = entry
+
+
 seen_files = set()
 for f in glob.iglob(ROOT + '/**/*.jsonl', recursive=True):
     try:
@@ -66,6 +82,10 @@ for f in glob.iglob(ROOT + '/**/*.jsonl', recursive=True):
                 continue
             t = d.get('type')
             ts = d.get('timestamp')
+            if ts is None:
+                # The enclosing session still needs an in-window timestamp.
+                session_metadata(s, d)
+                continue
             try:
                 instant = datetime.fromisoformat(ts.replace('Z', '+00:00'))
                 if instant.tzinfo is None or instant.timestamp() >= end:
@@ -85,12 +105,7 @@ for f in glob.iglob(ROOT + '/**/*.jsonl', recursive=True):
             s['last'] = ts
             if d.get('entrypoint'):
                 s['entrypoint'] = d['entrypoint']
-            if t == 'ai-title':
-                s['title'] = d.get('aiTitle') or d.get('title')
-            if t == 'permission-mode':
-                s['mode'][d.get('permissionMode')] += 1
-            if t == 'cost-state':
-                s['cost'] = d
+            session_metadata(s, d)
             if t == 'system' and d.get('subtype') == 'compact_boundary':
                 s['compacts'] += 1
             if t == 'summary':
@@ -163,6 +178,7 @@ for f in glob.iglob(ROOT + '/**/*.jsonl', recursive=True):
         print('ERR', f, e)
     if not s["first"]:
         continue
+    s["title"] = s.pop("custom_title", s["title"])
     child = bool(child)
     s['child'] = child
     for ts, d, txt in file_prompts:
@@ -233,7 +249,7 @@ for k, c in sorted(pp.items(), key=lambda x: -x[1]['cread']):
 print('\nBiggest main sessions:')
 for s in sorted(main, key=lambda s: -s['tok']['cache_read_input_tokens'])[:25]:
     dur = ''
-    print(f"  {s['proj'][:30]:30} {os.path.basename(s['file'])[:8]} {s['first'][:16] if s['first'] else ''}→{s['last'][5:16] if s['last'] else ''} prompts={s['prompts']} turns={sum(s['models'].values())} cread={fmt(s['tok']['cache_read_input_tokens'])} out={fmt(s['tok']['output_tokens'])} compacts={s['compacts']} int={s['interrupts']} rej={s['rejects']} agents={s['tools']['Agent']+s['tools']['Task']} models={dict(s['models'])} | {s['title']}")
+    print(f"  {s['proj'][:30]:30} {os.path.basename(s['file'])[:8]} {s['first'][:16] if s['first'] else ''}→{s['last'][5:16] if s['last'] else ''} prompts={s['prompts']} turns={sum(s['models'].values())} cread={fmt(s['tok']['cache_read_input_tokens'])} out={fmt(s['tok']['output_tokens'])} compacts={s['compacts']} int={s['interrupts']} rej={s['rejects']} agents={s['tools']['Agent']+s['tools']['Task']} models={dict(s['models'])}")
 json.dump([{k: (dict(v) if isinstance(v, collections.Counter) else v) for k, v in s.items()} for s in sessions], open(os.path.join(OUT, 'sessions.json'), 'w'), default=str)
 
 # ---- KEY METRICS (compare with your baseline file; see SKILL.md) ----

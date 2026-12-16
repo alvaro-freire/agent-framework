@@ -41,6 +41,17 @@ def unique_match(events, start):
     return matches[0] if len(matches) == 1 else None
 
 
+def normalized(value):
+    return value.lower().replace("’", "'") if isinstance(value, str) else ""
+
+
+def exhaustion_notice(value):
+    text = normalized(value)
+    return (text.startswith("you've hit your org's monthly spend limit")
+            or text.startswith("you've hit your 5-hour limit")
+            or bool(re.match(r"you've hit your limit[. ·—,:-]+resets?\b", text)))
+
+
 def report(source, since, until, shadow):
     # Never export prompt text, tool contents or assistant replies.
     bounds = (since.isoformat(), until.isoformat())
@@ -117,22 +128,22 @@ def report(source, since, until, shadow):
                     instance=row["provider_instance_id"], effort=level), now=start.timestamp())
 
     # Error events are timed separately. One count per run, exhaustion takes priority.
+    source.create_function("normalized", 1, normalized)
+    source.create_function("exhaustion_notice", 1, exhaustion_notice)
     for row in source.execute(f"""
         WITH failures AS MATERIALIZED (
-          SELECT run_id, lower(json_extract(payload_json,'$.failure.message')) AS msg
+          SELECT run_id, normalized(json_extract(payload_json,'$.failure.message')) AS msg
           FROM {PREFIX}turn_items WHERE type='error' AND status='failed'
             AND {window.format('updated_at', 'updated_at')} AND json_valid(payload_json)
         )
         SELECT provider,provider_instance_id,
           max(CASE WHEN msg LIKE '%out of credits%' THEN 2
-                   WHEN msg LIKE 'you''ve hit your usage limit%'
-                     OR msg LIKE 'you’ve hit your usage limit%' THEN 2
+                   WHEN msg LIKE 'you''ve hit your usage limit%' THEN 2
                    WHEN msg LIKE '%rate limit%' AND EXISTS (
                      SELECT 1 FROM {PREFIX}messages m
                      WHERE m.run_id=failures.run_id AND m.role='assistant'
-                       AND json_valid(m.payload_json)
-                       AND lower(json_extract(m.payload_json,'$.text'))
-                           LIKE 'you''ve hit your org''s monthly spend limit%')
+                       AND CASE WHEN json_valid(m.payload_json)
+                                THEN exhaustion_notice(substr(json_extract(m.payload_json,'$.text'),1,96)) END)
                      THEN 2
                    WHEN msg LIKE '%rate limit%' THEN 1 ELSE 0 END) AS severity
         FROM failures JOIN {PREFIX}runs USING(run_id) GROUP BY run_id""", bounds):
