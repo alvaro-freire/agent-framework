@@ -1,0 +1,108 @@
+"""Bash PostToolUse fixtures with isolated inbox, config and watcher stubs."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from test_merge_watch import ASK, Base, FALLBACK, PR, THREAD
+
+HOOK = Path(__file__).resolve().parents[1] / "hooks" / "auto-merge-ask.py"
+URL = "https://github.com/Innogando/k8s-infra/pull/1181"
+
+
+class AutoMergeAskTests(Base):
+    def env(self):
+        env = super().env()
+        env.update(HOME=self.tmp, T3CODE_THREAD_ID=THREAD)
+        env.pop("AGENT_FRAMEWORK_CONFIG", None)
+        return env
+
+    def hook(self, command="gh pr create", stdout=URL, tool="Bash", event="PostToolUse", **response):
+        payload = dict(tool_name=tool, hook_event_name=event, tool_input=dict(command=command),
+                       tool_response=dict(stdout=stdout, **response))
+        result = subprocess.run([sys.executable, "-I", HOOK], env=self.env(), input=json.dumps(payload),
+                                text=True, capture_output=True, timeout=15, check=True)
+        self.assertEqual(result.stdout, "")
+        return result.stderr
+
+    def manual(self):
+        subprocess.run([sys.executable, "-I", ASK, URL, "--after", "verify sync", "--fallback", FALLBACK,
+                        "--thread", "pm"], env=self.env(), capture_output=True, check=True, timeout=15)
+
+    def test_create_once_and_wake_even_before_ready(self):
+        self.assertEqual(self.hook("cd app && gh -R Innogando/k8s-infra pr create --draft",
+                                   stdout=PR + "\n" + URL + "\n", exitCode=0), "")
+        text = self.read_inbox()
+        self.assertEqual(text.count("MERGE-ASK"), 1)
+        self.assertIn(f'pr={URL} thread={THREAD} state=open after="PR merged: run its post-merge steps (see report)"', text)
+        self.assertIn('readiness="not ready yet"', text)
+        self.hook()
+        self.assertEqual(text, self.read_inbox())
+        self.set_pr(URL)
+        self.run_watch()
+        self.assertIn("state=merged", self.read_inbox())
+        self.assertTrue(self.calls("sent.log")[0].startswith(THREAD + "\t"))
+
+    def test_successful_chain(self):
+        self.assertEqual(self.hook("gh pr create --title 'check || text' && gh pr view"), "")
+        self.assertIn("pr=" + URL, self.read_inbox())
+
+    def test_internal_skipped(self):
+        config = Path(self.tmp) / ".claude" / "agent-framework.local.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps({"internal_repos": ["K8S-INFRA"]}))
+        self.assertEqual(self.hook(stdout=PR + "\n" + URL), "")
+        self.assertFalse(os.path.exists(self.inbox_file()))
+
+    def test_ignore_unrelated_failed_or_ambiguous_commands(self):
+        for kwargs in (dict(exit_code=1), dict(exitCode=2), dict(interrupted=True), dict(is_error=True),
+                       dict(event="PostToolUseFailure"), dict(tool="Read"), dict(stdout=URL + "/files"),
+                       dict(stdout="https://example.org/" + URL), dict(stdout="", stderr=URL),
+                       dict(command="gh pr create --dry-run"), dict(command="echo 'gh pr create'"),
+                       dict(command="true || gh pr create"), dict(command="gh pr create || echo failed"), dict(command="gh pr create > file"),
+                       dict(command="gh pr view --json body"), dict(command="cat <<EOF\ngh pr create\nEOF")):
+            with self.subTest(kwargs=kwargs):
+                self.hook(**kwargs)
+                self.assertFalse(os.path.exists(self.inbox_file()))
+
+    def test_helper_failure_sanitized(self):
+        Path(self.inbox, ".merge-ask.lock").mkdir()
+        err = self.hook("gh pr create --title confidential", stdout="confidential\n" + URL)
+        self.assertIn("auto-merge-ask", err)
+        for private in (self.tmp, URL, "confidential", "Traceback"):
+            self.assertNotIn(private, err)
+
+    def test_refine_across_dates_and_leave_terminal_records_alone(self):
+        self.hook()
+        old = Path(self.inbox_file("2020-01-01"))
+        Path(self.inbox_file()).rename(old)
+        self.manual()
+        refined = old.read_text()
+        self.assertIn('after="verify sync"', refined)
+        self.assertIn('readiness=ready', refined)
+        self.assertIn('thread=pm', refined)
+        self.assertIn('fallback=' + FALLBACK, refined)
+        for state in ("open", "closed", "merged", "expired"):
+            text = refined.replace("state=open", "state=" + state)
+            old.write_text(text)
+            self.hook()
+            if state != "open":
+                self.manual()
+            self.assertEqual(old.read_text(), text)
+            self.assertFalse(os.path.exists(self.inbox_file()))
+
+    def test_concurrent_manual_and_auto(self):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            jobs = [pool.submit(f) for f in [self.hook, self.manual, self.hook] * 2]
+            for job in jobs:
+                self.assertFalse(job.result())
+        text = self.read_inbox()
+        self.assertEqual(text.count("MERGE-ASK"), 1)
+        self.assertIn('after="verify sync"', text)
+        self.assertIn('readiness=ready', text)
+        self.set_pr(URL)
+        self.mark("dead", "pm")
+        self.run_watch()
+        self.assertTrue(self.calls("sent.log")[0].startswith(FALLBACK + "\t"))

@@ -5,16 +5,18 @@
               [--inbox-heading "<heading>"]
 
 --thread defaults to $T3CODE_THREAD_ID (the thread that waits; `none` when unset).
-The line is appended under `## <heading>` (default "Merge asks") in today's inbox
+--auto creates a watched placeholder only if absent. Manual calls refine open asks.
+A new line is appended under `## <heading>` (default "Merge asks") in today's inbox
 (~/.claude/inbox/<date>.md) with the same O_APPEND + flock as the hooks, and printed.
 bin/merge-watch marks it and wakes the thread when the PR is merged. After writing it,
 finish your turn; do not poll and never ask the person to say "merged".
 """
 import argparse
-import datetime
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
+from pathlib import Path
 import re
 import sys
 
@@ -28,16 +30,58 @@ def load_watch():
     return mod
 
 
+def existing(w, inbox, pr):
+    # Include historical records outside the watcher's polling window.
+    for path in sorted(inbox.glob("*.md"), reverse=True):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open(encoding="utf-8", newline="") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            for raw in f:
+                parsed = w.parse(raw)
+                if parsed and dict(parsed[1])["pr"].lower() == pr.lower():
+                    return path, raw.rstrip("\n"), parsed
+
+
+def record(w, inbox, a, after):
+    found = existing(w, inbox, a.pr)
+    if found:
+        path, raw, (indent, pairs) = found
+        fields = dict(pairs)
+        if a.auto or fields.get("state") != "open":
+            return raw
+        fields.update(after=after, readiness="ready")
+        if a.thread:
+            fields["thread"] = a.thread
+        if a.fallback:
+            fields["fallback"] = a.fallback
+        line = w.fmt(indent, fields.items())
+        # Watcher may have resolved it in the meantime. Never append on a race.
+        if line != raw and not w.replace_line(path, raw, line):
+            sys.exit("merge-ask: line changed, check inbox")
+        return line
+
+    pairs = [("pr", a.pr), ("thread", a.thread or "none")]
+    if a.fallback:
+        pairs.append(("fallback", a.fallback))
+    pairs += [("state", "open"), ("after", after), ("asked", w.iso_min(w.now_utc())),
+              ("readiness", "not ready yet" if a.auto else "ready")]
+    line = w.fmt("   ", pairs)
+    w.inbox_append(a.inbox_heading, [line])
+    return line
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="merge-ask", description=__doc__.split("\n")[0])
     ap.add_argument("pr")
+    ap.add_argument("--auto", action="store_true", help="create a watched placeholder only if absent")
     ap.add_argument("--after", required=True)
-    ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "none")
+    ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or None)
     ap.add_argument("--fallback")
     ap.add_argument("--inbox-heading", default="Merge asks")
     a = ap.parse_args(argv)
     w = load_watch()
-    if not w.PR_URL.match(a.pr):
+    if not w.PR_URL.fullmatch(a.pr):
         sys.exit("merge-ask: pr must be a full URL like https://github.com/<owner>/<repo>/pull/<n>")
     for name, v in (("thread", a.thread), ("fallback", a.fallback)):
         if v is not None and (not v or v.startswith("-") or re.search(r"\s|\"", v)):
@@ -45,14 +89,12 @@ def main(argv=None):
     after = " ".join(a.after.split())
     if not after:
         sys.exit("merge-ask: --after must say what to do after the merge")
-    pairs = [("pr", a.pr), ("thread", a.thread)]
-    if a.fallback:
-        pairs.append(("fallback", a.fallback))
-    pairs += [("state", "open"), ("after", after),
-              ("asked", w.iso_min(datetime.datetime.now(datetime.timezone.utc)))]
-    line = w.fmt("   ", pairs)
-    w.inbox_append(a.inbox_heading, [line])
-    print(line)
+    inbox = Path(w.inbox_dir())
+    inbox.mkdir(parents=True, exist_ok=True)
+    # Serialize scan + write across day boundaries, independently of slow gh/T3 calls.
+    with (inbox / ".merge-ask.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        print(record(w, inbox, a, after))
 
 
 if __name__ == "__main__":

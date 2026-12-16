@@ -82,6 +82,7 @@ that line as direct work). Put these lines in it:
 - For pending checks/reviews return the PR URL, exact head, pending checks, evidence paths and next action
   to the top-level T3 thread and exit. Delegated workers never watch or poll. Outside T3 use the host's
   prescribed background wait. Preserve the exit code and report only new failures on resume.
+- A MERGE-ASK exists from PR creation (auto hook) for client-facing PRs. PMs refine it, never skip it.
 - A merge that needs the person: write the ask with `~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <director thread id>`
   (the director's `$T3CODE_THREAD_ID`, which you put in this brief; the PM's own thread is recorded by default),
   then finish; do not wait or poll. The same line goes in every worker brief.
