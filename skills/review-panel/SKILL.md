@@ -9,6 +9,11 @@ Spec = the linked issue's acceptance criteria (`gh pr view --json body,closingIs
 no criteria: ask for them before reviewing.
 
 Before dispatch, verify base and current head, run cheap targeted checks and fix known failures.
+Use `~/.claude/agent-framework/tools/review-packet BASE_SHA HEAD_SHA` with full commit IDs
+when available. Inspect omitted paths before classifying. A nonzero status needs investigation.
+One owner provides full-suite evidence per clean final SHA and environment (command, exit, count,
+location). Reviewers independently run targeted tests. Rerun the full suite where policy, risk,
+coverage gaps, changed inputs or uncertain evidence require it. Preserve all required CI.
 Share one concise packet with criteria, changed paths, head, check results and evidence paths. Each
 reviewer independently inspects source without seeing peer conclusions. Reuse an in-flight review
 only for the same repository, base, head, criteria, policy, scope and reviewer slot. Gather all required

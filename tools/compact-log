@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Read test/build output from stdin. Never run commands or persist input."""
+from collections import deque
+import re
+import sys
+
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+# Common summaries put zero counts either before or after their labels.
+# Remove those pairs for matching only. Keep other failures on the same line.
+LABEL = r"(?:fail(?:ed|ure|ures)?|errors?)"
+ZERO = re.compile(rf"\b(?:0+\s+{LABEL}|{LABEL}\s*[:=]\s*0+)\b", re.I)
+FAILURE = re.compile(rf"\b(?:{LABEL}|fatal|panic|traceback|\w+(?:Error|Exception))\b"
+                     r"|^not ok\b|[✗✖×]", re.I)
+
+
+def lines(stream):
+    while True:
+        raw = stream.readline(16384)
+        if not raw:
+            break
+        # Drain an oversized line in fixed chunks, keeping both ends.
+        first, tail = raw[:1024], raw[-1024:]
+        oversized = False
+        while len(raw) == 16384 and not raw.endswith(b"\n"):
+            part = stream.readline(16384)
+            if not part:
+                break
+            oversized = True
+            tail = (tail + part)[-1024:]
+            raw = part
+        sample = first + b"..." + tail if oversized else raw
+        line = ANSI.sub("", sample.decode("utf8", "replace").rstrip("\r\n")).expandtabs(2)
+        clean = "".join(c for c in line if c.isprintable())
+        data = clean.encode()
+        if oversized or len(data) > 300:
+            clean = data[:184].decode("utf8", "ignore") + " [clipped] " + data[-96:].decode("utf8", "ignore")
+        yield clean
+
+
+def main():
+    tail = deque(maxlen=10)
+    kept = {}
+    diagnostic = None
+    for i, line in enumerate(lines(sys.stdin.buffer)):
+        if diagnostic is None and FAILURE.search(ZERO.sub(" ", line)):
+            diagnostic = i
+            kept.update(list(tail)[-2:])
+        if i < 2 or (diagnostic is not None and i < diagnostic + 8):
+            kept[i] = line
+        tail.append((i, line))
+    kept.update(tail)
+    previous = -1
+    for i, line in sorted(kept.items()):
+        if i > previous + 1:
+            print(f"[{i - previous - 1} lines omitted]")
+        print(line)
+        previous = i
+
+
+if __name__ == "__main__":
+    main()

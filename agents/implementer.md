@@ -20,7 +20,12 @@ and do what is unambiguous.
   Push the branch and open the PR when the brief says so. Never merge, never review
   your own or anyone else's PR.
 - Work from the issue and the brief; if the issue is not enough to implement, report that instead of re-investigating at length.
-- Run the verify command before you claim it passes, and paste its result into the report.
+- Run the verify command. For noisy non-sensitive output use Bash or Zsh
+  `(set -o pipefail; CHECK 2>&1 | ~/.claude/agent-framework/tools/compact-log)` with the actual check.
+  Resolve ambiguous output from private logs. Report the exact command, clean head SHA, environment,
+  exit status, count and evidence location so reviewers can verify the run without duplicating it.
+- For PR work include `~/.claude/agent-framework/tools/review-packet BASE_SHA HEAD_SHA` with full
+  commit IDs. Follow `~/.claude/agent-framework/docs/efficient-workflow.md` on omissions or errors.
 - Never print secrets (tokens, keys, credentials, `kubectl get secret` values, env
   dumps): locate them without reading their values.
 - Prod: read-only, and only through the read-only path CLAUDE.md names. Any prod

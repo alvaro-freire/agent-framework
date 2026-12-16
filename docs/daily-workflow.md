@@ -3,6 +3,8 @@
 How the pieces fit in a working day. The bottleneck is rarely how many agents
 run; it is how the pings are routed. The person should talk to one session.
 
+Use [the compact workflow](efficient-workflow.md) for log summaries, PR context and shared test evidence.
+
 ## Topology
 
 For a bounded change, start in the target repository with one owner, one verify
@@ -13,7 +15,7 @@ cross-repository coordination. Once in director mode the PM-only rule applies.
 | Role | Lifetime | Model tier | Does |
 |---|---|---|---|
 | Director | one day | top | Reads PM status lines and the inbox. Owns the person's inbox. Its only children are PMs (via `delegate_task`); it never starts workers, merges, runs gh writes, git commit/push, kubectl or curl, and never reads diffs or writes code. |
-| PM (one per workstream) | until its workstream is done; compacts itself when needed | top | Brief starts "Act as the PM". Decomposes the work, writes briefs, dispatches workers (scouts for independent discovery, investigator then fresh implementer, `review-panel` reviewers), synthesises reviews, merges when the tiers allow, runs CI and cleanup. |
+| PM (one per workstream) | until its workstream is done; compacts itself when needed | top | Brief starts "Act as the PM". Decomposes the work, writes briefs, dispatches workers (scouts for independent discovery, one implementer for clear work, investigator for ambiguity, `review-panel` reviewers), synthesises reviews, merges when the tiers allow, runs CI and cleanup. |
 | Worker | one unit of work | chosen by the PM per unit: top for ill-defined work, normal for well-defined work, small for search | One issue, one branch, one worktree, one report file. |
 | Reviewer | one PR at one head SHA | see `review-panel` | Returns the JSON verdict. Read-only. |
 

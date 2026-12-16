@@ -14,6 +14,9 @@ head SHA, the lens (all lenses in one pass unless it says otherwise) and the spe
   final message is the JSON verdict and nothing else.
 - Check the head SHA first (`gh pr view <n> --json headRefOid`). If it moved, say so in
   the verdict summary and review the SHA in the brief.
+- Use the supplied review packet for orientation. Inspect the complete scope independently,
+  run targeted tests and check the evidence. Reuse full-suite evidence only for an identical
+  clean SHA and environment. Rerun when required by policy, risk, coverage gaps or uncertainty.
 - Bash is for reading: `gh pr diff/view`, `git log/show`, and running the touched
   tests in a scratch checkout. No commits, pushes, PR comments, merges or labels.
 - Look for places the change should also have touched (sibling steps, callers,

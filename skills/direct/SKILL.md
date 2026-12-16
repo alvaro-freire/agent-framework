@@ -58,9 +58,9 @@ that line as direct work). Put these lines in it:
 - Pick worker models by the work, not by price: well-defined, mechanical work on the normal tier; ill-defined
   work, design or hard debugging on the top tier, or a worker that spawns researchers first. Keep every chunk
   under about 200k tokens.
-- Investigation and implementation are two different agents. The investigator writes the issue (problem,
-  evidence, done-when) and stops. A new agent with fresh context implements from the issue alone; never ask the
-  investigator to "now fix it". If the implementer can't work from the issue alone, fix the issue first.
+- For a clear issue with acceptance criteria and a verify command, start one scoped implementer directly.
+  For ambiguous problems a separate investigator first records evidence and done-when in the issue.
+  Use `~/.claude/agent-framework/docs/efficient-workflow.md` for compact logs and shared test evidence.
 - Review each PR separately with the `review-panel` skill. Classify each PR SMALL or RISKY and record the rule that
   fired in one line (for example `RISKY: (b) hooks/`): one reviewer on SMALL, two on RISKY. Reviewer 1 (or the single reviewer) is never
   the author's vendor; the adversarial reviewer 2 may be, with a fresh context. Docs, skill text and schemas with no runtime enforcement are SMALL. Routing is in `review-panel` and `docs/model-routing.md`. A new

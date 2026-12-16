@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Summarize committed changes without exposing their contents."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+DIFF = ["diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none"]
+
+
+def git(*args, check_diff=False):
+    p = subprocess.run(["git", "--no-pager", "--no-replace-objects", *args],
+                       stdout=subprocess.DEVNULL if check_diff else subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
+    if check_diff and p.returncode in (0, 2):
+        return p.returncode == 0
+    if p.returncode:
+        raise ValueError
+    return p.stdout
+
+
+def commit(sha):
+    if not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", sha):
+        raise ValueError
+    if git("cat-file", "-t", sha).strip() != b"commit":
+        raise ValueError
+    resolved = git("rev-parse", "--verify", sha + "^{commit}").decode().strip()
+    if resolved != sha.lower():
+        raise ValueError
+    return resolved
+
+
+def changes(start, head):
+    data = git(*DIFF, "--numstat", "-z", "--find-renames", start, head, "--")
+    fields = iter(data.decode("utf8", "surrogateescape").split("\0"))
+    files = binary = added = deleted = used = 0
+    paths = []
+    for row in fields:
+        if not row:
+            break
+        plus, minus, path = row.split("\t", 2)
+        if not path:
+            path = [next(fields), next(fields)]
+        files += 1
+        if plus == "-":
+            binary += 1
+        else:
+            added += int(plus)
+            deleted += int(minus)
+        size = len(json.dumps(path)) + 2
+        if used + size <= 3200 and len(paths) < 40:
+            paths.append(path)
+            used += size
+    return dict(files=files, binary=binary, added=added, deleted=deleted,
+                paths=paths, omitted=files - len(paths))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("base")
+    parser.add_argument("head")
+    parser.add_argument("--previous")
+    args = parser.parse_args()
+    base, head = commit(args.base), commit(args.head)
+    common = commit(git("merge-base", "--all", base, head).decode().strip())
+    clean = git(*DIFF, "--check", common, head, "--", check_diff=True)
+    packet = dict(base=base, head=head, merge_base=common, check_ok=clean,
+                  change=changes(common, head))
+    if args.previous is not None:
+        packet["previous"] = commit(args.previous)
+        packet["delta"] = changes(packet["previous"], head)
+    print(json.dumps(packet, separators=(",", ":")))
+    return 0 if clean else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, StopIteration, OSError):
+        sys.exit(2)
