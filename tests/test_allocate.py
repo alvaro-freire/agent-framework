@@ -57,7 +57,7 @@ class Allocate(unittest.TestCase):
                 self.assertEqual((response["tier"], response["alias"]), ("top", "architect"))
             self.assertEqual(response["target"]["options"], {"effort":"medium"})
             self.cli("release", response["lease"])
-        self.assertEqual(self.shadow()["coverage"], [])
+        self.assertCountEqual([c["role"] for c in self.shadow()["coverage"]], ["pm","director","implement"])
 
     def test_coverage_counts_and_redaction(self):
         self.cli("private-role", "private", "--risk", "small")
@@ -79,7 +79,7 @@ class Allocate(unittest.TestCase):
                               ["requested", "unsampled", "skip:unambiguous"])
         self.assertCountEqual([(r["role"],r["action"],r["reason"],r["count"]) for r in report["allocations"]],
             [("unknown","manual","unsupported-role",1), ("pm","manual","missing-risk",1),
-             ("pm","manual","check-config-or-state",1), ("extract","queue","",1),
+             ("pm","manual","invalid-arguments",1), ("extract","queue","",1),
              ("implement","spawn","candidate",3), ("release","released","",3),
              ("release","release-failed","",3)])
         data = self.pool.with_name("decisions.sqlite3").read_bytes()
@@ -88,8 +88,44 @@ class Allocate(unittest.TestCase):
 
     def test_observation_failure_cannot_change_release(self):
         self.pool.with_name("decisions.sqlite3").mkdir()
-        lease = self.cli("implement", "job", "--risk", "small")["lease"]
+        spawn = self.cli("implement", "job", "--risk", "small")
+        self.assertRegex(spawn["request_id"], "^[a-f0-9]{32}$")
+        lease = spawn["lease"]
         self.assertTrue(self.cli("release", lease)["released"])
+
+    def test_raw_catalog_diagnostics_are_private(self):
+        raw = [{"providerInstanceId":"private", "driverKind":"private", "models":[{"id":"private"}]}]
+        for data, reason in [
+                (json.dumps({"providers":raw}), "raw-provider-catalog"),
+                (json.dumps(raw), "raw-provider-catalog"),
+                (" ", "empty-catalog"), ("private", "invalid-catalog-json"),
+                ('{"private":{"top":["private"]}}', "invalid-tier-map"),
+                ('{"private":{"unknown":"private"}}', "invalid-tier-map")]:
+            result = subprocess.run([sys.executable, "-IB", TOOL, "design", "private",
+                                     "--risk", "small", "--catalog"], text=True,
+                                    input=data, capture_output=True, env=self.env, check=True)
+            self.assertNotIn("private", result.stdout + result.stderr)
+            row = json.loads(result.stdout)
+            self.assertEqual((row["action"], row["reason"]), ("manual", reason))
+            self.assertIn('{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}', row["hint"])
+        self.assertNotIn("private", json.dumps(self.shadow()))
+        self.assertFalse(self.state.exists())
+
+    def test_risky_review_and_pinned_pm(self):
+        for role, risk, flags in [
+                ("review", "risky", ["--slot","primary","--author","codex","--fresh","--head","b"*40]),
+                ("pm", "small", ["--instance","codex_private"])]:
+            row = self.cli(role, role, "--risk", risk, *flags)
+            self.assertNotIn("request_id", self.cli(role, role, "--risk", risk, *flags))
+            self.cli("release", row["lease"])
+            sample = dict(request_id=row["request_id"], role=role, risk=risk, scope="single",
+                          complexity="routine", parent=dict(tier="top", effort="medium"))
+            for override in [dict(role="design"), dict(risk="small" if risk=="risky" else "risky")]:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.shadow("request", **dict(sample, **override))
+            self.shadow("request", **sample)
+            self.shadow("outcome", request_id=row["request_id"], result="rework")
+        self.assertEqual(self.shadow()["by_source"]["parent"]["agree"]["rework"], 2)
 
     def test_live_catalog(self):
         def choose(data):
@@ -185,10 +221,10 @@ class Allocate(unittest.TestCase):
               "--available", "codex_private"], "queue")]:
             self.assertEqual(self.cli(*args)["action"], action)
         self.pool.chmod(0o644)
-        self.assertEqual(self.cli("extract", "a", "--risk", "small")["action"], "manual")
+        self.assertEqual(self.cli("extract", "a", "--risk", "small")["reason"], "pool-unavailable")
         self.pool.chmod(0o600)
         self.source.unlink()
-        self.assertEqual(self.cli("extract", "a", "--risk", "small")["action"], "manual")
+        self.assertEqual(self.cli("extract", "a", "--risk", "small")["reason"], "t3-state-unavailable")
         self.assertFalse(self.source.exists())
 
     def test_bad_pool_and_bounded_concurrency(self):

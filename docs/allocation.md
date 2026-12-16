@@ -27,7 +27,11 @@ slots. Disable by moving the pool file aside. The original host rules and
 
 For a configured pool and managed T3 choice use
 `~/.claude/agent-framework/tools/dispatch/allocate ROLE KEY --risk small --catalog`
-with verified live JSON on stdin. Classify risk first. Substitute `--risk risky`
+with a verified tier map on stdin
+`{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`.
+Substitute actual eligible IDs and omit unavailable tiers. Never pipe the
+raw provider list, a capabilities response or a models array. The allocator
+does not infer tiers or effort support from names. Classify risk first. Substitute `--risk risky`
 when required, even when that means manual handling. Missing risk blocks the
 launch. Use `pm` for a PM and `director` only when an authorized host starts
 a director. Directors launch only PMs. If a guard or budget prevents preflight,
@@ -49,8 +53,17 @@ save the blocker and wake condition. Never bypass it by launching directly.
    direction before switching providers or instances. If the original
    instance is unknown, stop automatic routing and reconcile the handoff.
    The following examples reserve real slots. Substitute verified IDs.
+   A minimal catalog can contain only the required tier.
+
+| Role | Example stdin |
+| --- | --- |
+| extract | `{"INSTANCE_ID":{"small":"LIVE_ID"}}` |
+| implement (also implementer) | `{"INSTANCE_ID":{"normal":"LIVE_ID"}}` |
+| design, debug, pm, director, review | `{"INSTANCE_ID":{"top":"LIVE_ID"}}` |
 
 ```sh
+# LIVE_CATALOG is a file of verified tiers, e.g.
+# {"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}
 a="$HOME/.claude/agent-framework/tools/dispatch/allocate"
 "$a" pm repo42-plan-v1 --risk small --catalog < "$LIVE_CATALOG"
 "$a" implement repo42-unit7-v1 --risk small --catalog < "$LIVE_CATALOG"
@@ -109,36 +122,62 @@ headroom remains unknown. Blocked instances stay excluded until a confirmed
 `available` signal. The private shadow database holds temporary hashed lease,
 model, instance and work IDs, vendor and expiry. Expired records clear on allocation.
 
+## Troubleshooting preflight
+
+A `manual` response blocks launch. Fix the cause before trying again.
+`raw-provider-catalog` and `invalid-tier-map` require rebuilding the verified
+map above. For `empty-catalog` or `invalid-catalog-json`, check stdin,
+file contents and duplicate keys. Use `{}` only for confirmed lack of eligible
+choices. For `invalid-arguments` or `duplicate-flag`, check `allocate --help`.
+Check pool file access and schema for `pool-unavailable` or `invalid-pool`,
+private local database access for `dispatch-state-unavailable`, and the T3
+snapshot for `t3-state-unavailable` or `missing-active-instance`. Never delete
+leases, weaken permissions or guess missing values to proceed.
+
 ## Optional shadow sample after handoff
 
-For a new **small-risk implement or extract** launch where the right tier or
-effort is ambiguous, note your own proposal before preflight. If the operator
-has installed an executable `~/.claude/dispatch/clef-shadow`, after successful
-`spawn`, actual handoff and lease release, send it one JSON line as below.
-Only sample launches using the normal role tier and medium effort. Skip pins,
-retries, reviews, joins and sensitive work. Replace example7 throughout with
-the allocator's random `request_id`. Never send the lease. Only unpinned
-implement/extract spawns with working local tracking receive this ID.
+The executable private `~/.claude/dispatch/clef-shadow` opts into paid
+[advisory comparisons](dispatch.md#compare-decisions) within existing limits.
+Keep code pins reviewed and current. Before preflight note your own proposed
+tier and effort. For **every non-sensitive managed launch** including routine
+tasks, pins, retries with a new launch, PMs, directors and each review slot,
+after confirmed handoff and lease release send the wrapper one JSON line.
+Use the random `request_id` from that spawn, canonical role (`implement` for
+`implementer`) and exact classified risk. Keep the ID with the private handoff
+until completion. Include the optional child thread ID locally when known.
+The local tool hashes it and excludes it from both predictions. Never pass
+leases, briefs, account names, provider IDs, model IDs or credentials.
 
 ```sh
 s="$HOME/.claude/dispatch/clef-shadow"
-echo '{"request_id":"example7","role":"implement","risk":"small","scope":"single","complexity":"moderate","parent":{"tier":"normal","effort":"low"}}' | "$s"
-# At final disposition, using the same ID
+# Replace example7 and CHILD_THREAD throughout. Omit child_thread_id if unknown.
+echo '{"request_id":"example7","child_thread_id":"CHILD_THREAD","role":"review","risk":"risky","scope":"single","complexity":"moderate","parent":{"tier":"top","effort":"medium"}}' | "$s"
+# At final disposition record the actual result even if a prediction failed.
 echo '{"request_id":"example7","result":"first_pass","tokens":8200}' | "$s" outcome
 ```
 
-The optional private wrapper runs [shadow request and predict](dispatch.md#compare-decisions)
-and forwards outcomes. Its presence enables paid sampling under the limits
-below in that guide. Never use its output to change a target, authorize work,
-retry, alter effort or revise a verdict. Skip on failure and continue the
-normal workflow. For an unsampled candidate with a known reason, record it
-locally once. Use only `unambiguous`, `sensitive`, `retry`, `pinned`,
-`unavailable` (including missing wrapper) or `abandoned` (handoff failed).
-A recorded request and a skip are mutually exclusive.
+Record first_pass, rework or failed as defined in the guide, omitting
+unknown token totals. A reviewer's completion is independent of the PR
+verdict. Never use a prediction to change a target, authorize work, retry,
+alter effort or revise a verdict. Do not sample joins, queues or inline work.
+
+Risky non-review allocations stay manual. A manual result **never** permits
+a launch. For an independently authorized, already handed-off external task
+without an allocator ID, generate a fresh random ID locally
+(`python3 -c 'import secrets; print(secrets.token_hex(16))'`) and use the same
+shadow protocol with the real role and risk. For a local-only comparison
+send the JSON to `tools/dispatch/shadow request` and later `shadow outcome`.
+Neither command launches work, reserves a seat or contacts a provider.
+
+Skip sensitive launches and failed handoffs. If the wrapper is unavailable
+or fails, continue normal work without retrying paid attempts. For a known
+unsampled spawn record one local skip using `sensitive`, `abandoned` or
+`unavailable`. Requests and skips are mutually exclusive. If a request was
+recorded before a wrapper failure, still record the actual outcome locally.
 
 ```sh
 d="$HOME/.claude/agent-framework/tools/dispatch/shadow"
-echo '{"request_id":"example7","reason":"unambiguous"}' | "$d" skip
+echo '{"request_id":"example8","reason":"unavailable"}' | "$d" skip
 "$d" report
 ```
 

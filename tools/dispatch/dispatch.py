@@ -26,10 +26,16 @@ def private_path(filename):
 
 def coverage_schema(db):
     db.executescript("""
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS allocations(
             day TEXT, role TEXT, action TEXT, reason TEXT, n INTEGER, PRIMARY KEY(day,role,action,reason));
-        CREATE TABLE IF NOT EXISTS candidates(id TEXT PRIMARY KEY, day TEXT, role TEXT, skip TEXT);
+        CREATE TABLE IF NOT EXISTS candidates(
+            id TEXT PRIMARY KEY, day TEXT, role TEXT, skip TEXT, risk TEXT NOT NULL DEFAULT 'small');
     """)
+    with db:
+        # Legacy candidates were exclusively small-risk implement/extract.
+        if "risk" not in {row[1] for row in db.execute("PRAGMA table_info(candidates)")}:
+            db.execute("ALTER TABLE candidates ADD COLUMN risk TEXT NOT NULL DEFAULT 'small'")
 
 
 def open_db():

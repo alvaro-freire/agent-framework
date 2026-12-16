@@ -32,9 +32,14 @@ Which provider and model fits which work: `~/.claude/agent-framework/docs/model-
 For managed T3 choices with a configured pool, follow
 `~/.claude/agent-framework/docs/allocation.md` before each PM launch. Run
 `~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog`
-with the eligible live catalog on stdin. Classify risk first, using `--risk risky`
+with a verified tier map on stdin
+`{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`.
+Omit unavailable tiers. Never pass raw providers. Classify risk first, using `--risk risky`
 when applicable. Respect pins and guard budgets. Only `spawn` permits launch.
 Never bypass `manual` or `queue`. Release on handoff, abandonment or failure.
+Follow allocation.md for each non-sensitive handoff with the opt-in
+`clef-shadow` wrapper, including pins and PMs. Keep each request ID for
+the actual outcome at completion. Record local skips as directed.
 Local concurrency only: run `~/.claude/bin/claude-inflight` before starting a Claude PM; stagger PM starts.
 Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
 Effort: every Claude agent runs at medium. High only for hard debugging, security review or design, and the
@@ -64,11 +69,13 @@ that line as direct work). Put these lines in it:
 - Apply `~/.claude/agent-framework/docs/allocation.md` before managed T3 child launches
   with a configured pool and a host choice. Run
   `~/.claude/agent-framework/tools/dispatch/allocate ROLE KEY --risk small --catalog`
-  with the eligible live catalog on stdin. Use implement, extract, design, debug
+  with a verified tier map on stdin
+  `{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`.
+  Omit unavailable tiers. Never pass raw providers. Use implement, extract, design, debug
   or review as appropriate. For risky work use `--risk risky`. Follow review slot
   and pin requirements. Only `spawn` permits launch. Never bypass `manual` or
-  `queue`. Release on handoff, abandonment or failure. Follow the optional
-  shadow sample and local skip protocol for candidate IDs.
+  `queue`. Release on handoff, abandonment or failure. Follow the same opt-in
+  sampling, skip and outcome protocol for every child, including reviews.
 - Pick worker models by the work, not by price: well-defined, mechanical work on the normal tier; ill-defined
   work, design or hard debugging on the top tier, or a worker that spawns researchers first. Keep every chunk
   under about 200k tokens.

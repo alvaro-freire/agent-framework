@@ -21,6 +21,9 @@ verdicts before batching related fixes. A changed head invalidates every earlier
 
 When the host offers a managed T3 choice and a pool is configured, follow
 `~/.claude/agent-framework/docs/allocation.md` per required reviewer slot.
+Use a verified tier map on stdin, e.g. `{"INSTANCE_ID":{"top":"LIVE_ID"}}`.
+After handoff and release, follow the opt-in `clef-shadow` protocol per
+non-sensitive slot and record each actual outcome at completion.
 Require a fresh context and pin the head. Never turn a blocked slot into a pass.
 
 ## Depth

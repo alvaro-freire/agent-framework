@@ -77,6 +77,22 @@ class Shadow(unittest.TestCase):
         for value in ("sensitive", "private", "secret", "a"*32):
             self.assertNotIn(value, data)
 
+    def test_child_link_is_private_and_immutable(self):
+        for _ in range(2):
+            self.assertEqual(self.call("request", "launch", child_thread_id="private-child", **SAMPLE), self.request)
+        link = self.db.execute("SELECT * FROM child_links").fetchone()
+        digest = shadow["dispatch"]._id
+        self.assertEqual(link, (digest("launch"), digest("private-child")))
+        for other in ("changed", "", None):
+            with self.assertRaises(ValueError):
+                self.call("request", "launch", child_thread_id=other, **SAMPLE)
+        self.response.read.return_value = json.dumps(self.body).encode()
+        self.call("predict", "launch", source="jev")
+        self.assertEqual(json.loads(self.web.return_value.request.call_args.args[2]),
+                         dict(self.request, model="private"))
+        self.call("outcome", "launch", result="first_pass")
+        self.assertNotIn("private-child", str(list(self.db.iterdump())))
+
     def test_spend_denied(self):
         self.check.side_effect = subprocess.CalledProcessError(1, "check")
         with self.assertRaises(subprocess.CalledProcessError):
@@ -94,12 +110,14 @@ class Shadow(unittest.TestCase):
             DROP TABLE failures;
             DROP TABLE allocations;
             DROP TABLE candidates;
+            CREATE TABLE candidates(id TEXT PRIMARY KEY, day TEXT, role TEXT, skip TEXT);
         """)
-        self.assertEqual(self.call("report")["by_source"]["parent"]["agree"]["samples"], 1)
         self.db.execute("INSERT INTO candidates VALUES(?,date('now'),'implement',NULL)",
                         (shadow["dispatch"]._id("child"),))
         self.db.commit()
-        for args in (dict(SAMPLE, synthetic=True), dict(SAMPLE, role="extract")):
+        self.assertEqual(self.call("report")["by_source"]["parent"]["agree"]["samples"], 1)
+        self.assertEqual(self.db.execute("SELECT risk FROM candidates").fetchone(), ("small",))
+        for args in (dict(SAMPLE, synthetic=True), dict(SAMPLE, role="extract"), dict(SAMPLE, risk="risky")):
             with self.assertRaises(ValueError):
                 self.call("request", "child", **args)
         with self.assertRaises(ValueError):
@@ -109,9 +127,15 @@ class Shadow(unittest.TestCase):
             self.call("skip", "child", reason="sensitive")
         with self.assertRaises(ValueError):
             self.call("request", "child", **SAMPLE)
-        for role in ("director", "pm"):
-            with self.assertRaises(ValueError):
-                self.call("request", "new", **dict(SAMPLE, role=role))
+
+    def test_external_handoff_is_advisory_only(self):
+        for role in ("director", "pm", "design", "debug", "implement", "extract", "review"):
+            result = self.call("request", role, **dict(SAMPLE, role=role, risk="risky"))
+            self.assertEqual(set(result), {"state", "questions"})
+            self.assertEqual(result["state"]["role"], role)
+        self.assertEqual(self.call("report")["allocations"], [])
+        self.check.assert_not_called()
+        self.web.assert_not_called()
 
     def test_opt_in_and_budget(self):
         os.environ["SHADOW_LIVE"] = "0"

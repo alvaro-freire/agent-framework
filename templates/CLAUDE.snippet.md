@@ -27,8 +27,13 @@ Checks and reviews: T3 `watch_pull_request` in a top-level thread; elsewhere a b
 With a configured pool and host choice, follow
 `~/.claude/agent-framework/docs/allocation.md` before each child. Run
 `~/.claude/agent-framework/tools/dispatch/allocate ROLE KEY --risk small --catalog`
-with the eligible live catalog on stdin. Use `--risk risky` for risky work.
+with a verified tier map on stdin
+`{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`.
+Omit unavailable tiers. Never pass raw providers. Use `--risk risky` for risky work.
 Use director only for an authorized director launch. Directors launch only pm.
 PMs use implement, extract, design, debug or review. Keep host and user pins
 and review constraints. Only `spawn` permits launch. Never bypass `manual` or
 `queue`. Release on handoff, abandonment or failure.
+Follow allocation.md for each non-sensitive handoff with the opt-in
+`clef-shadow` wrapper, including pins and PMs. Keep each request ID for
+the actual outcome at completion. Record local skips as directed.
