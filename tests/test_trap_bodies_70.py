@@ -896,7 +896,8 @@ class RoundB(tg.R3Base):
 
         mods = {m: importlib.import_module(m) for m, _n in IO_NAMES}
         patches = [mock.patch.object(mods[m], n, trip(m + "." + n, getattr(mods[m], n))) for m, n in IO_NAMES]
-        patches.append(mock.patch.object(pg.shellparse, "trap_findings", during(pg.shellparse.trap_findings)))
+        if hasattr(pg.shellparse, "trap_findings"):  # (absent on the round-4 code: mutation run)
+            patches.append(mock.patch.object(pg.shellparse, "trap_findings", during(pg.shellparse.trap_findings)))
         verdicts = {}
         for p in patches:
             p.start()
