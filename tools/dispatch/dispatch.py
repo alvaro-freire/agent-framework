@@ -1,0 +1,187 @@
+"""Local shadow routing. No network, spawn, credential lookup or guard decisions."""
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import time
+
+VERSION = 1
+ROLES = {"unknown": None, "status": None, "extract": "fast", "implement": "default",
+         "design": "architect", "debug": "reasoning", "review": "code-review"}
+VENDORS = ("unknown", "claude", "codex", "cursor", "other")
+EFFORT = ("unknown", "low", "medium", "high", "xhigh", "max")
+
+
+def open_db():
+    root = Path.home() / ".claude" / "dispatch"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root / "shadow.sqlite3"
+    if root.is_symlink() or path.is_symlink() or root.stat().st_mode & 0o077:
+        raise ValueError("private dispatch directory required")
+    db = sqlite3.connect(path, timeout=0.25)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS routes(
+            id TEXT PRIMARY KEY, ts INTEGER, parent TEXT, surface TEXT, role TEXT,
+            instance TEXT, effort TEXT, vendor TEXT, risk INTEGER, response TEXT);
+        CREATE TABLE IF NOT EXISTS limits(
+            instance TEXT PRIMARY KEY, ts INTEGER, state TEXT, until_ts INTEGER);
+        CREATE TABLE IF NOT EXISTS outcomes(
+            id TEXT, ts INTEGER, result TEXT, fresh INTEGER, elapsed INTEGER,
+            PRIMARY KEY(id, result));
+    """)
+    return db
+
+
+def _id(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("missing identifier")
+    return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+def _enum(value, allowed):
+    if value not in allowed:
+        raise ValueError("invalid enumeration")
+    return value
+
+
+def _number(value):
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError("nonnegative integer expected")
+    return value
+
+
+def _now(now):
+    return int(time.time() if now is None else now)
+
+
+def capacity(db, req, now=None):
+    """Only explicit provider signals update a specific instance. Ignore older events."""
+    state = _enum(req["state"], ("throttled", "exhausted", "available"))
+    now = _now(now)
+    until = _number(req.get("until"))
+    if state == "throttled" and until is None:
+        until = now + 60
+    with db:
+        cursor = db.execute("""INSERT INTO limits VALUES(?,?,?,?)
+            ON CONFLICT(instance) DO UPDATE SET ts=excluded.ts, state=excluded.state,
+            until_ts=excluded.until_ts WHERE excluded.ts >= limits.ts""",
+                            (_id(req["instance"]), now, state, until))
+    return {"updated": bool(cursor.rowcount)}
+
+
+def _plan(req, role, vendor, state):
+    if role == "review":
+        author = _enum(req.get("author_vendor", "unknown"), VENDORS)
+        lens = _enum(req.get("lens", "primary"), ("primary", "adversarial"))
+        if (vendor in ("other", "unknown") or author in ("other", "unknown")
+                or req.get("fresh") is not True):
+            return "manual", None, "verify-panel"
+        if lens == "primary" and vendor == author:
+            return "manual", None, "independent-vendor-required"
+        if lens == "adversarial" and req.get("risky") is not True:
+            return "manual", None, "verify-risk"
+    elif req.get("risky") is True:
+        return "manual", None, "risk-policy"
+    elif role == "status":
+        return "tool", None, "deterministic"
+    elif req.get("duplicate") is True:
+        return "join", None, "already-pending"
+    if state in ("exhausted", "throttled", "probe-due"):
+        return "queue", None, state
+    if role == "unknown":
+        return "manual", None, "unclassified"
+    if role == "implement" and req.get("verified_failure") is True:
+        return "escalate", "reasoning", "reproduced-failure"
+    if role != "review" and req.get("warm") is True:
+        return "inline", None, "same-owner"
+    return "spawn", ROLES[role], "role"
+
+
+def decide(db, req, now=None):
+    key = _id(req["request_id"])
+    parent = _id(req["parent_id"]) if req.get("parent_id") else None
+    instance = _id(req["instance"]) if req.get("instance") else None
+    role = _enum(req.get("role", "unknown"), ROLES)
+    vendor = _enum(req.get("vendor", "unknown"), VENDORS)
+    surface = _enum(req.get("surface", "cli"), ("cli", "root", "native", "t3"))
+    effort = _enum(req.get("effort", "unknown"), EFFORT)
+    now = _now(now)
+    for flag in ("warm", "duplicate", "verified_failure", "risky", "fresh"):
+        if flag in req and type(req[flag]) is not bool:
+            raise ValueError("invalid flag")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        prior = db.execute("SELECT response FROM routes WHERE id=?", (key,)).fetchone()
+        if prior:
+            return json.loads(prior[0])
+        row = db.execute("SELECT state, until_ts FROM limits WHERE instance=? AND ts<=?", (instance, now)).fetchone()
+        state = "unknown"
+        if row:
+            state, until = row
+            if state != "available" and until is not None and now >= until:
+                state = "probe-due"
+        action, alias, reason = _plan(req, role, vendor, state)
+        source = ("attempt" if req["request_id"].startswith("attempt:") else
+                  "history" if req["request_id"].startswith(("t3:", "native:")) else "cli")
+        response = dict(shadow=True, version=VERSION, source=source, action=action, alias=alias,
+                        reason=reason, capacity=state,
+                        effort="medium" if alias else None)
+        db.execute("INSERT INTO routes VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (key, now, parent, surface, role, instance, effort, vendor,
+                    req.get("risky"), json.dumps(response)))
+    return response
+
+
+def outcome(db, req, now=None):
+    key = _id(req["request_id"])
+    result = _enum(req["result"], ("started", "accepted", "blocked", "cancelled",
+                                   "reopened", "failed"))
+    with db:
+        if not db.execute("SELECT 1 FROM routes WHERE id=?", (key,)).fetchone():
+            raise ValueError("unknown request")
+        cur = db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?,?)",
+                         (key, _now(now), result, _number(req.get("fresh_tokens")),
+                          _number(req.get("elapsed_ms"))))
+    return {"updated": bool(cur.rowcount)}
+
+
+def summary(db):
+    return {"routes": [dict(surface=s, role=r, instance=i, requested_effort=e, count=n,
+                            **json.loads(response))
+                       for s, r, i, e, response, n in db.execute("""
+        SELECT surface,role,instance,effort,response,count(*) FROM routes GROUP BY 1,2,3,4,5""")],
+            "outcomes": [dict(result=r, count=n, fresh_tokens=f, elapsed_ms=t)
+                         for r, n, f, t in db.execute("""
+        SELECT result,count(*),sum(fresh),sum(elapsed) FROM outcomes GROUP BY 1""")]}
+
+
+def observer(db, event):
+    """Claude PreToolUse measures attempts only. Ignore the brief and model entirely."""
+    tool = event["tool_name"]
+    inp = event["tool_input"]
+    if tool in ("Agent", "Task"):
+        surface = "native"
+        role = {"reviewer": "review", "implementer": "implement", "scout": "extract"}.get(
+            inp.get("subagent_type"), "unknown")
+        instance = None
+        effort = inp.get("effort")
+        vendor = "claude"
+    elif tool in ("mcp__t3-code__delegate_task", "mcp__t3_code__delegate_task",
+                  "mcp__t3_code_direct__delegate_task"):
+        surface = "t3"
+        role = {"review": "review", "implementation": "implement", "design": "design"}.get(
+            inp.get("role"), "unknown")
+        target = inp.get("target") or {}
+        instance = target.get("providerInstanceId")
+        vendor = "unknown"
+        opts = target.get("options") or {}
+        if isinstance(opts, list):
+            opts = {item.get("id"): item.get("value") for item in opts}
+        effort = opts.get("effort") or opts.get("reasoningEffort") or opts.get("reasoning_effort")
+        if isinstance(effort, dict):
+            effort = effort.get("value")
+    else:
+        return
+    decide(db, dict(request_id="attempt:" + event["session_id"] + ":" + event["tool_use_id"],
+                    parent_id=event["session_id"], surface=surface, role=role, vendor=vendor,
+                    instance=instance, effort=effort if effort in EFFORT else "unknown"))

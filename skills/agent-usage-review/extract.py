@@ -7,12 +7,14 @@ KEY METRICS block. Reads ~/.claude/projects/**/*.jsonl; prints no raw transcript
 The prompt regexes match English and Spanish phrasings; adapt them to yours.
 """
 import json, os, sys, time, glob, collections, re
+from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import filters
 
 ROOT = os.path.expanduser('~/.claude/projects')
 OUT = sys.argv[1]
-cut = time.time() - 14*86400
+end = time.time()
+cut = end - 14*86400
 
 sessions = []
 prompts_out = open(os.path.join(OUT, 'prompts.txt'), 'w')
@@ -35,8 +37,32 @@ def text_of(content):
             out.append(c.get('text', ''))
     return '\n'.join(out)
 
-files = [f for f in glob.glob(ROOT + '/**/*.jsonl', recursive=True) if os.path.getmtime(f) > cut]
-for f in files:
+def session_metadata(session, entry):
+    # These are transcript-level records. A cumulative cost snapshot is never
+    # added to period usage, which comes exclusively from timed assistant events.
+    kind = entry.get("type")
+    if kind in ("ai-title", "custom-title"):
+        title = entry.get("customTitle" if kind == "custom-title" else "aiTitle") or entry.get("title")
+        if isinstance(title, str) and title:
+            session["custom_title" if kind == "custom-title" else "title"] = title
+    elif kind == "permission-mode":
+        mode = entry.get("permissionMode")
+        if isinstance(mode, str) and mode:
+            session["mode"][mode] += 1
+    elif kind == "cost-state":
+        session["cost"] = entry
+
+
+seen_files = set()
+for f in glob.iglob(ROOT + '/**/*.jsonl', recursive=True):
+    try:
+        stat = os.stat(f)
+    except OSError:
+        continue
+    identity = (stat.st_dev, stat.st_ino)
+    if identity in seen_files:
+        continue
+    seen_files.add(identity)
     is_sub = '/subagents/' in f
     proj = re.sub(r'^-(Users|home)-[^-]+-', '', f[len(ROOT)+1:].split('/')[0])
     s = dict(file=f, proj=proj, sub=is_sub, prompts=0, interrupts=0, rejects=0, compacts=0,
@@ -45,25 +71,41 @@ for f in files:
              entrypoint=None, prompt_chars=0)
     seen_msg = set()
     file_prompts = []
+    child = None
     try:
         for line in open(f):
             try:
                 d = json.loads(line)
             except Exception:
                 continue
+            if not isinstance(d, dict):
+                continue
             t = d.get('type')
             ts = d.get('timestamp')
-            if ts:
-                s['first'] = s['first'] or ts
-                s['last'] = ts
+            if ts is None:
+                # The enclosing session still needs an in-window timestamp.
+                session_metadata(s, d)
+                continue
+            try:
+                instant = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+                if instant.tzinfo is None or instant.timestamp() >= end:
+                    continue
+            except (TypeError, ValueError, AttributeError, OverflowError, OSError):
+                continue
+            # A delegated session may start before the reporting window.
+            if t == 'user' and child is None and not d.get('isMeta') and not d.get('isCompactSummary'):
+                content = (d.get('message') or {}).get('content')
+                if isinstance(content, (str, list)):
+                    text = text_of(content)
+                    if text.strip() and not text.startswith(('<', '[Request interrupted')):
+                        child = filters.child_session(d, text)
+            if instant.timestamp() < cut:
+                continue
+            s['first'] = s['first'] or ts
+            s['last'] = ts
             if d.get('entrypoint'):
                 s['entrypoint'] = d['entrypoint']
-            if t == 'ai-title':
-                s['title'] = d.get('aiTitle') or d.get('title')
-            if t == 'permission-mode':
-                s['mode'][d.get('permissionMode')] += 1
-            if t == 'cost-state':
-                s['cost'] = d
+            session_metadata(s, d)
             if t == 'system' and d.get('subtype') == 'compact_boundary':
                 s['compacts'] += 1
             if t == 'summary':
@@ -103,7 +145,7 @@ for f in files:
                 mid = m.get('id')
                 model = m.get('model', '?')
                 u = m.get('usage') or {}
-                if mid not in seen_msg:
+                if not mid or mid not in seen_msg:
                     seen_msg.add(mid)
                     s['models'][model] += 1
                     for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'):
@@ -134,8 +176,10 @@ for f in files:
                                 bash_first[k] += 1
     except Exception as e:
         print('ERR', f, e)
-    first = file_prompts[0] if file_prompts else None
-    child = bool(first) and filters.child_session(first[1], first[2])
+    if not s["first"]:
+        continue
+    s["title"] = s.pop("custom_title", s["title"])
+    child = bool(child)
     s['child'] = child
     for ts, d, txt in file_prompts:
         rule = filters.drop_rule(d, txt, child)
@@ -205,7 +249,7 @@ for k, c in sorted(pp.items(), key=lambda x: -x[1]['cread']):
 print('\nBiggest main sessions:')
 for s in sorted(main, key=lambda s: -s['tok']['cache_read_input_tokens'])[:25]:
     dur = ''
-    print(f"  {s['proj'][:30]:30} {os.path.basename(s['file'])[:8]} {s['first'][:16] if s['first'] else ''}→{s['last'][5:16] if s['last'] else ''} prompts={s['prompts']} turns={sum(s['models'].values())} cread={fmt(s['tok']['cache_read_input_tokens'])} out={fmt(s['tok']['output_tokens'])} compacts={s['compacts']} int={s['interrupts']} rej={s['rejects']} agents={s['tools']['Agent']+s['tools']['Task']} models={dict(s['models'])} | {s['title']}")
+    print(f"  {s['proj'][:30]:30} {os.path.basename(s['file'])[:8]} {s['first'][:16] if s['first'] else ''}→{s['last'][5:16] if s['last'] else ''} prompts={s['prompts']} turns={sum(s['models'].values())} cread={fmt(s['tok']['cache_read_input_tokens'])} out={fmt(s['tok']['output_tokens'])} compacts={s['compacts']} int={s['interrupts']} rej={s['rejects']} agents={s['tools']['Agent']+s['tools']['Task']} models={dict(s['models'])}")
 json.dump([{k: (dict(v) if isinstance(v, collections.Counter) else v) for k, v in s.items()} for s in sessions], open(os.path.join(OUT, 'sessions.json'), 'w'), default=str)
 
 # ---- KEY METRICS (compare with your baseline file; see SKILL.md) ----

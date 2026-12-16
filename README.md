@@ -26,6 +26,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 
 | Path | What |
 |---|---|
+| [`tools/dispatch`](docs/dispatch.md) | Offline routing proposals, capacity signals and [T3 activity reports](docs/t3-dispatch-report.md) |
 | `skills/direct` | `/direct <goal>`: this session directs, it doesn't do |
 | `skills/resume-project` | `/resume-project <name>`: resume a long-running project as its director |
 | `skills/review-panel` | one or two read-only reviewers, JSON verdicts, one triaged list |
