@@ -63,6 +63,10 @@ try:
     import shellparse
 except Exception:  # evaluate() then denies: a missing helper must not disable the checks
     shellparse = None
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
 
 GIT = shutil.which("git") or "git"
 PROTECTED = {"main", "master", "develop"}
@@ -465,6 +469,11 @@ def emit(decision, reason):
 
 
 def main():
+    try:
+        deadline.start("guard-git")
+    except Exception:  # no helper, or it failed: deny without the slow work (#81)
+        emit("deny", "guard-git: guard deadline unavailable; command denied to fail closed. Reinstall the agent-framework hooks.")
+        return
     try:
         data = json.load(sys.stdin)
         tool = str(data.get("tool_name") or "")

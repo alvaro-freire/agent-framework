@@ -142,6 +142,10 @@ try:
     import pysafe as _pysafe
 except Exception:  # no read-only proof: python keeps the strict guard-literal check
     _pysafe = None
+try:
+    import deadline  # issue #81: deny when the guard runs out of time
+except Exception:
+    deadline = None
 
 HOME = os.path.expanduser("~")
 REAL_CLAUDE = os.path.join(HOME, ".claude")
@@ -4616,6 +4620,11 @@ def deny(reason):
 
 
 def main():
+    try:
+        deadline.start("prod-guard", OBSERVE_LOG)
+    except Exception:  # no helper, or it failed: deny without the slow work (#81)
+        deny("prod-guard: guard deadline unavailable; command denied to fail closed. Reinstall the agent-framework hooks.")
+        return
     try:
         data = json.load(sys.stdin)
     except Exception:
