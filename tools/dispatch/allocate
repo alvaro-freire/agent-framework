@@ -18,6 +18,7 @@ TIERS = {"implement": "normal", "extract": "small", "design": "top",
 VENDORS = ("claude", "codex")
 MANUAL = {"action": "manual"}
 QUEUE = {"action": "queue"}
+PIN_CONFLICT = {"action": "manual", "reason": "pin-conflict"}
 
 
 class Parser(argparse.ArgumentParser):
@@ -91,7 +92,7 @@ def allocate(db, args):
         return dict(released=bool(changed.rowcount))
     if args.role == "status":
         return {"action": "tool"}
-    if args.role not in TIERS or not args.risk or (args.retry and not args.instance):
+    if args.role not in TIERS or not args.risk:
         return MANUAL
     if (args.instance is not None and not args.instance.strip()) or any(
             not item.strip() for item in args.available or []):
@@ -108,7 +109,7 @@ def allocate(db, args):
             return MANUAL
         panel = primary if args.slot == "primary" else ("codex" if primary == "claude" else "claude")
         if vendor and vendor != panel:
-            return QUEUE
+            return PIN_CONFLICT
         vendor = panel
     elif (args.risk != "small" or args.author or args.slot or args.fresh
           or (args.warm and not args.instance)):
@@ -117,6 +118,9 @@ def allocate(db, args):
     catalog = args.catalog
     tier = TIERS[args.role]
     pool = instances()
+    if args.instance and (args.instance not in pool or
+                          (vendor and vendor != pool[args.instance][0])):
+        return PIN_CONFLICT
     load = live_load()
     now = int(time.time())
     db.execute("DELETE FROM leases WHERE expires<=?", (now,))
@@ -183,7 +187,7 @@ if __name__ == "__main__":
     parser.add_argument("--head", action=Singleton)
     parser.add_argument("--author", action=Singleton, choices=(*VENDORS, "cursor"))
     parser.add_argument("--slot", action=Singleton, choices=["primary", "adversarial"])
-    for flag in ["warm", "fresh", "retry", "catalog"]:
+    for flag in ["warm", "fresh", "catalog"]:
         parser.add_argument("--" + flag, action=Singleton, nargs=0)
     try:
         args = parser.parse_args()

@@ -106,12 +106,13 @@ class Allocate(unittest.TestCase):
         first = choose()
         self.assertEqual(first["vendor"], "codex")
         self.assertEqual(choose()["action"], "join")
-        for r in [choose("--instance", "claudeAgent_2", "--retry"),
+        for r in [choose("--instance", "claudeAgent_2"),
                   choose("--vendor", "claude"), choose("--available", "claudeAgent_2"),
                   choose(model="other")]:
             self.assertEqual(r, {"action":"manual", "reason":"existing-lease"})
         self.assertTrue(self.cli("release", first["lease"])["released"])
-        self.assertEqual(choose("--instance", "codex_private", "--retry")["action"], "spawn")
+        self.assertEqual(choose("--instance", "codex_private", "--retry")["action"], "manual")
+        self.assertEqual(choose("--instance", "codex_private")["action"], "spawn")
 
     def test_review_edges_and_missing_instance(self):
         opts = ["review", "pr", "--author", "cursor", "--fresh", "--risk", "small"]
@@ -178,6 +179,15 @@ class Allocate(unittest.TestCase):
         self.assertEqual(rev["target"]["options"], {"reasoningEffort":"medium"})
         self.assertEqual(before, self.source.read_bytes())
 
+    def test_pin_conflict_is_not_temporary_unavailability(self):
+        opts = ["implement", "job", "--risk", "small", "--vendor", "codex"]
+        for invalid in ("claudeAgent_2", "codex_unknown"):
+            self.assertEqual(self.cli(*opts, "--instance", invalid),
+                             {"action":"manual", "reason":"pin-conflict"})
+        self.assertEqual(self.cli(*opts, "--instance", "codex_private", "--available",
+                                  "claudeAgent_2")["action"], "queue")
+        self.assertEqual(self.cli(*opts, "--instance", "codex_private")["action"], "spawn")
+
     def test_explicit_capacity_and_shared_cap(self):
         opts = ["--risk", "small", "--instance", "claudeAgent_2"]
         for state in ("exhausted", "throttled", "available"):
@@ -194,7 +204,10 @@ class Allocate(unittest.TestCase):
         args = ["review", "pr", "--author", "codex", "--risk", "risky"]
         self.assertEqual(self.cli(*args)["action"], "manual")
         args += ["--fresh", "--head", "a"*40, "--slot"]
-        self.assertEqual(self.cli(*args, "primary", "--vendor", "codex")["action"], "queue")
+        conflict = {"action":"manual", "reason":"pin-conflict"}
+        self.assertEqual(self.cli(*args, "primary", "--vendor", "codex"), conflict)
+        self.assertEqual(self.cli(*args, "primary", "--instance", "codex_private"), conflict)
+        self.assertEqual(self.cli(*args, "adversarial", "--instance", "claudeAgent_2"), conflict)
         first = self.cli(*args, "primary")
         self.assertEqual(first["target"]["providerInstanceId"], "claudeAgent_2")
         self.assertEqual(self.cli(*args, "primary")["action"], "join")

@@ -39,8 +39,11 @@ run this check, keep its existing rules and let PMs preflight their workers.
 2. Run the preflight. Pass the head on revision-specific work. For a known
    failed launch confirm it is terminal, reconcile partial writes and release
    the original lease before retry. Never cancel or expire a running lease to
-   bypass a conflicting pin. For an authorized same-instance retry supply
-   `--retry --instance ORIGINAL_ID`. A switch needs explicit authorization.
+   bypass a conflicting pin. The host alone owns retry history. Once a lease
+   is released or expires the CLI cannot identify a previous attempt. On
+   retry the host must pin `--instance ORIGINAL_ID`. Obtain explicit user
+   direction before switching providers or instances. If the original
+   instance is unknown, stop automatic routing and reconcile the handoff.
    The following examples reserve real slots. Substitute verified IDs.
 
 ```sh
@@ -73,7 +76,9 @@ a="$HOME/.claude/agent-framework/tools/dispatch/allocate"
    locate the in-flight task, verify scope and follow host wait instructions.
    A conflicting pin, filter or catalog on the same live lease gives
    `manual` with `existing-lease`. Reconcile that launch before doing more work.
-   For `queue`, save a handoff and wake condition. For `manual` or an error,
+   `manual` with `pin-conflict` means a pin contradicts the panel, another
+   pin or the configured pool. Resolve that conflict without relaxing the
+   constraint. For `queue`, save a handoff and wake condition. For `manual` or an error,
    check the constraints under [routing policy](model-routing.md). No
    automatic launch on any of these results.
 
