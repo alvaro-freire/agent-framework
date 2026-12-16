@@ -29,6 +29,9 @@ hook flags that phrase and yes/no permission questions on Do-tier work.
 Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
 `limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context. Pick each PM's model yourself.
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
+For managed T3 choices with a configured pool, follow
+`~/.claude/agent-framework/docs/allocation.md` before each launch. Use design
+for PM planning. Keep PM-only topology, user pins and guard budgets.
 Local concurrency only: run `~/.claude/bin/claude-inflight` before starting a Claude PM; stagger PM starts.
 Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
 Effort: every Claude agent runs at medium. High only for hard debugging, security review or design, and the
@@ -55,6 +58,8 @@ that line as direct work). Put these lines in it:
   simple status lookup. Return the first useful diagnostic and a log path, truncating noise only. With
   `Agent` use the pinned `subagent_type` and no `model` (it overrides the pinned one); through `delegate_task`
   start the brief with "Act as the `<type>` agent in `~/.claude/agents/<type>.md`".
+- Apply `~/.claude/agent-framework/docs/allocation.md` before managed T3 child launches
+  with a configured pool and a host choice. Release reservations on handoff or failure.
 - Pick worker models by the work, not by price: well-defined, mechanical work on the normal tier; ill-defined
   work, design or hard debugging on the top tier, or a worker that spawns researchers first. Keep every chunk
   under about 200k tokens.

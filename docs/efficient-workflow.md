@@ -3,6 +3,8 @@
 - Follow host tools and repository rules first. For clear, single-repo work use one
   owner with a verify command. At the projects root delegate to one scoped worker.
   Reserve scouts for independent discovery and directors for real coordination.
+- When a subscription pool is configured and the host offers a choice, run
+  [allocation](allocation.md) before each managed launch. Respect user and host pins.
 - Read the layout, locate symbols and callers, then inspect narrow ranges. Start with
   `git diff --stat`, then relevant hunks. Expand for cross-cutting changes or uncertainty.
 - Query status directly. Where the host permits, select only needed `gh --json` fields

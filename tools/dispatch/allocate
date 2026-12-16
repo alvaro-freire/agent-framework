@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Allocate one subscription launch. Only the host can execute it."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dispatch
+
+TIERS = {"implement": "normal", "extract": "small", "design": "top",
+         "debug": "top", "review": "top"}
+VENDORS = ("claude", "codex")
+MANUAL = {"action": "manual"}
+QUEUE = {"action": "queue"}
+PIN_CONFLICT = {"action": "manual", "reason": "pin-conflict"}
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Never echo supplied values or identifiers.
+        raise ValueError
+
+
+class Singleton(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise ValueError
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def instances():
+    path = Path.home() / ".claude/dispatch/pool.json"
+    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
+        raise ValueError
+    config = json.loads(path.read_text(), object_pairs_hook=unique_object)
+    if not isinstance(config, dict) or set(config) != {"instances"} or not isinstance(config["instances"], list):
+        raise ValueError
+    pool = {}
+    for entry in config["instances"]:
+        if set(entry) != {"id", "vendor", "slots"}:
+            raise ValueError
+        name, vendor, slots = entry["id"], entry["vendor"], entry["slots"]
+        prefix = {"claude": "claudeAgent", "codex": "codex"}[vendor]
+        if (not re.fullmatch(prefix + r"(?:_[a-zA-Z0-9_-]+)?", name)
+                or name in pool or type(slots) is not int or not 1 <= slots <= 16):
+            raise ValueError
+        pool[name] = vendor, slots
+    return pool
+
+
+def live_load():
+    source = Path.home() / ".t3/userdata/statev2.sqlite"
+    db = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        # App-owned children already have run rows. Native children do not.
+        rows = db.execute("""
+            SELECT provider_instance_id FROM orchestration_v2_projection_runs
+              WHERE status IN ('running','queued')
+            UNION ALL
+            SELECT provider_instance_id FROM orchestration_v2_projection_subagents
+              WHERE status IN ('running','queued') AND origin='provider_native'""")
+        load = Counter(row[0] for row in rows)
+        if any(not isinstance(name, str) or not name.strip() for name in load):
+            raise ValueError
+        return load
+    finally:
+        db.close()
+
+
+def allocate(db, args):
+    db.execute("PRAGMA busy_timeout=2000")
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("""CREATE TABLE IF NOT EXISTS leases(
+        work TEXT PRIMARY KEY, token TEXT UNIQUE, instance TEXT, vendor TEXT, expires INTEGER, model_hash TEXT)""")
+    if "model_hash" not in {row[1] for row in db.execute("PRAGMA table_info(leases)")}:
+        db.execute("ALTER TABLE leases ADD COLUMN model_hash TEXT")
+    if args.role == "release":
+        changed = db.execute("DELETE FROM leases WHERE token=?", (dispatch._id(args.key),))
+        return dict(released=bool(changed.rowcount))
+    if args.role == "status":
+        return {"action": "tool"}
+    if args.role not in TIERS or not args.risk:
+        return MANUAL
+    if (args.instance is not None and not args.instance.strip()) or any(
+            not item.strip() for item in args.available or []):
+        return MANUAL
+    if args.head is not None and not re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", args.head):
+        return MANUAL
+    vendor = args.vendor
+    review = args.role == "review"
+    if review:
+        if not (args.author and args.head and args.slot and args.fresh) or args.warm:
+            return MANUAL
+        primary = "claude" if args.author == "codex" else "codex"
+        if args.slot == "adversarial" and args.risk != "risky":
+            return MANUAL
+        panel = primary if args.slot == "primary" else ("codex" if primary == "claude" else "claude")
+        if vendor and vendor != panel:
+            return PIN_CONFLICT
+        vendor = panel
+    elif (args.risk != "small" or args.author or args.slot or args.fresh
+          or (args.warm and not args.instance)):
+        return MANUAL
+
+    catalog = args.catalog
+    tier = TIERS[args.role]
+    pool = instances()
+    if args.instance and (args.instance not in pool or
+                          (vendor and vendor != pool[args.instance][0])):
+        return PIN_CONFLICT
+    load = live_load()
+    now = int(time.time())
+    db.execute("DELETE FROM leases WHERE expires<=?", (now,))
+    if not args.key.strip():
+        return MANUAL
+    work = dispatch._id(json.dumps([args.key, args.role, (args.head or "").lower(), args.slot]))
+    existing = db.execute("SELECT instance,model_hash FROM leases WHERE work=?", (work,)).fetchone()
+    pending = list(db.execute("SELECT instance,vendor FROM leases"))
+    reserved = Counter(instance for instance, _ in pending)
+    claude = (sum(n for name, n in load.items() if name.startswith("claudeAgent"))
+              + sum(v == "claude" for _, v in pending))
+    options = []
+    for name, (kind, slots) in pool.items():
+        if ((vendor and kind != vendor) or (args.instance and name != args.instance)
+                or (args.available and name not in args.available)):
+            continue
+        model = (catalog or {}).get(name, {}).get(tier)
+        if catalog is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}", model or ""):
+            continue
+        key = dispatch._id(name)
+        if existing:
+            if existing == (key, dispatch._id(model) if model else None):
+                return {"action": "join"}
+            continue
+        row = db.execute("SELECT state FROM limits WHERE instance=?", (key,)).fetchone()
+        if row and row[0] != "available":
+            continue  # Including probe-due, until a confirmed recovery.
+        if args.warm:
+            return {"action": "inline"}
+        count = load[name] + reserved[key]
+        if count >= slots - int(not review and slots > 1):
+            continue
+        if kind == "claude" and claude >= (6 if review else 5):
+            continue
+        prefer = "codex" if args.role == "implement" else "claude"
+        options.append((count / slots, kind != prefer, name))
+    if existing:
+        return {"action": "manual", "reason": "existing-lease"}
+    if not options:
+        return QUEUE
+    name = min(options)[2]
+    kind = pool[name][0]
+    token = secrets.token_hex(16)
+    expires = now + 120
+    fingerprint = dispatch._id(catalog[name][tier]) if catalog else None
+    db.execute("INSERT INTO leases(work,token,instance,vendor,expires,model_hash) VALUES(?,?,?,?,?,?)",
+               (work, dispatch._id(token), dispatch._id(name), kind, expires, fingerprint))
+    option = "effort" if kind == "claude" else "reasoningEffort"
+    target = dict(providerInstanceId=name, options={option: "medium"})
+    if catalog is not None:
+        target["model"] = catalog[name][tier]
+    return dict(action="spawn", lease=token, expires=expires, vendor=kind,
+                tier=tier, alias=dispatch.ROLES[args.role], target=target)
+
+
+if __name__ == "__main__":
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("role")
+    parser.add_argument("key")
+    parser.add_argument("--risk", action=Singleton, choices=["small", "risky"])
+    parser.add_argument("--vendor", action=Singleton, choices=VENDORS)
+    parser.add_argument("--instance", action=Singleton)
+    parser.add_argument("--available", action="append")
+    parser.add_argument("--head", action=Singleton)
+    parser.add_argument("--author", action=Singleton, choices=(*VENDORS, "cursor"))
+    parser.add_argument("--slot", action=Singleton, choices=["primary", "adversarial"])
+    for flag in ["warm", "fresh", "catalog"]:
+        parser.add_argument("--" + flag, action=Singleton, nargs=0)
+    try:
+        args = parser.parse_args()
+        if args.catalog:
+            args.catalog = json.load(sys.stdin, object_pairs_hook=unique_object)
+            if not isinstance(args.catalog, dict) or any(not isinstance(m, dict) for m in args.catalog.values()):
+                raise ValueError
+        with dispatch.open_db() as db:
+            result = allocate(db, args)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        result = dict(action="manual", reason="check-config-or-state")
+    print(json.dumps(result))

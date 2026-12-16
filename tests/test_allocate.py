@@ -1,0 +1,215 @@
+"""Offline allocation tests. All providers and T3 data are synthetic."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = Path(__file__).resolve().parents[1] / "tools/dispatch/allocate"
+
+
+class Allocate(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        self.env = dict(os.environ, HOME=tmp.name)
+        self.pool = home / ".claude/dispatch/pool.json"
+        self.pool.parent.mkdir(mode=0o700, parents=True)
+        self.pool.write_text(json.dumps({"instances": [
+            dict(id="codex_private", vendor="codex", slots=3),
+            dict(id="claudeAgent_2", vendor="claude", slots=3)]}))
+        self.pool.chmod(0o600)
+        self.source = home / ".t3/userdata/statev2.sqlite"
+        self.source.parent.mkdir(parents=True)
+        self.sql(self.source, """
+            CREATE TABLE orchestration_v2_projection_runs(provider_instance_id,status);
+            CREATE TABLE orchestration_v2_projection_subagents(provider_instance_id,status,origin);
+        """)
+        self.state = self.pool.with_name("shadow.sqlite3")
+
+    def sql(self, path, sql):
+        db = sqlite3.connect(path)
+        try:
+            db.executescript(sql)
+        finally:
+            db.close()
+
+    def cli(self, *args):
+        return json.loads(subprocess.check_output([sys.executable, "-IB", TOOL, *args], env=self.env))
+
+    def test_live_catalog(self):
+        def choose(data):
+            return json.loads(subprocess.check_output([sys.executable, "-IB", TOOL, "design", "a",
+                "--risk", "small", "--catalog"], input=json.dumps(data).encode(), env=self.env))
+        self.assertEqual(choose(None)["action"], "manual")
+        self.assertEqual(choose({"codex_private":{"small":"other"}})["action"], "queue")
+        route = choose({"codex_private":{"top":"live-choice"}})
+        self.assertEqual(route["target"]["model"], "live-choice")
+        self.assertNotIn(b"live-choice", self.state.read_bytes())
+
+    def test_duplicate_constraints_never_claim(self):
+        for flag, first, last in [
+            ("risk", "risky", "small"), ("instance", "claudeAgent_2", "codex_private"),
+            ("vendor", "claude", "codex"), ("head", "a"*40, "b"*40),
+            ("author", "claude", "codex"), ("slot", "primary", "adversarial")]:
+            with self.subTest(flag=flag):
+                review = flag in ("author", "slot")
+                opts = ["review" if review else "implement", flag]
+                if review:
+                    opts += ["--fresh", "--head", "a"*40]
+                    opts += ["--author", "codex"] if flag == "slot" else ["--slot", "primary"]
+                if flag != "risk":
+                    opts += ["--risk", "risky" if review else "small"]
+                result = self.cli(*opts, "--"+flag, first, "--"+flag+"="+last)
+                self.assertEqual(result["action"], "manual")
+        payload = '{"codex_private":{"normal":"first","normal":"second"}}'
+        cmd = [sys.executable, "-IB", TOOL, "implement", "cat", "--risk", "small", "--catalog"]
+        result = subprocess.check_output(cmd, input=payload.encode(), env=self.env)
+        self.assertEqual(json.loads(result)["action"], "manual")
+        self.pool.write_text('{"instances":[],' + self.pool.read_text()[1:])
+        self.assertEqual(self.cli("implement","pool","--risk","small")["action"], "manual")
+        db = sqlite3.connect(self.state)
+        self.addCleanup(db.close)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='leases'").fetchone():
+            self.assertEqual(db.execute("SELECT count(*) FROM leases").fetchone(), (0,))
+
+    def test_option_looking_values_and_redaction(self):
+        for args in (["--risk", "--vendor", "codex"], ["--", "--risk=small"],
+                     ["--risk", "small", "--fresh", "--fresh"], ["--risk", "private"]):
+            result = subprocess.run([sys.executable, "-IB", TOOL, "design", "private", *args],
+                                    env=self.env, capture_output=True, check=True)
+            self.assertNotIn(b"private", result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["action"], "manual")
+        route = self.cli("--available", "codex_private", "--available=claudeAgent_2",
+                         "--risk=small", "design", "--", "--risk=risky")
+        self.assertEqual(route["action"], "spawn")
+
+    def test_legacy_lease_schema(self):
+        self.sql(self.state, """CREATE TABLE leases(work TEXT PRIMARY KEY, token TEXT UNIQUE,
+            instance TEXT, vendor TEXT, expires INTEGER)""")
+        args = ["design", "task", "--risk", "small"]
+        response = self.cli(*args)
+        self.assertEqual(self.cli(*args)["action"], "join")
+        self.assertTrue(self.cli("release", response["lease"])["released"])
+
+    def test_inflight_conflicts_cannot_retry_or_rebind(self):
+        def choose(*flags, model="live-choice"):
+            cmd = [sys.executable, "-IB", TOOL, "implement", "same", "--risk", "small",
+                   "--catalog", *flags]
+            data = {"codex_private":{"normal":model}, "claudeAgent_2":{"normal":"alternative"}}
+            return json.loads(subprocess.check_output(cmd, input=json.dumps(data).encode(), env=self.env))
+        first = choose()
+        self.assertEqual(first["vendor"], "codex")
+        self.assertEqual(choose()["action"], "join")
+        for r in [choose("--instance", "claudeAgent_2"),
+                  choose("--vendor", "claude"), choose("--available", "claudeAgent_2"),
+                  choose(model="other")]:
+            self.assertEqual(r, {"action":"manual", "reason":"existing-lease"})
+        self.assertTrue(self.cli("release", first["lease"])["released"])
+        self.assertEqual(choose("--instance", "codex_private", "--retry")["action"], "manual")
+        self.assertEqual(choose("--instance", "codex_private")["action"], "spawn")
+
+    def test_review_edges_and_missing_instance(self):
+        opts = ["review", "pr", "--author", "cursor", "--fresh", "--risk", "small"]
+        self.assertEqual(self.cli(*opts, "--slot", "adversarial", "--head", "A"*64)["action"],
+                         "manual")
+        primary = opts + ["--slot", "primary", "--head"]
+        self.assertEqual(self.cli(*primary, "A"*64)["vendor"], "codex")
+        self.assertEqual(self.cli(*primary, "a"*64)["action"], "join")
+        self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs VALUES(NULL,'running')")
+        self.assertEqual(self.cli("implement","safe","--risk","small")["action"], "manual")
+
+    def test_safety_and_pins(self):
+        for args, action in [
+            (["status", "a"], "tool"), (["news", "a", "--risk", "small"], "manual"),
+            (["extract","a","--risk","small","--instance",""], "manual"),
+            (["extract","a","--risk","small","--available",""], "manual"),
+            (["debug", "a"], "manual"), (["debug", "a", "--risk", "risky"], "manual"),
+            (["design", "a", "--risk", "small", "--retry"], "manual"),
+            (["extract", "a", "--risk", "small", "--warm", "--instance", "codex_private"], "inline"),
+            (["implement", "a", "--risk", "small", "--vendor", "claude",
+              "--available", "codex_private"], "queue")]:
+            self.assertEqual(self.cli(*args)["action"], action)
+        self.pool.chmod(0o644)
+        self.assertEqual(self.cli("extract", "a", "--risk", "small")["action"], "manual")
+        self.pool.chmod(0o600)
+        self.source.unlink()
+        self.assertEqual(self.cli("extract", "a", "--risk", "small")["action"], "manual")
+        self.assertFalse(self.source.exists())
+
+    def test_bad_pool_and_bounded_concurrency(self):
+        def launch(i):
+            return self.cli("debug", str(i), "--risk", "small", "--vendor", "codex")["action"]
+        with ThreadPoolExecutor(5) as pool:
+            self.assertCountEqual(list(pool.map(launch, range(5))), ["spawn"]*2 + ["queue"]*3)
+        for data in (None, {}, {"instances":[{"vendor":"unsupported"}]}):
+            self.pool.write_text(json.dumps(data))
+            self.assertEqual(launch(10), "manual")
+
+    def test_atomic_claim_release_expiry_and_privacy(self):
+        args = ("implement", "private-work", "--risk", "small")
+        with ThreadPoolExecutor(5) as pool:
+            rows = list(pool.map(lambda _: self.cli(*args), range(5)))
+        self.assertCountEqual([row["action"] for row in rows], ["spawn"] + ["join"] * 4)
+        lease = next(row["lease"] for row in rows if row["action"] == "spawn")
+        self.assertNotIn(b"private", self.state.read_bytes())
+        self.assertTrue(self.cli("release", lease)["released"])
+        self.assertFalse(self.cli("release", lease)["released"])
+        self.assertEqual(self.cli(*args)["tier"], "normal")
+        self.sql(self.state, "UPDATE leases SET expires=0")
+        self.assertEqual(self.cli(*args)["action"], "spawn")
+
+    def test_live_load_and_review_headroom(self):
+        self.sql(self.source, """
+            INSERT INTO orchestration_v2_projection_runs VALUES ('codex_private','running');
+            INSERT INTO orchestration_v2_projection_subagents VALUES
+                ('codex_private','running','provider_native'),('codex_private','running','app_owned');
+        """)
+        before = self.source.read_bytes()
+        result = self.cli("extract", "a", "--risk", "small")
+        self.assertEqual((result["alias"], result["target"]["options"]), ("fast", {"effort":"medium"}))
+        self.assertEqual(self.cli("implement","b","--risk","small","--vendor","codex")["action"], "queue")
+        rev = self.cli("review","c","--risk","small","--fresh","--author","claude",
+                       "--slot","primary","--head","f"*40)
+        self.assertEqual(rev["target"]["options"], {"reasoningEffort":"medium"})
+        self.assertEqual(before, self.source.read_bytes())
+
+    def test_pin_conflict_is_not_temporary_unavailability(self):
+        opts = ["implement", "job", "--risk", "small", "--vendor", "codex"]
+        for invalid in ("claudeAgent_2", "codex_unknown"):
+            self.assertEqual(self.cli(*opts, "--instance", invalid),
+                             {"action":"manual", "reason":"pin-conflict"})
+        self.assertEqual(self.cli(*opts, "--instance", "codex_private", "--available",
+                                  "claudeAgent_2")["action"], "queue")
+        self.assertEqual(self.cli(*opts, "--instance", "codex_private")["action"], "spawn")
+
+    def test_explicit_capacity_and_shared_cap(self):
+        opts = ["--risk", "small", "--instance", "claudeAgent_2"]
+        for state in ("exhausted", "throttled", "available"):
+            subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
+                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=1)),
+                           env=self.env, text=True, capture_output=True, check=True)
+            result = self.cli("design", "a", *opts)
+            self.assertEqual(result["action"], "spawn" if state == "available" else "queue")
+        self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs VALUES " +
+                 ",".join(["('claudeAgent','queued')"] * 5))
+        self.assertEqual(self.cli("debug","b", *opts)["action"], "queue")
+
+    def test_independent_reviews(self):
+        args = ["review", "pr", "--author", "codex", "--risk", "risky"]
+        self.assertEqual(self.cli(*args)["action"], "manual")
+        args += ["--fresh", "--head", "a"*40, "--slot"]
+        conflict = {"action":"manual", "reason":"pin-conflict"}
+        self.assertEqual(self.cli(*args, "primary", "--vendor", "codex"), conflict)
+        self.assertEqual(self.cli(*args, "primary", "--instance", "codex_private"), conflict)
+        self.assertEqual(self.cli(*args, "adversarial", "--instance", "claudeAgent_2"), conflict)
+        first = self.cli(*args, "primary")
+        self.assertEqual(first["target"]["providerInstanceId"], "claudeAgent_2")
+        self.assertEqual(self.cli(*args, "primary")["action"], "join")
+        self.assertEqual(self.cli(*args, "adversarial")["target"]["providerInstanceId"], "codex_private")
+        self.assertEqual(self.cli(*args[:-2], "b"*40, "--slot", "primary")["action"], "spawn")

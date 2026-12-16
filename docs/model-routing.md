@@ -4,6 +4,12 @@ Pick the model by the work, not by price. The director picks the PMs' models (it
 This file applies to sessions that can start agents on several providers (for example T3 Code's `delegate_task`).
 Check what is available with `orchestrator_capabilities` before delegating.
 
+With a configured pool, run [subscription allocation](allocation.md) before each
+managed T3 launch where host policy permits a choice. On eligible small work
+the allocator replaces the table's preference order. Hard constraints win.
+Use the live catalog for the selected tier. Do not switch after a failure
+without explicit authorization. Never pass an alias as a native model ID.
+
 | Work | First choice | Alternatives | Evidence |
 |---|---|---|---|
 | Director, PM, planning, ill-defined design | Claude Opus (top tier) | — | house default |
