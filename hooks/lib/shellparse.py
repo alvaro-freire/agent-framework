@@ -778,6 +778,21 @@ def _odd_backslashes(line):
 
 @_fail_closed
 def cut_heredocs(command):
+    """See `_cut_heredocs`. Rare constructs (`_rare_joins`, `_rare_shapes`) are
+    checked first: on the raw text for joins, on the text outside quoted
+    heredoc bodies for the rest. When the cut itself fails, the line is denied
+    anyway, so the raw text is checked to name the rare construct if it has one."""
+    _rare_joins(command)
+    try:
+        return _cut_heredocs(command)
+    except RareConstruct:
+        raise
+    except Exception:
+        _rare_shapes(command)
+        raise
+
+
+def _cut_heredocs(command):
     """Move heredoc bodies out of the text (they are not shell), leaving a
     unique placeholder delimiter. Returns (text, {placeholder: body}).
     A backslash-newline outside single quotes is joined first, as bash does
@@ -828,6 +843,8 @@ def cut_heredocs(command):
                 raise ParseDisagreement("scanner/parser disagreement: a heredoc operator the line "
                                         "scanner reads inside a comment")
             delim, end, quoted = _hd_word(line, m.end())
+            if re.search(r"[ \t\r]", delim):
+                _rare("a heredoc delimiter holding a blank or carriage return")
             _HD_COUNTER[0] += 1
             key = "__HEREDOC%d__" % _HD_COUNTER[0]
             pend.append((key, delim, m.group(1) == "-", quoted))
@@ -860,6 +877,8 @@ def cut_heredocs(command):
             while i < len(lines):
                 bp = [lines[i]]
                 i += 1
+                if not quoted and _odd_backslashes(bp[-1]) and i < len(lines):
+                    _rare("a backslash-newline in an unquoted heredoc body")
                 while not quoted and _odd_backslashes(bp[-1]) and i < len(lines):
                     bp[-1] = bp[-1][:-1]
                     bp.append(lines[i])
@@ -869,7 +888,10 @@ def cut_heredocs(command):
                     break
                 body.append(ln)
             bodies[key] = "\n".join(body)
+            if not quoted and re.search(r"\$[({[]|`", bodies[key]):
+                _rare_shapes(bodies[key])  # an unquoted body expands these
     text = "\n".join(out)
+    _rare_shapes(text)
     if joins or kept or cuts:
         _check_scanner(text, joins, kept, cuts)
     return text, bodies
@@ -879,6 +901,136 @@ class ParseDisagreement(ParseError):
     """The line scanner and the lexer read a line differently (one sees a
     comment, quotes or a continuation where the other does not), so it is not
     known which reading bash follows. Fail closed."""
+
+
+class RareConstruct(ParseDisagreement):
+    """The line uses a construct where this parser and real shells (bash 3.2,
+    bash 5, zsh) were found to disagree about comments, grouping, arithmetic or
+    heredocs (PR #74, review rounds 2-7). It is not modelled: the line fails
+    closed. See `_rare_shapes`."""
+
+
+# A `#` right after one of these may start a comment in some shell.
+_WORD_START = " \t\r\n;&|()<>`'\""
+# Inside `((…))` a token also starts after an arithmetic operator.
+_ARITH_WORD_START = _WORD_START + "+-*/%=!^~?:,"
+# A join (backslash-newline) that makes one of these pairs.
+_RARE_JOINS = ("((", "))", "$(", "${", "$[")
+
+
+def _rare(why):
+    raise RareConstruct("rare construct the shells read differently: " + why)
+
+
+def _rare_joins(command):
+    """Fail closed on a backslash-newline whose removal makes `((`, `))`, `$(`,
+    `${` or `$[`, or puts a `#` at the join (`(\\⏎(`: bash joins and may read
+    arithmetic, zsh runs subshells). Checked on the raw text, before any
+    quote or comment state, so it holds whichever way a shell reads the line."""
+    if "\\\n" not in command:
+        return
+    for m in re.finditer(r"(?:\\\n)+", command):
+        a, b = m.start(), m.end()
+        prev = command[a - 1] if a else ""
+        nxt = command[b : b + 1]
+        if nxt == "#" or (prev + nxt) in _RARE_JOINS:
+            _rare("a backslash-newline that joins `%s` and `%s`" % (prev, nxt))
+
+
+def _prefix(s, chars):
+    """Prefix counts: out[k] = number of characters of `chars` in s[:k]."""
+    out, n = [0], 0
+    for c in s:
+        n += c in chars
+        out.append(n)
+    return out
+
+
+def _rare_shapes(s):
+    """Fail closed (RareConstruct) when `s` holds one of the constructs where
+    this parser and the shells kept disagreeing in PR #74's review rounds 2-7.
+    One quote-blind pass plus O(1) work per construct, so linear in `s`:
+
+    - `$[` (old arithmetic; zsh and bash differ on `#` and quotes in it);
+    - `((` or `$((` whose second `(` is not closed by a `)` that is followed
+      at once by `)` (subshells for bash, arithmetic for others), and a closed
+      `((…))` whose body holds a quote, a backslash, a backtick, `<<`, `$(`
+      or a `#` that could start a word (`$(( #x))` is a comment for bash 3.2
+      and zsh; a `$(…)` or backtick in arithmetic is not walked);
+    - `${…}` whose body holds `(`, `)`, a backtick or a `#` that could start a word
+      (bash 3.2 does not skip `${…}` when it matches the `)` of `$(`); a body
+      with a quote, a backslash or a backtick may end elsewhere for the
+      shells, so for it everything to the end of the text counts as body;
+    - a `#` right after `)`, `<`, `>` or a carriage return (comment or word,
+      depending on the shell and the scanner).
+
+    Braces and parentheses are matched without regard to quotes or comments:
+    that is what makes it a floor whichever way a shell reads them."""
+    if "$[" in s:
+        _rare("`$[…]`")
+    has_paren = "((" in s
+    has_brace = "${" in s
+    if not (has_paren or has_brace or "#" in s):
+        return
+    n = len(s)
+    for m in re.finditer(r"[)<>\r]#", s):
+        _rare("a `#` right after `%s`" % s[m.start()].replace("\r", "\\r"))
+    if not (has_paren or has_brace):
+        return
+    # Quote-blind matching of ( ) and { } in one pass each.
+    pmatch, bmatch, pst, bst = {}, {}, [], []
+    for i, c in enumerate(s):
+        if c == "(":
+            pst.append(i)
+        elif c == ")":
+            if pst:
+                pmatch[pst.pop()] = i
+        elif c == "{":
+            bst.append(i)
+        elif c == "}":
+            if bst:
+                bmatch[bst.pop()] = i
+    bad = _prefix(s, "'\"\\`")
+    hashes = [0]
+    paren = _prefix(s, "()") if has_brace else None
+    btick = _prefix(s, "`") if has_brace else None
+    for i, c in enumerate(s):  # `#` that may start a word (in or out of arithmetic)
+        hashes.append(hashes[-1] + (c == "#" and i > 0 and s[i - 1] in _ARITH_WORD_START))
+    word_hash = [0]
+    if has_brace:
+        for i, c in enumerate(s):
+            word_hash.append(word_hash[-1] + (c == "#" and i > 0 and s[i - 1] in _WORD_START))
+    if has_paren:
+        shl, dsub = [0], [0]  # number of `<<` / `$(` starting before k
+        for i in range(n):
+            shl.append(shl[-1] + (s[i] == "<" and s[i + 1 : i + 2] == "<"))
+            dsub.append(dsub[-1] + (s[i] == "$" and s[i + 1 : i + 2] == "("))
+        for m in re.finditer(r"(?=\(\()", s):
+            i = m.start()
+            k = pmatch.get(i + 1)
+            if k is None or s[k + 1 : k + 2] != ")" or pmatch.get(i) != k + 1:
+                _rare("`((` not closed by `))` (subshells for some shells, arithmetic for others)")
+            a, b = i + 2, k  # the body
+            if bad[b] - bad[a]:
+                _rare("a quote, backslash or backtick inside `((…))`")
+            if hashes[b] - hashes[a]:
+                _rare("a `#` inside `((…))`")
+            if b - a > 1 and shl[b - 1] - shl[a]:
+                _rare("`<<` inside `((…))`")
+            if b - a > 1 and dsub[b - 1] - dsub[a]:
+                _rare("`$(…)` inside `((…))` (its command is not read)")
+    if has_brace:
+        for m in re.finditer(r"\$\{", s):
+            a = m.end()
+            e = bmatch.get(a - 1, n)
+            if bad[e] - bad[a]:
+                e = n  # the shells may end it elsewhere: the rest of the text counts
+            if paren[e] - paren[a]:
+                _rare("`(` or `)` inside `${…}`")
+            if btick[e] - btick[a]:
+                _rare("a backtick inside `${…}`")
+            if word_hash[e] - word_hash[a]:
+                _rare("a `#` that may start a word inside `${…}`")
 
 
 def _lex_spans(s, base, points, out, depth=0):

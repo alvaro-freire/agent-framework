@@ -4596,6 +4596,9 @@ DISAGREE = ("prod-guard: scanner/parser disagreement: the line scanner and the p
             "quotes or a backslash-newline in this command differently, so a later line could be hidden. "
             "Remove the `#` comment or the trailing backslash next to it (or put the command on one line) "
             "and retry.")
+RARE = ("prod-guard: this command uses a rare shell construct that bash 3.2, bash 5 and zsh read "
+        "differently ({}), so a hidden command cannot be ruled out. Rewrite it without that construct "
+        "(or put the logic in a script file) and retry.")
 UNPARSEABLE = ("prod-guard: cannot parse the quoting of this command, so it cannot be checked. "
                "Rewrite it with plain balanced quotes (no backticks or apostrophes inside a quoted "
                "program; put code in a file or a quoted heredoc) and run the pieces separately.")
@@ -4660,6 +4663,8 @@ def main():
             msg = None
         if shellparse is None:
             fallback = MISSING_PARSER
+        elif type(exc).__name__ == "RareConstruct":
+            fallback = RARE.format(str(exc).split(": ", 1)[-1])
         elif type(exc).__name__ == "ParseDisagreement":
             fallback = DISAGREE
         else:

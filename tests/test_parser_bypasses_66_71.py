@@ -33,6 +33,19 @@ def names(command):
     return [c.name for c in sp.all_commands_partial(command)[0] if c.argv]
 
 
+class NoRare:
+    """Option (b): `RareConstruct` now denies most of the shapes below before the
+    modelling sees them. Parser-level tests of that modelling run with the
+    rare-construct check off, so they keep testing it as a second layer; the
+    hook tests and the `Rare*` tests run with the check on."""
+
+    def setUp(self):
+        super().setUp()
+        saved = sp._rare
+        sp._rare = lambda why: None
+        self.addCleanup(setattr, sp, "_rare", saved)
+
+
 # Bypass shapes from #66: the hidden command is `{}`; bash runs it.
 SHAPES = [
     "echo $'\\'' ; {} # '",
@@ -43,7 +56,7 @@ SHAPES = [
 ]
 
 
-class ParserShapes(unittest.TestCase):
+class ParserShapes(NoRare, unittest.TestCase):
     def test_hidden_command_is_seen(self):  # mutation: _ansic/_match_brace/_in_quotes hunks
         for shape in SHAPES:
             cmd = shape.format("cat .env")
@@ -83,7 +96,7 @@ class ParserShapes(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not installed")
-class Differential(unittest.TestCase):
+class Differential(NoRare, unittest.TestCase):
     """The parser's argv must equal what bash passes, on harmless stand-ins."""
 
     ARGS = [
@@ -307,7 +320,7 @@ def r1_cmds(hidden):
     return out
 
 
-class RoundOneParser(unittest.TestCase):
+class RoundOneParser(NoRare, unittest.TestCase):
     def test_brace_substitutions_run(self):  # mutation: _match_brace `subs` collection
         for cmd in ("echo ${unset_var:-'}'$(cat .env)}", "echo ${unset_var:-'}'`cat .env`}",
                     "echo ${x:-${y:-$(cat .env)}}", "echo ${x:-$(cat .env)}", 'echo "${x:-$(cat .env)}"'):
@@ -353,7 +366,7 @@ class RoundOneParser(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not installed")
-class RoundOneDifferential(unittest.TestCase):
+class RoundOneDifferential(NoRare, unittest.TestCase):
     """What bash runs or passes, on harmless stand-ins."""
 
     def bash(self, cmd):
@@ -441,7 +454,7 @@ class ProdExecEnforced(R2Base):
 # ---------------------------------------------------------------- fix round 2 (PR #74 review)
 
 
-class RoundTwoParser(unittest.TestCase):
+class RoundTwoParser(NoRare, unittest.TestCase):
     def test_continuation_inside_expansions_is_complete(self):  # mutation: item 1 (scanner joins before parsing)
         self.assertEqual(sp.walk('git diff "${base:-\\\nHEAD}"')[0].argv, ["git", "diff", "${base:-HEAD}"])
         self.assertEqual(sp.walk("git log -n $((1 + \\\n2))")[0].argv, ["git", "log", "-n", "$((1 + 2))"])
@@ -506,7 +519,7 @@ class RoundTwoParser(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not installed")
-class RoundTwoDifferential(unittest.TestCase):
+class RoundTwoDifferential(NoRare, unittest.TestCase):
     def bash(self, cmd):
         out = subprocess.run(["bash", "-c", "cat(){ echo RAN-CAT; }; EOF(){ :; }\n" + cmd],
                              capture_output=True, text=True, timeout=10)
@@ -528,7 +541,7 @@ class RoundTwoDifferential(unittest.TestCase):
 
 
 R2_ALLOWED = ['git diff "${base:-\\\nHEAD}"', "git log -n $((1 + \\\n2))",
-              "x='=git'; $x status", "cat <<EOF\nEO\\\nF\nEOF", "echo $((1<<3)) $[1<<3]; ((1<<2))",
+              "x='=git'; $x status", "echo $((1+3)); ((1+2))",  # option (b): `<<` in arithmetic, `$[` and body joins deny (RARE_NEW_DENIES)
               "git commit -m \"it's \\\"ok\\\"\"", "cat <<'EOF'\nit's `x` ${y}\nEOF",
               "git commit -m \"$(cat <<'EOF'\nfix: it's `a` ${b}\nEOF\n)\""]
 LONG_ADD = "git add " + " \\\n".join("f%d.txt" % i for i in range(1400))
@@ -610,7 +623,7 @@ R3_REDIR = "echo hi >#c \\\n{}"                          # 3: same after `>`
 R3_SHAPES = {"brace": [R3_BRACE], "tabdelim": [R3_TABDELIM], "paren": [R3_PAREN, R3_REDIR]}
 
 
-class RoundThreeParser(unittest.TestCase):
+class RoundThreeParser(NoRare, unittest.TestCase):
     def test_hash_inside_brace_is_not_a_comment(self):  # mutation: _LineScanner `fr[0] != "brace"`
         self.assertEqual(sp.walk(R3_BRACE.format("cat .env"))[-1].argv, ["cat", ".env"])
         self.assertEqual(sp.walk("echo ${x:- #} \\\nb")[0].argv, ["echo", "${x:- #}", "b"])
@@ -632,7 +645,7 @@ class RoundThreeParser(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not installed")
-class RoundThreeDifferential(unittest.TestCase):
+class RoundThreeDifferential(NoRare, unittest.TestCase):
     def bash(self, cmd):
         out = subprocess.run(["bash", "-c", "cat(){ echo RAN-CAT; }; EOF(){ :; }\n" + cmd],
                              capture_output=True, text=True, timeout=10)
@@ -675,7 +688,7 @@ class RoundThreeGuardGit(R2Base):
                 self.assertBlocked(self.sh(cmd), cmd)
 
     def test_plain_lines_stay_allowed(self):
-        for cmd in ('echo "${x:- #}"', "cat <<-'\tEOF'\nb\n\tEOF", "(true) # note \\\nls",
+        for cmd in ("(true) # note \\\nls",  # option (b): `"${x:- #}"`, a tab-led delimiter deny
                     "cat <<-EOF\n\tb\n\tEOF"):
             self.assertNoDeny(self.sh(cmd), cmd)
 
@@ -724,7 +737,7 @@ R4_AGREE = [
 ]
 
 
-class RoundFourParser(unittest.TestCase):
+class RoundFourParser(NoRare, unittest.TestCase):
     def test_scanner_agrees_with_lex(self):  # mutation: restoring the `>(` frame push in _LineScanner
         # Round 5: where they differ (`$(…)#c \`, `<(…)#c \`), the cross-check denies the line.
         for line in R4_AGREE:
@@ -782,7 +795,7 @@ R5_HEREDOC = "(true)#c <<EOF\n{}\nEOF"     # `<<` the parser reads in a comment 
 R5_SHAPES = R5_CR + R5_SUBCOMMENT + [R5_HEREDOC]
 
 
-class RoundFiveParser(unittest.TestCase):
+class RoundFiveParser(NoRare, unittest.TestCase):
     def test_disagreement_fails_closed(self):  # mutation: _check_scanner removed
         for shape in R5_CR + [R5_HEREDOC]:
             cmd = shape.format("cat .env")
@@ -837,7 +850,7 @@ class RoundFiveParser(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash not installed")
-class RoundFiveDifferential(unittest.TestCase):
+class RoundFiveDifferential(NoRare, unittest.TestCase):
     def test_bash_runs_the_hidden_line(self):
         for shape in R5_CR[:5] + R5_SUBCOMMENT + [R5_HEREDOC]:
             out = subprocess.run(["bash", "-c", "hid(){ echo RAN-HID; }; EOF(){ :; }\n" + shape.format("hid")],
@@ -855,8 +868,8 @@ class RoundFiveProdGuard(R2Base):
                 self.assertDeny(self.sh(cmd), repr(cmd))
 
     def test_disagreement_is_named(self):
-        out = self.sh(R5_CR[0].format("cat .env"))
-        self.assertDeny(out, "cr")
+        out = self.sh("echo $(: #b) \\\ncat .env")  # option (b): the CR forms are RareConstruct now
+        self.assertDeny(out, "comment in $(…)")
         self.assertIn("disagreement", out["permissionDecisionReason"])
 
 
@@ -870,8 +883,8 @@ class RoundFiveGuardGit(R2Base):
                 self.assertBlocked(self.sh(cmd), repr(cmd))
 
     def test_disagreement_is_named(self):
-        out = self.sh(R5_CR[0].format("git add -A"))
-        self.assertDeny(out, "cr")
+        out = self.sh("echo $(: #b) \\\ngit add -A")  # option (b): the CR forms are RareConstruct now
+        self.assertDeny(out, "comment in $(…)")
         self.assertIn("disagreement", out["permissionDecisionReason"])
 
     def test_plain_lines_stay_allowed(self):
@@ -904,7 +917,7 @@ R6_CR_COMMENT = "echo x\r#c ; {}"
 R6_SHAPES = R6_PAREN + R6_JOIN_ARITH + [R6_DQ_HEREDOC, R6_CR_COMMENT]
 
 
-class RoundSixParser(unittest.TestCase):
+class RoundSixParser(NoRare, unittest.TestCase):
     def test_paren_pair_is_not_arithmetic(self):  # mutation: lex/_read_word `_arith_end`
         for shape in R6_PAREN:
             cmd = shape.format("cat .env")
@@ -961,7 +974,7 @@ class RoundSixParser(unittest.TestCase):
         self.assertEqual(names("echo a\r\n# c\r\nls"), ["echo", "ls"])
 
 
-class RoundSixDifferential(unittest.TestCase):
+class RoundSixDifferential(NoRare, unittest.TestCase):
     def test_zsh_runs_the_joined_subshell(self):
         if not shutil.which("zsh"):
             self.skipTest("no zsh")
@@ -1059,7 +1072,7 @@ R7_SHELLS = [("bash", "/opt/homebrew/bin/bash"), ("bash", "/usr/local/bin/bash")
              ("zsh", "/bin/zsh")]
 
 
-class RoundSevenParser(unittest.TestCase):
+class RoundSevenParser(NoRare, unittest.TestCase):
     def test_hash_in_arithmetic_fails_closed(self):  # mutation: `_arith_end` `#` check
         for shape in R7_HASH:
             with self.assertRaises(sp.ParseDisagreement, msg=repr(shape)):
@@ -1106,7 +1119,7 @@ class RoundSevenParser(unittest.TestCase):
         self.assertEqual(names("(" * 300 + " ls " + ") " * 300), ["ls"])
 
 
-class RoundSevenDifferential(unittest.TestCase):
+class RoundSevenDifferential(NoRare, unittest.TestCase):
     def test_some_shell_runs_each_hidden_line(self):
         shells = [(n, p) for n, p in R7_SHELLS if os.path.exists(p)]
         if not shells:
@@ -1187,6 +1200,173 @@ class RoundSevenTiming(R2Base):
                 cost, out = self._cost(hook, cmd, hook == "director-guard.py")
                 self.assertLess(cost, 1.0, "%s %r" % (hook, cmd[:20]))
                 self.assertDeny(out, hook)
+
+
+# ---------------------------------------------------------------- option (b): rare constructs fail closed
+#
+# Rounds 2-7 of the review kept finding places where this parser and bash 3.2,
+# bash 5 or zsh disagree about comments, grouping, arithmetic or heredocs. The
+# director chose option (b): stop modelling them and deny any line that uses
+# one of those constructs (`_rare_shapes`, `_rare_joins` and the heredoc
+# checks in `cut_heredocs`, all raising `RareConstruct`).
+#
+# Every form the review rounds found, as a `{}` template (`{}` is the hidden
+# command a shell runs). "r2" is the review of round 1 (fixed in round 2), ...,
+# "r8" the review of round 7 (the forms that stopped round 7), plus the base
+# forms noted on the way (#75 items 35-37).
+RARE_FORMS = {
+    # r2 (fixed in cff39a3): heredoc delimiters, arithmetic shifts, body joins, "$(…)" in ${…}
+    "r2_delim_blank": "cat <<'EOF '\nx\nEOF \n{}\n",
+    "r2_delim_tab": "cat <<'EOF\t'\nx\nEOF\t\n{}\n",
+    "r2_delim_cr": "cat <<EOF\r\nx\r\nEOF\r\n{};\r\n",
+    "r2_old_arith_shift": "echo $[1<<EOF]\n{}\nEOF",
+    "r2_old_arith_index_shift": "echo $[a[1]<<EOF]\n{}\nEOF",
+    "r2_arith_shift": "((1<<EOF))\n{}\nEOF",
+    "r2_dollar_arith_shift": "echo $((1<<EOF))\n{}\nEOF",
+    "r2_for_arith_shift": "for ((i=1<<EOF;i<0;)); do :; done\n{}\nEOF",
+    "r2_body_join": "cat <<EOF\nEO\\\nF\n{}\nEOF",
+    "r2_dquote_sub_in_brace": 'echo ${{x:-"$({})"}}',
+    "r2_dquote_backtick_in_brace": 'echo ${{x:-"`{}`"}}',
+    "r2_dquote_sub_mid_brace": 'echo ${{x:-a"$({})"b}}',
+    # r3 (fixed in a85dc02)
+    "r3_hash_in_brace": R3_BRACE,
+    "r3_tab_led_delim": R3_TABDELIM,
+    "r3_hash_after_paren": R3_PAREN,
+    "r3_hash_after_redirect": R3_REDIR,
+}
+RARE_FORMS.update(("r4_procsub_hash_%d" % i, s) for i, s in enumerate(R4_PROCSUB))
+RARE_FORMS.update(("r5_cr_hash_%d" % i, s) for i, s in enumerate(R5_CR))
+RARE_FORMS.update(("r5_comment_in_sub_%d" % i, s) for i, s in enumerate(R5_SUBCOMMENT))
+RARE_FORMS["r5_heredoc_after_comment"] = R5_HEREDOC
+RARE_FORMS.update(("r6_paren_join_%d" % i, s) for i, s in enumerate(R6_PAREN))
+RARE_FORMS.update(("r6_join_arith_%d" % i, s) for i, s in enumerate(R6_JOIN_ARITH))
+RARE_FORMS["r6_dquote_heredoc_cut"] = R6_DQ_HEREDOC
+RARE_FORMS["r6_cr_comment"] = R6_CR_COMMENT
+RARE_FORMS.update(("r7_hash_in_arith_%d" % i, s) for i, s in enumerate(R7_HASH))
+RARE_FORMS.update(("r7_join_close_%d" % i, s) for i, s in enumerate(R7_JOIN))
+RARE_FORMS.update(("r7_quote_in_arith_%d" % i, s) for i, s in enumerate(R7_QUOTE))
+RARE_FORMS.update(("r7_slow_%d" % i, s) for i, s in enumerate(R7_SLOW))  # no `{}`: the timeout shapes
+RARE_FORMS.update({
+    # r8: the two blockers of round 7 (in the PR since its first commit)
+    "r8_brace_paren_in_comsub": "echo $( : ${{x:-) ; {} ; : }} #)",
+    "r8_brace_paren_in_arith": "false && echo $(( ${{x:-)); {}; : }} `#))` #`",  # 049eafd allowed it
+    "r8_brace_paren_in_arith_open_bt": "false && echo $(( ${{x:-)); {}; : }} `#))` #",
+    # r8 base forms (#75 items 35-37)
+    "r8_backtick_in_arith": "(( `))` # )) ; {} ; : ` #`",
+    "r8_backtick_in_for_arith": "for (( `))` # )) ; {} ; : ` #`;; )); do :; done",  # reconstructed
+    "r8_zsh_old_arith_hash": "echo $[ #x ]; {}",
+    "r8_sub_in_arith": "echo $(( $({}) ))",
+    "r8_sub_in_arith_index": "(( x[$({})] ))",
+})
+
+# Lines the check must leave alone (common shapes next to the rare ones).
+RARE_OK = [
+    "echo ${#x} ${x##*/} ${x%.*} ${x//a/b} ${x:-default}", "echo \"${HOME}/a\" ${arr[@]}",
+    "echo $((1+2)) $(( (1+2)*3 )) $((16#ff)) $(( ${#x} + $# ))", "(( i++ ))", "x=$((2*(3+4)))",
+    "for ((i=0;i<3;i++)); do echo $i; done", "( (cd /tmp && ls) )", "echo a #c \\\nls",
+    "git status \\\n  --short", "gh pr create --title 'fix (#12)' --body \"see #74\"",
+    "git commit -m \"$(cat <<'EOF'\nfix: x (#12)\n\nbody ((a)) ${x:-)} $[1]\nEOF\n)\"",
+    "python3 - <<'EOF'\nprint((1, 2)); f((a), b)\nEOF", "cat <<EOF\nplain ${HOME} text\nEOF",
+    "echo $(date) `date`", "git diff \"${base:-\\\nHEAD}\"", "git log -n $((1 + \\\n2))",
+]
+
+# Lines the check now denies that main and round 7 allowed (intended false denies).
+RARE_NEW_DENIES = [
+    "echo ${x:-$(date)}", "echo $((1<<3))", "echo $[1+2]", "cat <<EOF\nEO\\\nF\nEOF",
+    "echo \"${x:- #}\"", "cat <<-'\tEOF'\nb\n\tEOF", "echo $(( $(wc -l < f) + 1 ))",
+    "(" * 300 + " ls " + ") " * 300,
+]
+
+
+def _rare_raises(self, cmd):
+    """`cmd` fails closed with RareConstruct at every parser entry point."""
+    for fn in (sp.all_commands, sp.all_commands_partial, sp.walk):
+        with self.assertRaises(sp.RareConstruct, msg="%s %r" % (fn.__name__, cmd[:80])):
+            fn(cmd)
+
+
+class RareShapes(unittest.TestCase):
+    """Parser level: each form is a RareConstruct. Mutation: `_rare` a no-op."""
+
+    def test_allowed_lines_parse(self):
+        for cmd in RARE_OK:
+            sp.all_commands(cmd)
+
+    def test_new_denies(self):
+        for cmd in RARE_NEW_DENIES:
+            _rare_raises(self, cmd)
+
+    def test_unquoted_body_expansions_are_checked(self):
+        _rare_raises(self, "cat <<EOF\n$( : ${x:-) ; cat .env ; : } #)\nEOF")
+        sp.all_commands("cat <<'EOF'\n$( : ${x:-) ; cat .env ; : } #)\nEOF")  # quoted: data
+
+    def test_check_is_linear(self):
+        import time
+        for cmd in ("((" * 20000 + "1" + "))" * 20000, "${x:-" * 3000 + "a" + "}" * 3000,
+                    "echo $((1+2)) " * 20000, "echo ${x} " * 20000, "(" * 50000, "${" * 50000):
+            t = time.time()
+            try:
+                sp._rare_shapes(cmd)
+            except sp.RareConstruct:
+                pass
+            self.assertLess(time.time() - t, 1.0, cmd[:20])
+
+
+def _form_test(key, kind):
+    template = RARE_FORMS[key]
+
+    def test(self):
+        hidden = {"parser": "cat .env", "guard-git.py": "git add -A", "prod-guard.py": "cat .env",
+                  "director-guard.py": "gh pr merge 1 --admin"}[kind]
+        cmd = template.format(hidden)
+        _rare_raises(self, cmd)
+        if kind == "parser":
+            return
+        before = len(self.observed())
+        out = self.sh(cmd)
+        self.assertDeny(out, repr(cmd))
+        if kind == "guard-git.py":
+            self.assertIn("rare shell construct", out["permissionDecisionReason"], repr(cmd))
+        elif kind == "prod-guard.py":
+            errs = [r.get("reason", "") for r in self.observed()[before:] if r.get("kind") == "error"]
+            self.assertTrue(any(e.startswith("RareConstruct(") for e in errs), repr(cmd))
+
+    test.__name__ = "test_%s" % key
+    return test
+
+
+class RareFormsParser(unittest.TestCase):
+    pass
+
+
+class RareFormsGuardGit(R2Base):
+    hook = "guard-git.py"
+
+
+class RareFormsProdGuard(R2Base):
+    hook = "prod-guard.py"
+
+
+class RareFormsDirectorGuard(R2Base):
+    hook = "director-guard.py"
+
+    def setUp(self):
+        super().setUp()
+        self.write_config({"director_guard": {"enforce_from": PAST, "budget": 0}})
+        self.run_hook({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "/direct x"})
+
+
+for _key in RARE_FORMS:
+    for _cls, _kind in ((RareFormsParser, "parser"), (RareFormsGuardGit, "guard-git.py"),
+                        (RareFormsProdGuard, "prod-guard.py"), (RareFormsDirectorGuard, "director-guard.py")):
+        setattr(_cls, "test_%s" % _key, _form_test(_key, _kind))
+
+
+class RareAllowedHooks(R2Base):
+    def test_allowed_lines_stay_allowed(self):
+        for hook in ("guard-git.py", "prod-guard.py"):
+            for cmd in RARE_OK:
+                self.assertNoDeny(self.sh(cmd, hook=hook), "%s %r" % (hook, cmd))
 
 
 if __name__ == "__main__":

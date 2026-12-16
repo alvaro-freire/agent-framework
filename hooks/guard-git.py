@@ -276,6 +276,13 @@ DISAGREE_MSG = (
 )
 
 
+RARE_MSG = (
+    "guard-git: this command uses a rare shell construct that bash 3.2, bash 5 and zsh read "
+    "differently ({}), so a hidden command cannot be ruled out. Rewrite it without that "
+    "construct (or put the logic in a script file) and retry."
+)
+
+
 MISSING_PARSER_MSG = (
     "guard-git: hooks/lib/shellparse.py failed to import, so commands cannot be checked. "
     "Reinstall the hooks (./install.sh) so hooks/lib sits next to this file, then retry."
@@ -295,6 +302,8 @@ def evaluate(command, cwd):
     except Exception as exc:  # ParseError, or any parser crash: fail closed
         # Fail closed on any line the parser cannot read, not only those that
         # name git/gh: `"g""it" add -A` or `$x add -A` need no literal `git`.
+        if type(exc).__name__ == "RareConstruct":
+            return "deny", RARE_MSG.format(str(exc).split(": ", 1)[-1])
         if type(exc).__name__ == "ParseDisagreement":
             return "deny", DISAGREE_MSG
         return "deny", PARSE_ERROR_MSG

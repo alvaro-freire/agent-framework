@@ -547,7 +547,10 @@ class ProdExecReadOnly(HookCase):
             out = self.bash(cmd)
             self.assertIsNotNone(out, cmd)
             self.assertEqual(out["permissionDecision"], "deny", cmd)
-            kinds = {r["kind"] for r in self.observed()[before:]}
+            new = self.observed()[before:]
+            if any(r["kind"] == "error" and r.get("reason", "").startswith("RareConstruct(") for r in new):
+                continue  # #74 option (b): `(( $(…) ))` is a rare construct, denied before any route
+            kinds = {r["kind"] for r in new}
             # `env` / `printenv` are owned by the secret rule, the rest are prod-exec
             self.assertTrue(kinds & {"prod-exec", "secret"}, cmd)
             if "&&" not in cmd:  # in the two-exec line the first exec is allowed
