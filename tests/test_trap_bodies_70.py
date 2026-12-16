@@ -598,7 +598,9 @@ class Round3(tg.R3Base):
             self.assertTrue(bad, line)
         self.denied(ITEM_A)
         self.denied(["trap 'echo B; git push --force origin $B' EXIT; B=main"], hook="guard-git.py")
-        self.allowed(["f=/tmp/p; trap 'f=/tmp/x; rm -f $f' EXIT; f=y", "trap 'rc=$?; rm -f /tmp/x; exit $rc' EXIT; rc=1"])
+        self.allowed(["trap 'f=/tmp/x; rm -f $f' EXIT", "trap 'rc=$?; rm -f /tmp/x; exit $rc' EXIT"])
+        # round b3: a body variable named anywhere else on the line (here assigned again): denied outright
+        self.denied(["f=/tmp/p; trap 'f=/tmp/x; rm -f $f' EXIT; f=y", "trap 'rc=$?; rm -f /tmp/x; exit $rc' EXIT; rc=1"])
 
     def test_r3_4b_operator_and_array_forms(self):
         for line in ITEM_B:
@@ -648,12 +650,12 @@ class Round3(tg.R3Base):
     def test_r3_4e_plain_word_is_not_a_write(self):
         for line in ITEM_E:
             _c, _b, _bodies, bad = shellparse.all_commands_isolated(line)
-            self.assertEqual(bad, [], line)
-        self.allowed(ITEM_E)
-        self.allowed(ITEM_E, hook="guard-git.py")
-        dg = tg.load_hook("director-guard")
-        for line in ITEM_E:
-            self.assertEqual(dg.direct_work("Bash", {"command": line}), [], line)
+            self.assertEqual(bad, [], line)  # the parser does not count `echo tmp` as a write
+        # round b3 (deny outright): a body variable may appear elsewhere on the
+        # line only as one plain assignment and plain reads; a bare word denies
+        self.denied(ITEM_E)
+        self.denied(ITEM_E, hook="guard-git.py")
+        self.allowed([line.split("; echo tmp")[0].split("; ls tmp")[0].split("; grep")[0] for line in ITEM_E])
 
 
 # Round 4 repros: bodies of commands that start a subprocess, or many heavy ones.
@@ -876,11 +878,11 @@ class RoundB(tg.R3Base):
         lines = ([GLOB_BODY.split("; ", 1)[1], FIFO_GG.split("; ", 1)[1], NAMES_5000] + FIFO_PG[:1]
                  + [SPAWN_GG[0].split("; ", 1)[1], SPAWN_PG[0].split("; ", 1)[1], EVAL_BIG.split("; ", 1)[1]]
                  + ["trap %s EXIT" % shlex.quote(c) for c in OUTSIDE + KILL_BAD] + POISON + RM_VARS + MKTEMP_BAD
-                 + ASSIGN_BAD + HARMLESS)
+                 + ASSIGN_BAD + B3_VARS + B3_CODE + B3_SUBST + B3_MKTEMP_U + B3_OK + HARMLESS)
         # round b2: lines that also run other commands (alias, read, PATH=…) are
         # checked in their trap pass only, like prod-guard: guard-git may look up
         # the branch for a `git push` it parses out of `alias kill='git push'`
-        mixed = set(POISON + RM_VARS) - set(HARMLESS)
+        mixed = set(POISON + RM_VARS + B3_VARS + B3_CODE + B3_MKTEMP_U + B3_OK) - set(HARMLESS)
 
         def whole(line, fn):
             return fn if line in mixed else during(fn)
@@ -919,9 +921,9 @@ class RoundB(tg.R3Base):
             for p in patches:
                 p.stop()
         self.assertEqual(calls, [])
-        for line in HARMLESS:
+        for line in HARMLESS + B3_OK:
             self.assertEqual(verdicts[line], (None, [], []), line)
-        for line in set(lines) - set(HARMLESS):
+        for line in set(lines) - set(HARMLESS + B3_OK):
             gv, kinds, hits = verdicts[line]
             self.assertEqual(gv, ("deny", gg.UNPARSABLE_TRAP_MSG), line)
             self.assertIn("trap", kinds, line)
@@ -1014,6 +1016,67 @@ class RoundB2(tg.R3Base):
     def test_b2_5_body_assignments_lower_case(self):
         self.both(ASSIGN_BAD)
         self.both(["trap 'rc=$?; exit $rc' EXIT", "trap 'work_dir=/tmp/x; rm -rf \"$work_dir\"' EXIT"], allowed=True)
+
+
+# Option (b), review round 3 (R1 = Astra, R2 = adversarial Claude, at 0a575d9).
+# Item 1: a body variable must appear on the whole line as one plain
+# `x=<temp path | $(mktemp …) | $! | $?>` at command position plus plain reads.
+B3_VARS = ["trap 'tmp=~/.claude/hooks' ERR; tmp=/tmp/x; trap 'rm -rf \"$tmp\"' EXIT; false",      # R2 F1
+           "trap 'tmp=~/.claude/hooks' DEBUG; tmp=/tmp/x; trap 'rm -rf \"$tmp\"' EXIT",
+           "trap 'tmp=$HOME/.ssh' DEBUG; tmp=/tmp/x; trap 'rm -rf \"$tmp\"' EXIT",
+           "trap 'pid=-1' DEBUG; pid=$!; trap 'kill $pid' EXIT",
+           "tmp=/tmp/x; trap 'rm -rf \"${tmp::=/x}\"' EXIT", "tmp=/tmp/x; trap 'rm -rf \"${tmp:=/x}\"' EXIT",  # R2 F2
+           "tmp=/tmp/x; print -v tmp /x; trap 'rm -rf \"$tmp\"' EXIT",
+           "tmp=/tmp/x; zstyle -s ':x' y tmp; trap 'rm -rf \"$tmp\"' EXIT",
+           "tmp=/tmp/x; zparseopts -A tmp; trap 'rm -rf \"$tmp\"' EXIT", "tmp=/tmp/x; vared tmp; trap 'rm -rf \"$tmp\"' EXIT",
+           "tmp=/tmp/x; strftime -s tmp %s 0; trap 'rm -rf \"$tmp\"' EXIT",
+           "tmp=/tmp/x; sysread tmp; trap 'rm -rf \"$tmp\"' EXIT", "tmp=/tmp/x; getln tmp; trap 'rm -rf \"$tmp\"' EXIT",
+           "tmp=/tmp/x; read tmp; trap 'rm -rf \"$tmp\"' EXIT", "tmp=/tmp/x; {tmp}>/tmp/y; trap 'rm -f \"$tmp\"' EXIT",
+           "tmp=/tmp/x; coproc tmp { :; }; trap 'rm -f \"$tmp\"' EXIT", "for tmp in /tmp/x; do trap 'rm -f \"$tmp\"' EXIT; done",
+           "local tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT", "tmp=/tmp/x; export tmp; trap 'rm -f \"$tmp\"' EXIT",
+           "tmp=/tmp/x; echo tmp; trap 'rm -f \"$tmp\"' EXIT", "tmp=/tmp/x; trap 'rm -f \"$tmp\"' EXIT; tmp=/tmp/y",
+           "TMPFILE=/tmp/sample; trap 'rm -f \"$TMPFILE\"' EXIT",                                        # R1 L
+           "print -v PATH /tmp/evil; trap 'rm -f /tmp/x' EXIT", "zstyle -s ':x' y IFS; trap true EXIT"]
+# Item 2: code the parser cannot follow, or a function, anywhere on the line.
+B3_CODE = ["eval 'true(){ :; }'; trap true EXIT",                                                  # R2 F4
+           "eval true; trap 'rm -f /tmp/x' EXIT", "sh -c 'true'; trap true EXIT", "bash -c true; trap true EXIT",
+           "zsh -c true; trap true EXIT", "bash -ec true; trap true EXIT", "trap 'bash -c true' EXIT",
+           "source ./x; trap true EXIT", ". ./x; trap true EXIT", "true() { :; }; trap true EXIT",
+           "function rm { :; }; trap 'rm -f /tmp/x' EXIT", "trap true EXIT; function true { :; }",
+           "trap 'f(){ :; }; f' EXIT", "trap true EXIT && rm () { :; }"]
+# Item 3: arithmetic or command substitution in a body (R2 F3).
+B3_SUBST = ["trap 'y=$(( $(git push --force origin main) ))' EXIT", "trap 'y=$((1)); true' EXIT",
+            "trap 'y=$[1]; true' EXIT", "trap '((y=1)); true' EXIT", "trap 'rc=$(true); exit 0' EXIT",
+            "trap 'echo `true`' EXIT"]
+# Item 4: mktemp dry run (R1 M).
+B3_MKTEMP_U = ["tmp=$(mktemp -u); trap 'rm -f \"$tmp\"' EXIT", "tmp=$(mktemp -du); trap 'rm -rf \"$tmp\"' EXIT",
+               "tmp=$(mktemp -ud); trap 'rm -rf \"$tmp\"' EXIT", "tmp=$(mktemp --dry-run); trap 'rm -f \"$tmp\"' EXIT",
+               "trap 'rm -f $(mktemp -u)' EXIT", "tmp=$(mktemp -qu /tmp/x.XXXX); trap 'rm -f \"$tmp\"' EXIT"]
+# Round b3 allowed: quoted prose is not a function definition (R1 L).
+B3_OK = ["trap 'echo done' EXIT; echo ' function sample '", "trap 'echo done' EXIT; echo 'f() is a function'",
+         "tmp=\"$(mktemp)\"; trap 'rm -f \"$tmp\"' EXIT", "tmp=$(mktemp -dq); trap 'rm -rf \"$tmp\"' EXIT"]
+
+
+class RoundB3(tg.R3Base):
+    """Option (b) review round 3: body variables by one plain assignment only,
+    no eval / shell -c / source / functions, no substitution in a body, no mktemp -u."""
+
+    both = RoundB2.both
+
+    def test_b3_1_body_variables_one_plain_assignment(self):
+        self.both(B3_VARS)
+
+    def test_b3_2_code_and_functions(self):
+        self.both(B3_CODE)
+
+    def test_b3_3_no_substitution_in_a_body(self):
+        self.both(B3_SUBST)
+
+    def test_b3_4_no_mktemp_dry_run(self):
+        self.both(B3_MKTEMP_U)
+
+    def test_b3_harmless_still_allowed(self):
+        self.both(B3_OK + HARMLESS + RM_OK, allowed=True)
 
 
 DRIVER = r"""
