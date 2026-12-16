@@ -31,9 +31,9 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/harden` | turn a repeated correction into the cheapest durable fix |
 | `skills/slack-context` | read a Slack message + thread from a link or a name, then continue the task with it |
 | `skills/agent-usage-review` | 14-day review of your own transcripts against a baseline |
-| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push (also through MCP file tools), merges outside internal repos; denies `git add -A`, `--admin` on `gh pr merge`/`gh api`, `gh alias set/import`, API merges and PR-merge MCP tools |
-| `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, and commands that print secrets or tokens |
-| `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations; observe-only `director-direct-work` log for work the director should leave to a PM (Agent/Task, a `delegate_task` brief (`task`/`prompt`) not starting "Act as the PM", `gh pr merge` and other gh writes (graphql only for mutations), `git commit`/`push`/`merge`/`rebase`/`reset`/`tag`/`cherry-pick`/`revert`, `kubectl`, `curl`/`wget`), gated by `pm_only_enforce_from` (no default) |
+| `hooks/guard-git.py` | PreToolUse: asks before force-push, protected-branch push (also through MCP file tools), merges outside internal repos; denies `git add -A`, `--admin` on `gh pr merge`/`gh api`, `gh alias set/import`, API merges and PR-merge MCP tools, and any line with a `coproc` word (#77) |
+| `hooks/prod-guard.py` | PreToolUse: denies writes to the guards' own files and hook-disabling project settings (always), prod/IAM writes without an approved inbox item, commands that print secrets or tokens, and any line with a `coproc` word (#77, always) |
+| `hooks/director-guard.py` | PreToolUse + PostToolUse + UserPromptSubmit: a `/direct` session gets 3 own-work calls between successful delegations (a line with a `coproc` word is always own work, #77); observe-only `director-direct-work` log for work the director should leave to a PM (Agent/Task, a `delegate_task` brief (`task`/`prompt`) not starting "Act as the PM", `gh pr merge` and other gh writes (graphql only for mutations), `git commit`/`push`/`merge`/`rebase`/`reset`/`tag`/`cherry-pick`/`revert`, `kubectl`, `curl`/`wget`), gated by `pm_only_enforce_from` (no default) |
 | `hooks/lib/shellparse.py` | shared, quote-aware parsing of Bash commands for the guards (not linked into `~/.claude`) |
 | `hooks/lib/pysafe.py` | `ast` proof that a `python3 -I -`/`-I -c` script only touches free files (director-guard) or writes nothing at all (`read_only()`, prod-guard, trusted only under `-I`) (not linked into `~/.claude`) |
 | `skills/hands-on` | `/hands-on`: the user grants a director session 15 own-work calls |
@@ -199,7 +199,10 @@ Some rules ignore dates and are always on (Never tier): `guard-git` denies a
 `gh pr merge` or `gh api` command that mentions `--admin` (PR and issue text in
 `--body`/`--title` is data), `gh alias set|import`, API merges (`pulls/<n>/merge`,
 `repos/<o>/<r>/merges`, writes to `git/refs/heads/main|master|develop`) and PR-merge MCP
-tools (`mcp__github__merge_pull_request` and alike); `prod-guard` denies
+tools (`mcp__github__merge_pull_request` and alike); `guard-git` and `prod-guard` deny
+any line with a `coproc` word in any spelling (quoted, escaped, `$'…'` escapes,
+brace expansion, built from empty expansions; #77: coprocesses are not modelled, so
+run the command with `&` instead); `prod-guard` denies
 `install.sh --from-worktree`, and agent writes (including links, `sed -i`, `plutil`,
 archive extraction and git checkouts) to `~/.claude/state/director/`,
 `~/.claude/state/leftovers/`, `agent-framework.local.json`, `~/.claude/hooks/` and `~/.claude/bin/` (and the

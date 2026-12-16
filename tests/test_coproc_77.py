@@ -46,6 +46,25 @@ SPELLINGS = {
     "compound": ["coproc N { " + P + "; }", "coproc N ( " + P + " )", "coproc { " + P + "; }",
                  "coproc N if " + P + "; then :; fi", "coproc N while " + P + "; do :; done",
                  "coproc coproc N { " + P + "; }", "coproc N { k --context gke_x_prodcluster delete pod x; } && wait"],
+    # PR #82 round 2 review (R2), each in the form bash 5.3 runs:
+    # F1/F2: $'…' decoded escape by escape (a bad \xZZ does not stop the rest;
+    # short \u/\U; octal only).
+    "ansi_c_bash": ["eval $'true\\ncoproc " + P + " # \\xZZ'", "eval $'\\u63oproc " + P + "'",
+                    "eval $'\\U63oproc " + P + "'", "eval $'\\143\\157\\160\\162\\157\\143 " + P + "'",
+                    "eval $'\\x63\\x6f\\x70\\x72\\x6f\\x63 " + P + "'", "eval $'c\\u006fproc " + P + " \\N{x}'",
+                    "eval $'\\cA;coproc " + P + "'", "bash -c $'\\x63oproc " + P + "'"],
+    # F3: `$` before a quote.
+    "dollar_quote": ["eval co$\"\"proc " + P, "eval co$''proc " + P, "eval \"co\"$''proc " + P],
+    # F4: brace expansion.
+    "brace": ["eval {co,kubectl\\ --context\\ gke_x_prodcluster\\ delete\\ pod\\ x\\;:}proc",
+              "eval {c,:}oproc " + P, "eval c{o,x}p{r,y}oc " + P, "eval co{p..p}roc " + P,
+              "eval {x,{c,y}o}proc " + P],
+    # Fail closed: a brace word past BRACE_BUDGET counts as coproc (no coproc here).
+    "brace_over_budget": ["eval echo " + "{a,b}" * 30 + "; " + P],
+    # F5: words built from expansions that may be empty.
+    "dynamic": ["eval \"co$x\"proc " + P, "eval co$@proc " + P, "eval co$*proc " + P, "eval co$(:)proc " + P,
+                "eval co`:`proc " + P, "eval co${x:-${y}}proc " + P, "bash -c 'eval co$1proc " + P + "' _ ''",
+                "eval co$((0))proc " + P, "eval co$(echo)proc " + P],
 }
 
 # Rounds 1-2 repros (PR #82 reviews).
@@ -70,6 +89,8 @@ NOT_COPROC = [
     "echo coprocess", "grep -n coprocs notes.txt", "git push origin HEAD:fix/coproc-prefix-77",
     "ls tests/test_coproc_77.py", "echo coproc_x", "echo xcoproc", "echo co proc", "echo co\\ proc",
     "kubectl --context dev get pods", "echo procco",
+    "curl -d '{\"a\":1,\"b\":[{\"c\":2,\"d\":3},{\"e\":4}]}' https://x", "ls {src,tests}/*.py",
+    "echo $'\\x41\\u0042'", "echo ${HOME}/proc", "echo {a,b}{c,d}", "cat /proc/cpuinfo",
 ]
 
 
@@ -166,6 +187,34 @@ def _repro_test(key):
 
 for _key in REPROS:
     setattr(CoprocHooks, "test_repro_" + _key, _repro_test(_key))
+
+
+class CoprocRound2Hooks(HookCase):
+    def test_guard_git_names_77_before_the_never_tier_rules(self):  # R1 L
+        out = self.run_hook({"session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                             "tool_input": {"command": "coproc true; gh pr merge 3 --admin"}, "cwd": self.dir},
+                            "guard-git.py")
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("#77", out["permissionDecisionReason"])
+
+    def test_director_direct_work_does_not_parse_a_coproc_line(self):  # R1 M
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "director_guard_77", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                              "hooks", "director-guard.py"))
+        dg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dg)
+        calls = []
+        real = dg.shellparse.all_commands_partial
+        dg.shellparse.all_commands_partial = lambda c: calls.append(c) or real(c)
+        try:
+            self.assertEqual(dg.direct_work("Bash", {"command": "coproc echo ok"}),
+                             [("coproc", "coproc echo ok")])
+            self.assertEqual(calls, [])
+            dg.direct_work("Bash", {"command": "echo ok"})
+            self.assertEqual(calls, ["echo ok"])
+        finally:
+            dg.shellparse.all_commands_partial = real
 
 
 class CoprocFalseDenies(HookCase):

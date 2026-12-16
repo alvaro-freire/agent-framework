@@ -273,13 +273,13 @@ def evaluate(command, cwd):
     """The strongest verdict over every simple command: deny beats ask. A
     `coproc` word in any spelling denies before any parse (#77)."""
     cwd = cwd or os.getcwd()
+    if shellparse is not None and shellparse.mentions_coproc(command):
+        return "deny", COPROC_MSG  # main() still runs never_tier if this raises
     hit = never_tier(command)
     if hit:
         return hit
     if shellparse is None:
         return None
-    if shellparse.mentions_coproc(command):
-        return "deny", COPROC_MSG
     try:
         cmds, unparsable = shellparse.all_commands_partial(command)
     except ValueError:

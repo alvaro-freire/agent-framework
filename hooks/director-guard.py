@@ -587,8 +587,8 @@ def direct_work(tool, inp, cwd=None):
                 found.append(("non-pm-launch", b[:200]))
     cmd = inp.get("command")
     if isinstance(cmd, str) and shellparse is not None and shellparse.mentions_coproc(cmd):
-        found.append(("coproc", cmd[:200]))  # #77: a coprocess is not modelled
-    if isinstance(cmd, str) and shellparse is not None:
+        found.append(("coproc", cmd[:200]))  # #77: a coprocess is not modelled, nor parsed
+    elif isinstance(cmd, str) and shellparse is not None:
         try:
             cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
         except ValueError:
