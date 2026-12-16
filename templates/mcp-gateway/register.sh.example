@@ -2,7 +2,8 @@
 # Usage: register.sh <name>
 # Point every Claude seat and Codex at gateway server <name> (a key of servers.json).
 # Seats: ~/.claude (default seat) plus each dir in CLAUDE_EXTRA_SEATS (space separated,
-# default ~/.claude-second; a seat without a .claude.json is skipped). Codex is skipped when `codex` is not installed.
+# default ~/.claude-second; a seat without a .claude.json is skipped). Codex is skipped when `codex` is not installed;
+# an existing [mcp_servers.<name>] table in ~/.codex/config.toml is replaced, not duplicated.
 # The gateway token is read from ~/.mcp-gateway/token at run time; it is never printed.
 set -e
 N=${1:?usage: register.sh <name>}
@@ -17,8 +18,29 @@ for D in "" ${=CLAUDE_EXTRA_SEATS-$HOME/.claude-second}; do
 done
 unset CLAUDE_CONFIG_DIR
 if command -v codex >/dev/null 2>&1; then
-  codex mcp remove "$N" >/dev/null 2>&1 || true
   mkdir -p "$HOME/.codex"
-  (umask 077; printf '\n[mcp_servers.%s]\nurl = "%s"\nhttp_headers = { Authorization = "Bearer %s" }\n' "$N" "$U" "$T" >> "$HOME/.codex/config.toml")
+  C="$HOME/.codex/config.toml"
+  # Drop an existing [mcp_servers.<name>] table (and its sub-tables) so a re-run replaces it.
+  if [ -f "$C" ]; then
+    (umask 077; python3 - "$C" "$N" <<'PY'
+import os, re, sys, tempfile
+path, name = sys.argv[1], sys.argv[2]
+head = re.compile(r"^\s*\[+\s*mcp_servers\s*\.\s*(?:\"([^\"]*)\"|([A-Za-z0-9_-]+))\s*(?:\.|\])")
+out, skip = [], False
+for line in open(path).read().splitlines(keepends=True):
+    if line.lstrip().startswith("["):
+        m = head.match(line)
+        skip = bool(m and (m.group(1) or m.group(2)) == name)
+    if not skip:
+        out.append(line)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))  # 0600
+with os.fdopen(fd, "w") as f:
+    f.write("".join(out))
+os.replace(tmp, path)
+PY
+    )
+  fi
+  (umask 077; printf '\n[mcp_servers.%s]\nurl = "%s"\nhttp_headers = { Authorization = "Bearer %s" }\n' "$N" "$U" "$T" >> "$C")
+  chmod 600 "$C"
 fi
 echo "registered $N"

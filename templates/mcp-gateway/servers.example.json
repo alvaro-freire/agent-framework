@@ -16,6 +16,30 @@
       "args": ["https://mcp.slack.com/mcp", "3403",
                "--static-oauth-client-info", "@__HOME__/.mcp-gateway/slack-client.json"],
       "env": { "MCP_REMOTE_CONFIG_DIR": "__HOME__/.mcp-gateway/auth" }
+    },
+    "github_account": {
+      "command": "__MCP_REMOTE__",
+      "args": ["https://api.githubcopilot.com/mcp/readonly", "--transport", "http-only", "--no-oauth",
+               "--header-command", "__HOME__/.mcp-gateway/github-auth.sh"],
+      "env": { "MCP_REMOTE_CONFIG_DIR": "__HOME__/.mcp-gateway/auth" }
+    },
+    "gmail": {
+      "command": "__MCP_REMOTE__",
+      "args": ["https://gmailmcp.googleapis.com/mcp/v1self", "--transport", "http-only", "--no-oauth",
+               "--header-command", "__HOME__/.mcp-gateway/google/auth-header.sh"],
+      "env": { "MCP_REMOTE_CONFIG_DIR": "__HOME__/.mcp-gateway/auth" }
+    },
+    "gdrive": {
+      "command": "__MCP_REMOTE__",
+      "args": ["https://drivemcp.googleapis.com/mcp/v1self", "--transport", "http-only", "--no-oauth",
+               "--header-command", "__HOME__/.mcp-gateway/google/auth-header.sh"],
+      "env": { "MCP_REMOTE_CONFIG_DIR": "__HOME__/.mcp-gateway/auth" }
+    },
+    "gcalendar": {
+      "command": "__MCP_REMOTE__",
+      "args": ["https://calendarmcp.googleapis.com/mcp/v1self", "--transport", "http-only", "--no-oauth",
+               "--header-command", "__HOME__/.mcp-gateway/google/auth-header.sh"],
+      "env": { "MCP_REMOTE_CONFIG_DIR": "__HOME__/.mcp-gateway/auth" }
     }
   }
 }

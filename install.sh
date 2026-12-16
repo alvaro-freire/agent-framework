@@ -126,8 +126,8 @@ if $mcpgw; then
       echo "warn   mcp-remote not found; servers.json points at $mcp_remote (npm i -g mcp-remote@0.18.3)"
     fi
     [ -x "$HOME/.local/bin/mcp-proxy" ] || echo "warn   $HOME/.local/bin/mcp-proxy not found (uv tool install mcp-proxy)"
-    mkdir -p "$gw/auth" "$agents"
-    chmod 700 "$gw" "$gw/auth"
+    mkdir -p "$gw/auth" "$gw/google" "$agents"
+    chmod 700 "$gw" "$gw/auth" "$gw/google"
     put() {  # put <template> <destination name> [render]
       local dst="$gw/$2"
       if [ -e "$dst" ]; then echo "keep   $dst"; return; fi
@@ -143,6 +143,10 @@ if $mcpgw; then
     put new-claude-seat.sh.example new-claude-seat.sh; chmod +x "$gw/new-claude-seat.sh"
     put servers.example.json servers.json render
     put slack-app-manifest.example.json slack-app-manifest.json
+    put github-auth.sh.example github-auth.sh; chmod 700 "$gw/github-auth.sh"
+    put google/oauth.py.example google/oauth.py; chmod 700 "$gw/google/oauth.py"
+    put google/login.sh.example google/login.sh; chmod 700 "$gw/google/login.sh"
+    put google/auth-header.sh.example google/auth-header.sh; chmod 700 "$gw/google/auth-header.sh"
     if [ -e "$gw/token" ]; then echo "keep   $gw/token"; else
       (umask 077; openssl rand -hex 32 > "$gw/token"); echo "wrote  $gw/token (random, 0600)"
     fi
