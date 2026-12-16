@@ -58,12 +58,18 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 - The person answers in the director's thread ("3: yes, 5: option B"). The
   director relays to PMs, quoting the answer.
 - Before reporting anything as pending, check it live. Lists from memory go stale.
-- A merge ask also carries one machine-readable line (write it with
-  `bin/merge-ask <pr-url> --after "<next step>" [--fallback <thread>]`, then finish your
-  turn; do not poll):
+- For client-facing PRs the Bash auto hook opens a watched line on successful
+  `gh pr create` with `readiness="not ready yet"`. The PM always runs
+  `bin/merge-ask <pr-url> --after "<next step>" [--fallback <thread>]` to refine
+  that line and mark it ready, or create it if missing. The hook accepts the final
+  command or a final `&&` chain. It skips ambiguous cases such as
+  `gh pr create; echo done`, `gh pr create | tee log` and possible early exits.
+  Finish without polling after a successful manual call. If it reports an earlier
+  merge, run post-merge steps now. If closed, stop waiting and use `--reopen`
+  only if the PR has reopened.
 
   ```
-     MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] state=open after="<next step>" asked=<UTC ISO minutes>
+     MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] state=open after="<next step>" asked=<UTC ISO minutes> [readiness="not ready yet"|ready]
   ```
 
   `bin/merge-watch` (a launchd job, every 2 minutes) rewrites that line in place when

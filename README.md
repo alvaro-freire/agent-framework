@@ -42,6 +42,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `skills/hands-on` | `/hands-on`: the user grants a director session 15 own-work calls |
 | `hooks/cleanup.py` | PreToolUse + PostToolUse + Stop + SubagentStop: records worktrees, clones, containers, clusters and servers an agent creates; blocks the stop until they're removed or kept with `leftover keep` |
 | `bin/leftover` | `leftover keep <id> <reason>`: keep a recorded item on purpose (signed, logged to the inbox); `leftover list` |
+| `hooks/auto-merge-ask.py` | PostToolUse Bash hook that opens a watched MERGE-ASK after a successful `gh pr create` outside `internal_repos` |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
 | `hooks/limits.py` | tells a session past its context limit (150k directors, 200k others) to refresh its handoff and keep working, and after a compaction to re-read it; marks live Claude runs; writes usage-limit deaths to the inbox under "Limits hit". Never blocks |
 | `hooks/effort-guard.py` | PreToolUse on `Agent` and `delegate_task`: denies the top effort level or `high`/`xhigh`/`max` effort (also the keyword in a brief, and an unset effort on a Claude `delegate_task`) without an `Effort: high because <reason>` line in the brief; logs every grant. Observe-only until its date |
@@ -63,8 +64,20 @@ A merge that needs a person gets a machine-readable line in the day's inbox, wri
 (no polling, never "tell me when it's merged"):
 
 ```
-MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] state=open after="<next step>" asked=<UTC ISO minutes>
+MERGE-ASK pr=<full PR url> thread=<$T3CODE_THREAD_ID|none> [fallback=<thread>] state=open after="<next step>" asked=<UTC ISO minutes> [readiness="not ready yet"|ready]
 ```
+
+The auto hook records `readiness="not ready yet"` and starts watching immediately.
+It recognizes direct `gh pr create` calls with separate, known flags and intact stdout.
+For reliable detection, run `gh pr create --body-file note.md` on its own with literal
+argument values. The hook accepts limited setup steps such as `cd` and a leading
+`S=/tmp/work` assignment for `$S/file` paths. Use `merge-ask` manually for other
+scripts, shell expansions, wrappers, clustered flags, or output redirection.
+A PM runs `merge-ask` to refine the same open line, refresh its timestamp and mark it ready.
+Automatic retries leave existing records alone. Manual calls after expiry start a fresh watch
+and preserve history. If the watcher already marked the PR merged or closed, manual calls
+exit nonzero and leave history intact. Run post-merge steps immediately for a merged PR.
+For a closed PR, stop waiting and use `--reopen` only if the PR has reopened.
 
 `bin/merge-watch` (a launchd job, every 2 minutes) rewrites that line in place when the PR is merged or
 closed: `state=merged sha=<merge commit> by=<login> at=<UTC> woke=sent` (`state` is
@@ -125,7 +138,8 @@ entry is a second floor under guard-git for the GitHub MCP server's merge tool
       { "matcher": "Agent|Task|SendMessage|mcp__t3-code__.*",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 }] },
       { "matcher": "Bash",
-        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 10 }] }
+        "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/cleanup.py\"", "timeout": 10 },
+                  { "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/auto-merge-ask.py\"", "timeout": 10 }] }
     ],
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/limits.py\"", "timeout": 5 }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/director-guard.py\"", "timeout": 5 },
