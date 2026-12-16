@@ -482,8 +482,9 @@ def free_command(c, cwd, moved=False):
 
 def free_bash(command, cwd=None):
     """True when every simple command in the line is bookkeeping. The cwd
-    never makes a command free; it only resolves relative paths."""
-    if shellparse is None:
+    never makes a command free; it only resolves relative paths. A `coproc`
+    word in any spelling is own work, before any parse (#77)."""
+    if shellparse is None or shellparse.mentions_coproc(command):
         return False
     cwd = cwd or "/"
     try:
@@ -594,7 +595,9 @@ def direct_work(tool, inp, cwd=None):
             elif not PM_BRIEF.match(b):
                 found.append(("non-pm-launch", b[:200]))
     cmd = inp.get("command")
-    if isinstance(cmd, str) and shellparse is not None:
+    if isinstance(cmd, str) and shellparse is not None and shellparse.mentions_coproc(cmd):
+        found.append(("coproc", cmd[:200]))  # #77: a coprocess is not modelled, nor parsed
+    elif isinstance(cmd, str) and shellparse is not None:
         try:
             cmds, _ = shellparse.all_commands_partial(cmd)  # keeps commands parsed before a bad `echo … | sh`
         except Exception:

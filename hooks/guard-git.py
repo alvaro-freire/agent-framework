@@ -266,6 +266,13 @@ UNPARSABLE_PIPED_MSG = (
 )
 
 
+COPROC_MSG = (
+    "This line has a `coproc` word (in some spelling). The guard does not model "
+    "coprocesses, so it cannot tell what the line runs (#77). Run the command "
+    "without `coproc`, e.g. in the background with `&`."
+)
+
+
 PARSE_ERROR_MSG = (
     "guard-git: can't parse this command line (unterminated or unsupported quoting), "
     "so it cannot tell whether it runs git or gh. Rewrite the quoting (plain quotes, "
@@ -300,8 +307,11 @@ MISSING_PARSER_MSG = (
 
 
 def evaluate(command, cwd):
-    """The strongest verdict over every simple command: deny beats ask."""
+    """The strongest verdict over every simple command: deny beats ask. A
+    `coproc` word in any spelling denies before any parse (#77)."""
     cwd = cwd or os.getcwd()
+    if shellparse is not None and shellparse.mentions_coproc(command):
+        return "deny", COPROC_MSG  # main() still runs never_tier if this raises
     hit = never_tier(command)
     if hit:
         return hit

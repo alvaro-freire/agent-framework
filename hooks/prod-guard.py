@@ -4286,8 +4286,12 @@ def evaluate(command, cfg, cwd=None, tainted_files=None):
     kind: self | secret | prod | prod-exec | terraform | exec-allowed (the last two logged only).
     `tainted_files` (a Taint): files that hold a secret (from earlier calls in
     the session). Files this command fills with a secret are added to it; files
-    it deletes or overwrites with something else are dropped from it."""
-    cmds = shellparse.all_commands(command)  # first: raises TooLarge before any full-input scan
+    it deletes or overwrites with something else are dropped from it.
+    A `coproc` word in any spelling is one `coproc` finding, before any parse
+    (#77): the line is denied, so it changes no tainted file."""
+    if shellparse.mentions_coproc(command):
+        return [("coproc", "the line has a `coproc` word, which this guard does not model (#77)")]
+    cmds = shellparse.all_commands(command)  # first parse: raises TooLarge before any full-input scan
     _OUTER_LINE_OK = outer_line_ok(command)
     cwd = cwd or "/"
     found, shell_vars, tf = [], {}, {}
@@ -4565,7 +4569,7 @@ def decide(data, cfg, findings):
     enforced = []
     gates = {}
     for kind, reason in findings:
-        if kind == "self":
+        if kind in ("self", "coproc"):
             on = True
         elif kind in ("secret", "store", "prod"):
             on = gates.setdefault("main", gate(cfg, "enforce_from", DEFAULT_ENFORCE_FROM, data))
@@ -4589,11 +4593,15 @@ def decide(data, cfg, findings):
         hint = STORE_HINT
     elif kinds == {"prod-exec"}:
         hint = EXEC_HINT
+    elif kinds == {"coproc"}:
+        hint = COPROC_HINT
     else:
         hint = PROD_HINT
     return "prod-guard: " + reason + ". " + hint
 
 
+COPROC_HINT = ("It cannot tell what the line runs. Run the command without `coproc`, "
+               "e.g. in the background with `&`.")
 MISSING_PARSER = ("prod-guard: hooks/lib/shellparse.py failed to import, so commands cannot be checked and "
                   "every shell call is denied. Reinstall the hooks (./install.sh) so hooks/lib sits next to "
                   "this file, then retry.")
