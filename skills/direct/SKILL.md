@@ -62,8 +62,16 @@ access using its own tools. Before a Claude launch run
 ~/.claude/bin/claude-inflight
 ```
 
-With `pm_advisory_concurrency` enabled in the pool, the allocator prefers spare seats.
-Treat Claude counts as advisory and never queue a PM solely for high local counts. Respect provider blocks, pins, eligibility and spending limits.
+With `resource_admission` enabled, every managed launch uses projected CPU,
+RAM and memory pressure. For a queued launch use one wake on capacity change
+or child completion, or a bounded host wake if supported. Retry preflight once,
+then hand off if blocked. Never poll, loop with sleeps or wrap allocation in a script.
+This supersedes older local instructions allowing direct launch after a wait.
+For confirmed model-specific saturation, omit only the affected model on
+that instance. Pass evidence to an existing PM for `model-throttle` recording
+per allocation.md or save it in the handoff. Keep all required pins.
+With either `resource_admission` or `pm_advisory_concurrency` enabled,
+treat Claude counts as advisory and never queue a PM solely for high local counts. Respect provider blocks, pins, eligibility and spending limits.
 Release on handoff, abandonment or failure using the returned bare 32-digit hex lease.
 
 ```bash
@@ -119,7 +127,9 @@ that line as direct work). Put these lines in it:
   Omit unavailable tiers. Never pass raw providers. Use implement, extract, design, debug
   or review as appropriate. For risky work use `--risk risky`. Follow review slot
   and pin requirements. Only `spawn` permits launch. Never bypass `manual` or
-  `queue`. Release on handoff, abandonment or failure. Follow the same opt-in
+  `queue`. With `resource_admission` enabled, local counts are advisory for
+  every role. Follow the single-wake queue protocol in allocation.md.
+  Release on handoff, abandonment or failure. Follow the same opt-in
   sampling, skip and outcome protocol for every child, including reviews.
 - Pick worker models by the work, not by price: well-defined, mechanical work on the normal tier; ill-defined
   work, design or hard debugging on the top tier, or a worker that spawns researchers first. Keep every chunk

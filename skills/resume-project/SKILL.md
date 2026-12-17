@@ -22,7 +22,7 @@ an opaque key. Never pass raw providers. Use `--risk risky` for risky work.
 echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog
 ```
 
-Only `spawn` permits launch with its exact target. With `pm_advisory_concurrency`
+Only `spawn` permits launch with its exact target. With `resource_admission` or `pm_advisory_concurrency`
 enabled, high local counts alone never block a PM. Verify actual host capabilities
 regardless of vendor. Include the direct skill's PM brief preflight instructions.
 

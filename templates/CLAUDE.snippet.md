@@ -37,3 +37,9 @@ and review constraints. Only `spawn` permits launch. Never bypass `manual` or
 Follow allocation.md for each non-sensitive handoff with the opt-in
 `clef-shadow` wrapper, including pins and PMs. Keep each request ID for
 the actual outcome at completion. Record local skips as directed.
+
+With `resource_admission` enabled, local concurrency counts are advisory for
+all managed roles. Keep host limits, provider blocks, pins and review gates.
+On queue use one capacity or completion wake, or one bounded host wake if
+supported. Retry preflight once on wake, otherwise hand off. Never poll or
+run sleep loops for allocation.

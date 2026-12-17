@@ -1,0 +1,169 @@
+"""Local macOS resource admission. The caller owns the allocation transaction."""
+import ctypes
+import re
+import subprocess
+import sys
+import time
+
+import dispatch
+
+GRACE = 20
+FLOORS = {role: (5, 4) for role in dispatch.TIERS}
+FLOORS.update(extract=(2, 2), implement=(4, 3))
+MAX_COST = (15, 12)
+PRESSURE = {"1": "normal", "2": "warning", "4": "critical"}
+
+
+def _ticks():
+    # HOST_CPU_LOAD_INFO returns aggregate user, system, idle and nice ticks.
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    counts = (ctypes.c_uint32 * 4)()
+    size = ctypes.c_uint32(4)
+    if lib.host_statistics(lib.mach_host_self(), 3, counts, ctypes.byref(size)) or size.value != 4:
+        raise ValueError
+    return tuple(counts)
+
+
+def _cpu(before, after):
+    delta = [end - start for start, end in zip(before, after)]
+    if len(delta) != 4 or min(delta) < 0 or not sum(delta):
+        raise ValueError
+    return 100 * (sum(delta) - delta[2]) / sum(delta)
+
+
+def _ram(stats, total):
+    # File-backed cache is reclaimable. Count physical compressor pages once.
+    def number(pattern):
+        values = re.findall(pattern, stats, re.MULTILINE)
+        if len(values) != 1:
+            raise ValueError
+        return int(values[0])
+
+    size = number(r"page size of (\d+) bytes")
+    used = sum(number(r"^" + key + r":\s*(\d+)\.$") for key in
+               ("Pages wired down", "Anonymous pages", "Pages occupied by compressor"))
+    if size not in (4096, 16384) or not 0 < used * size <= total:
+        raise ValueError
+    return 100 * used * size / total
+
+
+def _sample():
+    if sys.platform != "darwin":
+        raise ValueError
+
+    def read(*args):
+        return subprocess.check_output(args, timeout=1, stderr=subprocess.DEVNULL,
+                                       env={"LC_ALL": "C"}, text=True)
+
+    before = _ticks()
+    time.sleep(0.15)
+    cpu = _cpu(before, _ticks())
+    stats = read("/usr/bin/vm_stat")
+    total, level = read("/usr/sbin/sysctl", "-n", "hw.memsize",
+                        "kern.memorystatus_vm_pressure_level").split()
+    if level not in PRESSURE:
+        raise ValueError
+    return cpu, _ram(stats, int(total)), PRESSURE[level]
+
+
+def _reading():
+    try:
+        cpu, ram, pressure = _sample()
+        if 0 <= cpu <= 100 and 0 < ram <= 100 and pressure in PRESSURE.values():
+            return cpu, ram, pressure
+    except (AttributeError, OSError, subprocess.SubprocessError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _initialized(db):
+    return db is not None and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='resource_starts'").fetchone()
+
+
+def release(db, token_hash, now):
+    if _initialized(db):
+        db.execute("""UPDATE resource_starts SET expires=?, released=1
+                      WHERE token=? AND released=0 AND expires>?""", (now + GRACE, token_hash, now))
+
+
+def _reservations(db, now):
+    costs = FLOORS.copy()
+    count = cpu = ram = 0
+    if _initialized(db):
+        for role, c, r in db.execute("SELECT role,cpu,ram FROM resource_costs"):
+            if role not in FLOORS or not all(low <= x <= high for low, x, high in
+                                             zip(FLOORS[role], (c, r), MAX_COST)):
+                raise ValueError
+            costs[role] = (c, r)
+        count, cpu, ram = db.execute("""SELECT count(*),coalesce(sum(cpu),0),coalesce(sum(ram),0)
+                                        FROM resource_starts WHERE expires>?""", (now,)).fetchone()
+    return count, cpu, ram, costs
+
+
+def _band(cpu, ram, pressure):
+    if pressure != "normal" or max(cpu, ram) >= 90:
+        return "hard"
+    return "soft" if max(cpu, ram) >= 80 else "normal"
+
+
+def snapshot(db, now):
+    """Read-only even before the first allocation. Expose no lease identifiers."""
+    sample = _reading()
+    if sample is None:
+        return dict(action="manual", reason="resource-telemetry")
+    cpu, ram, pressure = sample
+    count, c, r, costs = _reservations(db, now)
+    return dict(cpu_pct=cpu, ram_pct=ram, pressure=pressure, band=_band(*sample),
+                reservations=count, reserved_cpu_pct=c, reserved_ram_pct=r,
+                estimates={role: dict(cpu_pct=x, ram_pct=y) for role, (x, y) in costs.items()})
+
+
+def _observe(db, now, cpu, ram, costs):
+    # One global delta per isolated launch, never process attribution. Overlapping
+    # starts invalidate both baselines, even if one expires before the next read.
+    row = db.execute("""SELECT role,started,base_cpu,base_ram FROM resource_starts
+                        WHERE base_cpu IS NOT NULL""").fetchone()
+    if not row or now - row[1] < 3:
+        return
+    role, started, old_cpu, old_ram = row
+    db.execute("UPDATE resource_starts SET base_cpu=NULL,base_ram=NULL")
+    delta = (cpu - old_cpu, ram - old_ram)
+    if now - started > GRACE or any(abs(x) > cap for x, cap in zip(delta, MAX_COST)):
+        return
+    # Smooth system noise and never train below the role's conservative floor.
+    costs[role] = tuple(max(low, .75 * last + .25 * max(low, x))
+                        for low, last, x in zip(FLOORS[role], costs[role], delta))
+    db.execute("INSERT OR REPLACE INTO resource_costs VALUES(?,?,?)", (role, *costs[role]))
+
+
+def admit(db, role, token_hash, expires, now):
+    """Under BEGIN IMMEDIATE reserve a start, or return a fixed decision."""
+    sample = _reading()
+    if sample is None:
+        return dict(action="manual", reason="resource-telemetry")
+    cpu, ram, pressure = sample
+    if pressure != "normal":
+        return dict(action="queue", reason="resource-pressure", retry_after_s=15)
+    if max(cpu, ram) >= 90:
+        return dict(action="queue", reason="resource-limit", retry_after_s=15)
+
+    db.execute("""CREATE TABLE IF NOT EXISTS resource_starts(
+        token TEXT PRIMARY KEY, role TEXT, started INTEGER, expires INTEGER,
+        cpu REAL, ram REAL, base_cpu REAL, base_ram REAL, released INTEGER)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS resource_costs(
+        role TEXT PRIMARY KEY, cpu REAL, ram REAL)""")
+    db.execute("DELETE FROM resource_starts WHERE expires<=?", (now,))
+    count, reserved_cpu, reserved_ram, costs = _reservations(db, now)
+    _observe(db, now, cpu, ram, costs)
+    c, r = costs[role]
+    projected = max(cpu + reserved_cpu + c, ram + reserved_ram + r)
+    margin = 1 if max(cpu + reserved_cpu, ram + reserved_ram) >= 80 else 0
+    if projected + margin >= 90:
+        return dict(action="queue", reason="resource-projected", retry_after_s=15)
+
+    if count:
+        db.execute("UPDATE resource_starts SET base_cpu=NULL,base_ram=NULL")
+    db.execute("INSERT INTO resource_starts VALUES(?,?,?,?,?,?,?,?,0)",
+               (token_hash, role, now, expires, c, r, None if count else cpu, None if count else ram))
+    return None
