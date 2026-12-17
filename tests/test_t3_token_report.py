@@ -87,6 +87,38 @@ class TokenReport(unittest.TestCase):
         self.assertEqual((row["runs"], row["followup_runs"], row["repeat_attempts"]), (1, 1, 1))
         self.assertIsNone(result["review_rounds"])
 
+    def test_vendor_runs_and_linked_outcomes_are_separate(self):
+        self.db.executescript(f"""
+            ALTER TABLE {PREFIX}runs ADD COLUMN provider;
+            ALTER TABLE {PREFIX}runs ADD COLUMN status;
+            UPDATE {PREFIX}runs SET provider='codex',status='completed',completed_at='{END}';
+            INSERT INTO {PREFIX}runs VALUES('private-child','{START}','{END}',1,'codex','failed');
+            INSERT INTO {PREFIX}subagents VALUES('private-other','private-root','{START}',NULL,
+                'app_owned','private-provider','{{}}');
+        """)
+        self.log(f".codex/sessions/{SESSION}.jsonl", [event(START, 23)])
+        shadow = self.home / "shadow.db"
+        db = sqlite3.connect(shadow)
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE child_links(id, child_hash)")
+        db.execute("CREATE TABLE trials(id, result, synthetic)")
+        for child, synthetic in (("private-child", 0), ("private-other", 1)):
+            db.execute("INSERT INTO child_links VALUES(?,?)", (digest(child), digest(child)))
+            db.execute("INSERT INTO trials VALUES(?,?,?)", (digest(child), "rework", synthetic))
+        db.commit()
+        buckets = self.report("--shadow-db", shadow)["by_vendor"]
+        codex = buckets["codex"]
+        self.assertEqual((codex["fresh_runs"], codex["continued_runs"]), (1, 1))
+        self.assertEqual((codex["completed_runs"], codex["failed_runs"]), (1, 1))
+        self.assertEqual(codex["usage"]["total"], 23)
+        self.assertEqual(codex["outcomes"], dict(first_pass=0, failed=0, rework=1, unknown=0))
+        self.assertEqual(buckets["unknown"]["outcomes"]["unknown"], 1)
+        self.db.execute(f"UPDATE {PREFIX}runs SET provider='claudeAgent' WHERE ordinal=2")
+        buckets = self.report()["by_vendor"]
+        self.assertEqual(buckets["mixed"]["runs"], 2)
+        self.assertEqual(buckets["mixed"]["outcomes"]["unknown"], 1)
+        self.assertIsNone(buckets["codex"]["usage"])
+
     def test_native_and_missing(self):
         payload = dict(nativeTaskRef=dict(nativeId="task:secret"),
                        prompt="Act as the review sub-agent for private-task")

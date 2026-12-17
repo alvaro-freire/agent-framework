@@ -19,7 +19,12 @@ tools and enforce the same rules even without hooks. Follow
 `~/.claude/agent-framework/docs/efficient-workflow.md` and, before each managed
 T3 choice with an enabled pool, `~/.claude/agent-framework/docs/allocation.md`.
 Only `spawn` permits launch with its exact target. Release on handoff or failure
-and follow the guide for sampling and outcomes.
+and follow the guide for sampling and outcomes. Include the known child thread
+ID locally for each opted-in, non-sensitive sample and record its actual result.
+Managed allocation overrides house preferences. Where the host permits, reuse a
+suitable same-task worker or PM on either vendor. Relaunching a finished child
+requires normal preflight and an exact matching `spawn`, even on the same thread.
+Reviews and rechecks always require fresh context.
 
 With `resource_admission` enabled, local concurrency counts are advisory for
 all managed roles. Keep host limits, provider blocks, pins and review gates.

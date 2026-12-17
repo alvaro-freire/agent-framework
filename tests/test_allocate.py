@@ -444,6 +444,41 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self.sampled("pm", "none", *opts, "--available", "absent")["reason"],
                          "no-eligible-instance")
 
+    def test_resource_ranking(self):
+        self.resources()
+        config = json.loads(self.pool.read_text())
+        config["instances"].append(dict(id="claudeAgent_more", vendor="claude", slots=3))
+        self.pool.write_text(json.dumps(config))
+
+        def choose(role, key="gamma", *flags):
+            row = self.sampled(role, key, "--risk", "small", *flags)
+            self.assertTrue(self.cli("release", row["lease"])["released"])
+            return row["target"]["providerInstanceId"]
+
+        for role in ("design", "debug", "director", "extract"):
+            flags = ("--available", "codex_private", "--available", "claudeAgent_2")
+            self.assertEqual(choose(role, "alpha", *flags), "codex_private")
+            self.assertEqual(choose(role, "gamma", *flags), "claudeAgent_2")
+
+        def add(name, count, status):
+            self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs VALUES " +
+                     ",".join([f"('{name}','{status}')"] * count))
+
+        add("claudeAgent_more", 5, "queued")
+        add("codex_private", 1, "running")
+        self.assertEqual(choose("implement"), "codex_private")
+        self.assertEqual(choose("implement", "pin", "--vendor", "claude"), "claudeAgent_2")
+        add("codex_private", 1, "running")
+        self.assertEqual(choose("implement"), "claudeAgent_2")
+        self.sql(self.source, "DELETE FROM orchestration_v2_projection_runs "
+                              "WHERE provider_instance_id='codex_private'")
+        add("codex_private", 1, "running")
+        subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
+                       input=json.dumps(dict(instance="claudeAgent_more", state="exhausted")),
+                       env=self.env, text=True, capture_output=True, check=True)
+        self.assertEqual(choose("implement"), "claudeAgent_2")
+        self.assertEqual(choose("pm"), "claudeAgent_2")
+
     def test_resources_concurrent_reservations(self):
         self.resources()
         def choose(index):
