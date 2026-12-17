@@ -78,7 +78,7 @@ def read_catalog():
     return catalog
 
 
-def instances():
+def load_pool():
     try:
         return read_pool()
     except OSError:
@@ -92,7 +92,10 @@ def read_pool():
     if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
         raise OSError
     config = json.loads(path.read_text(), object_pairs_hook=unique_object)
-    if not isinstance(config, dict) or set(config) != {"instances"} or not isinstance(config["instances"], list):
+    if not isinstance(config, dict) or set(config) - {"instances", "pm_advisory_concurrency"}:
+        raise ValueError
+    advisory = config.get("pm_advisory_concurrency", False)
+    if type(advisory) is not bool or not isinstance(config.get("instances"), list):
         raise ValueError
     pool = {}
     for entry in config["instances"]:
@@ -104,7 +107,7 @@ def read_pool():
                 or name in pool or type(slots) is not int or not 1 <= slots <= 16):
             raise ValueError
         pool[name] = vendor, slots
-    return pool
+    return pool, advisory
 
 
 def live_load():
@@ -177,7 +180,7 @@ def allocate(db, args):
 
     catalog = args.catalog
     tier = TIERS[args.role]
-    pool = instances()
+    pool, pm_advisory = load_pool()
     if catalog and catalog.keys() - pool.keys():
         raise InvalidInput("unknown-catalog-instance")
     if args.instance and (args.instance not in pool or
@@ -213,17 +216,17 @@ def allocate(db, args):
         if args.warm:
             return {"action": "inline"}
         count = load[name] + reserved[key]
-        if count >= slots - int(not review and slots > 1):
-            continue
-        if kind == "claude" and claude >= (6 if review else 5):
+        overflow = (count >= slots - int(not review and slots > 1)
+                    or (kind == "claude" and claude >= (6 if review else 5)))
+        if overflow and not (args.role == "pm" and pm_advisory):
             continue
         prefer = "codex" if args.role == "implement" else "claude"
-        options.append((count / slots, kind != prefer, name))
+        options.append((overflow, count / slots, kind != prefer, name))
     if existing:
         return {"action": "manual", "reason": "existing-lease"}
     if not options:
         return QUEUE
-    name = min(options)[2]
+    name = min(options)[-1]
     kind = pool[name][0]
     token = secrets.token_hex(16)
     expires = now + 120

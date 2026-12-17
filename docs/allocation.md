@@ -23,6 +23,13 @@ Use the actual T3 instance IDs, not account names. Each instance has 1–16
 slots. Disable by moving the pool file aside. The original host rules and
 [shadow tools](dispatch.md) still work. No changes to hooks or credentials.
 
+An optional top-level `"pm_advisory_concurrency": true` in `pool.json` (default
+`false`) lets the allocator prefer spare seats and then overcommit local slots
+for PMs only. High local counts alone no longer require a PM to queue. All
+other roles retain their limits. Check actual host capabilities for GitHub
+and cluster access regardless of vendor. Provider blocks, eligibility, pins,
+risk checks, spending limits and the requirement for `spawn` still apply.
+
 ## Caller protocol
 
 For a configured pool and managed T3 choice use
@@ -61,16 +68,44 @@ save the blocker and wake condition. Never bypass it by launching directly.
 | implement (also implementer) | `{"INSTANCE_ID":{"normal":"LIVE_ID"}}` |
 | design, debug, pm, director, review | `{"INSTANCE_ID":{"top":"LIVE_ID"}}` |
 
-```sh
-# LIVE_CATALOG is a file of verified tiers, e.g.
-# {"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}
-a="$HOME/.claude/agent-framework/tools/dispatch/allocate"
-"$a" pm repo42-plan-v1 --risk small --catalog < "$LIVE_CATALOG"
-"$a" implement repo42-unit7-v1 --risk small --catalog < "$LIVE_CATALOG"
-"$a" extract repo42-map-v1 --risk small --vendor claude --catalog < "$LIVE_CATALOG"
-"$a" review repo42-pr8-v1 --risk risky --head "$HEAD_SHA" --author codex --slot primary --fresh --catalog < "$LIVE_CATALOG"
-"$a" release "$LEASE"
+### Director coordination
+
+Run each applicable line as a separate Bash call with literal substitutions.
+These forms stay available after three own-work calls without `/hands-on`.
+Only successful delegation resets the count. Avoid aliases, environment
+settings, variables, files and chained commands. Use top only. Before
+`--catalog` insert any required flags in order (`--vendor claude` or
+`--vendor codex`, `--instance ID`, `--head FULL_SHA`).
+
+```bash
+echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog
 ```
+
+Only after `spawn`, check local concurrency before launching a Claude PM.
+With `pm_advisory_concurrency` enabled, this check is advisory.
+
+```bash
+~/.claude/bin/claude-inflight
+```
+
+On handoff, abandonment or failure, substitute the bare 32-digit hex lease.
+See [sampling rules](#optional-shadow-sample-after-handoff) for follow-up calls.
+
+```bash
+~/.claude/agent-framework/tools/dispatch/allocate release LEASE
+```
+
+### Other roles
+
+For non-director callers, substitute verified tiers and a full review head.
+
+```sh
+echo '{"INSTANCE_ID":{"normal":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate implement repo42-unit7-v1 --risk small --catalog
+echo '{"INSTANCE_ID":{"small":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate extract repo42-map-v1 --risk small --vendor claude --catalog
+echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate review repo42-pr8-v1 --risk risky --head HEAD_SHA --author codex --slot primary --fresh --catalog
+```
+
+### Launch and release for all roles
 
 3. Only `spawn` authorizes proceeding to the host's normal launch checks.
    With `--catalog` supply JSON
@@ -153,11 +188,10 @@ The local tool hashes it and excludes it from both predictions. Never pass
 leases, briefs, account names, provider IDs, model IDs or credentials.
 
 ```sh
-s="$HOME/.claude/dispatch/clef-shadow"
-# Replace example7 and CHILD_THREAD throughout. Omit child_thread_id if unknown.
-echo '{"request_id":"example7","child_thread_id":"CHILD_THREAD","role":"review","risk":"risky","scope":"single","complexity":"moderate","parent":{"tier":"top","effort":"medium"}}' | "$s"
+# Substitute the spawn request ID and actual values. Omit child_thread_id if unknown.
+echo '{"request_id":"REQUEST_ID","child_thread_id":"CHILD_THREAD","role":"pm","risk":"small","scope":"single","complexity":"moderate","parent":{"tier":"top","effort":"medium"}}' | ~/.claude/dispatch/clef-shadow
 # At final disposition record the actual result even if a prediction failed.
-echo '{"request_id":"example7","result":"first_pass","tokens":8200}' | "$s" outcome
+echo '{"request_id":"REQUEST_ID","result":"first_pass","tokens":8200}' | ~/.claude/dispatch/clef-shadow outcome
 ```
 
 Record first_pass, rework or failed as defined in the guide, omitting
@@ -180,9 +214,8 @@ unsampled spawn record one local skip using `sensitive`, `abandoned` or
 recorded before a wrapper failure, still record the actual outcome locally.
 
 ```sh
-d="$HOME/.claude/agent-framework/tools/dispatch/shadow"
-echo '{"request_id":"example8","reason":"unavailable"}' | "$d" skip
-"$d" report
+echo '{"request_id":"REQUEST_ID","reason":"unavailable"}' | ~/.claude/agent-framework/tools/dispatch/shadow skip
+~/.claude/agent-framework/tools/dispatch/shadow report
 ```
 
 Local counts are best effort after each decision, including parser errors.

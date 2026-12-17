@@ -28,8 +28,11 @@ Every tool call in a director session is one of three kinds:
               dir (not ~/.claude/state); Slack and Artifact reads; other T3 tools
               except preview/device; ToolSearch, Skill, TodoWrite,
               AskUserQuestion, waits. Every tool with a `command` (Bash,
-              Monitor, PowerShell) is classified like Bash; ~/.claude/bin
-              scripts are not free, except ~/.claude/bin/slack-wait.sh. `python3 -I -` / `python3 -I -c`
+              Monitor, PowerShell) gets the shell checks. Only Bash gets the
+              standalone forms in docs/allocation.md for claude-inflight,
+              PM allocation, lease release and shadow request/outcome/skip.
+              The only other free ~/.claude/bin script is slack-wait.sh.
+              `python3 -I -` / `python3 -I -c`
               is free only when lib/pysafe.py proves the script safe (stdlib allowlist, no exec/eval/
               subprocess/os.system/removal, every open()/Path() path a literal that is a free path;
               sys.argv and relative paths are unresolvable, so own; plain `python3 -`/`-c` is own work: only `-I` ignores a planted cwd module). A Bash line is free only when every
@@ -480,7 +483,82 @@ def free_command(c, cwd, moved=False):
     return any(op in (">", ">>") for op, _fd, _t in c.redirects)  # `cat >> inbox <<EOF`
 
 
-def free_bash(command, cwd=None):
+# Match the entire original Bash line. A parsed argv loses wrappers, assignments,
+# substitutions and quoting. Never add these tools to the per-command allowlist.
+DISPATCH = "~/.claude/agent-framework/tools/dispatch/"
+CLEF = "~/.claude/dispatch/clef-shadow"
+INSTANCE = r"(?:claudeAgent|codex)(?:_[a-zA-Z0-9_-]+)?"
+PM_ALLOCATE = re.compile(
+    re.escape(DISPATCH) + r"allocate pm [a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127} --risk (?:small|risky)"
+    r"(?: --vendor (?:claude|codex))?(?: --instance " + INSTANCE + r")?"
+    r"(?: --head [a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?)? --catalog"
+)
+JSON_PIPE = re.compile(r"(?:echo|printf '%s\\n') '([^'\\\r\n]+)' \| (.+)")
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
+
+
+def valid_pm_catalog(data):
+    # The allocator still checks pool membership and selects an eligible seat.
+    return all(
+        re.fullmatch(INSTANCE, name) and isinstance(tiers, dict)
+        and set(tiers) <= {"small", "normal", "top"}
+        and all(isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}", model)
+                for model in tiers.values())
+        for name, tiers in data.items()
+    )
+
+
+def valid_pm_shadow(target, data):
+    request = data.pop("request_id", None)
+    if not isinstance(request, str) or not re.fullmatch("[a-f0-9]{32}", request):
+        return False
+    if target == DISPATCH + "shadow skip":
+        return set(data) == {"reason"} and data["reason"] in ("sensitive", "abandoned", "unavailable")
+    if target == CLEF + " outcome":
+        tokens = data.pop("tokens", 0)
+        return (set(data) == {"result"} and data["result"] in ("first_pass", "rework", "failed")
+                and type(tokens) is int and 0 <= tokens < 2**63)
+    if target != CLEF:
+        return False
+    if "child_thread_id" in data:
+        child = data.pop("child_thread_id")
+        if not isinstance(child, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:%-]{0,511}", child):
+            return False
+    parent = data.pop("parent", None)
+    return (set(data) == {"role", "risk", "scope", "complexity"} and data["role"] == "pm"
+            and data["risk"] in ("small", "risky") and data["scope"] in ("single", "multi", "cross_repo")
+            and data["complexity"] in ("routine", "moderate", "novel")
+            and isinstance(parent, dict) and set(parent) == {"tier", "effort"}
+            and parent["tier"] in ("small", "normal", "top") and parent["effort"] in ("low", "medium", "high"))
+
+
+def pm_bookkeeping(command):
+    if command == "~/.claude/bin/claude-inflight":
+        return True
+    if re.fullmatch(re.escape(DISPATCH) + r"allocate release [a-f0-9]{32}", command):
+        return True
+    match = JSON_PIPE.fullmatch(command)
+    if not match:
+        return False
+    raw, target = match.groups()
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if PM_ALLOCATE.fullmatch(target):
+        return valid_pm_catalog(data)
+    return valid_pm_shadow(target, data)
+
+
+def free_bash(command, cwd=None, *, allow_pm=False):
     """True when every simple command in the line is bookkeeping. The cwd
     never makes a command free; it only resolves relative paths. A `coproc`
     word in any spelling is own work, before any parse (#77)."""
@@ -491,6 +569,8 @@ def free_bash(command, cwd=None):
         cmds = shellparse.all_commands(command)
     except Exception:  # unparsable or a parser crash: not free
         return False
+    if allow_pm and pm_bookkeeping(command):
+        return True
     moved = False  # a cd or an assignment earlier in the line
     for c in cmds:
         if c.argv and c.name == "cd":
@@ -665,7 +745,10 @@ def classify(tool, inp, cwd=None):
         path = inp.get("file_path") or inp.get("notebook_path") or inp.get("path")
         return "free" if free_path(path) else "own"
     if isinstance(inp.get("command"), str):  # Bash, Monitor, PowerShell, any shell runner
-        return "free" if free_bash(inp.get("command") or "", cwd) else "own"
+        allow_pm = (tool == "Bash" and set(inp) <= {"command", "description", "timeout", "run_in_background"}
+                    and inp.get("run_in_background", False) is False
+                    and isinstance(inp.get("description", ""), str) and type(inp.get("timeout", 0)) is int)
+        return "free" if free_bash(inp["command"], cwd, allow_pm=allow_pm) else "own"
     return "own"
 
 

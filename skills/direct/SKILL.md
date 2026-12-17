@@ -21,7 +21,7 @@ You never run scouts, reviewers or implementers, `gh pr merge` or any other gh w
 "Merge yourself" from the person means an agent merges without asking: the PM does it (internal repos, CLAUDE.md
 § Autonomy). Relay the instruction to the PM. The `director-guard` hook logs every direct-work call it sees.
 When a PM reports a PR waiting for the person's merge (client-facing repo, or an admin-bypass case), the PM (never you:
-the director runs no `~/.claude/bin` script except `slack-wait.sh`) writes the MERGE-ASK line with
+the director runs no `~/.claude/bin` script except `slack-wait.sh` and `claude-inflight`) writes the MERGE-ASK line with
 `~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <your $T3CODE_THREAD_ID>`. Put your own
 `$T3CODE_THREAD_ID` in the PM brief for that. The `merge-watch` job is the guarantee. Never write "tell me when it's merged" or ask the person to say "merged". The `ask-guard` Stop
 hook flags that phrase and yes/no permission questions on Do-tier work.
@@ -29,19 +29,59 @@ hook flags that phrase and yes/no permission questions on Do-tier work.
 Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
 `limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context.
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
-For managed T3 choices with a configured pool, follow
-`~/.claude/agent-framework/docs/allocation.md` before each PM launch. Run
-`~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog`
-with a verified tier map on stdin
-`{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`.
-Omit unavailable tiers. Never pass raw providers. Classify risk first, using `--risk risky`
-when applicable. Respect pins and guard budgets. Only `spawn` permits launch.
-Never bypass `manual` or `queue`. Release on handoff, abandonment or failure.
-Follow allocation.md for each non-sensitive handoff with the opt-in
-`clef-shadow` wrapper, including pins and PMs. Keep each request ID for
-the actual outcome at completion. Record local skips as directed.
-Local concurrency only: run `~/.claude/bin/claude-inflight` before starting a Claude PM; stagger PM starts.
-Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
+
+## PM launch
+
+For managed T3 choices with a configured pool, apply
+`~/.claude/agent-framework/docs/allocation.md` before each launch. Reuse the
+protocol below to avoid repeated guide reads against the own-work budget.
+Run each applicable line in its own Bash call. These forms remain available after
+three own-work calls without `/hands-on`. Only successful delegation resets the count.
+Use literal values, no aliases, environment settings, variables, files or chained commands.
+
+Classify risk first. Replace KEY with an opaque work key and include only verified live
+`top` choices for PMs (`{}` if none). Never pass raw providers. Use `--risk risky` when
+required. Insert required pins before `--catalog` in order, `--vendor claude` or
+`--vendor codex`, then `--instance ID` if applicable. Either pin can stand alone. For revision-specific
+work add `--head FULL_SHA` after any pins, before `--catalog`.
+
+```bash
+echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog
+```
+
+Only `spawn` permits launch. Use its exact target once. Join existing work on `join`,
+save a wake condition on `queue` and reconcile `manual`. Verify actual GitHub and
+cluster access where needed regardless of vendor. Before a Claude launch run
+
+```bash
+~/.claude/bin/claude-inflight
+```
+
+With `pm_advisory_concurrency` enabled in the pool, the allocator prefers spare seats.
+Treat Claude counts as advisory and never queue a PM solely for high local counts. Respect provider blocks, pins, eligibility and spending limits.
+Release on handoff, abandonment or failure using the returned bare 32-digit hex lease.
+
+```bash
+~/.claude/agent-framework/tools/dispatch/allocate release LEASE
+```
+
+For opt-in `clef-shadow` sampling, note your proposed tier and effort before preflight.
+Send one request after confirmed handoff and release.
+For each non-sensitive PM including pins, use the actual spawn request ID, child
+thread ID (omit if unknown) and classifications. Record the actual outcome later
+(omit unknown tokens). Use the last line only for a local skip instead of a request,
+for `sensitive`, `abandoned` or `unavailable`. Without a request ID omit all three.
+Predictions never change routing.
+
+```bash
+echo '{"request_id":"REQUEST_ID","child_thread_id":"CHILD_THREAD","role":"pm","risk":"small","scope":"single","complexity":"moderate","parent":{"tier":"top","effort":"medium"}}' | ~/.claude/dispatch/clef-shadow
+echo '{"request_id":"REQUEST_ID","result":"first_pass","tokens":8200}' | ~/.claude/dispatch/clef-shadow outcome
+echo '{"request_id":"REQUEST_ID","reason":"unavailable"}' | ~/.claude/agent-framework/tools/dispatch/shadow skip
+```
+
+## Coordination
+
+Stagger Claude PM starts. Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
 Effort: every Claude agent runs at medium. High only for hard debugging, security review or design, and the
 brief then has a line `Effort: high because <reason>`; the `effort-guard` hook denies high without it.
 Claude `delegate_task` always gets `target.options` `effort: medium` (unset inherits the parent's or the model

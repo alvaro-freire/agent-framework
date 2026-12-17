@@ -326,6 +326,61 @@ class DirectorGuard(HookCase):
         self.tool("Agent", {"prompt": "do it"}, hook_event_name="PostToolUse", tool_response={})
         self.assertIsNone(self.own())
 
+    def test_pm_bookkeeping_at_exhausted_budget(self):
+        self.prompt("/direct x")
+        for _ in range(3):
+            self.assertIsNone(self.own())
+        self.assertIsNotNone(self.own())
+        dispatch = "~/.claude/agent-framework/tools/dispatch/"
+        wrapper = "~/.claude/dispatch/clef-shadow"
+        token = "abcdef01" * 4
+        catalog = '{"claudeAgent_2":{"top":"LIVE"},"claudeAgent":{"top":"LIVE"}}'
+        pm = f"echo '{catalog}' | {dispatch}allocate pm agentes-2026-12-17-steps-v1 --risk small --vendor claude --catalog"
+        release = dispatch + "allocate release " + token
+        sample = dict(request_id=token, role="pm", risk="small", scope="single",
+                      complexity="moderate", parent=dict(tier="top", effort="medium"))
+
+        def pipe(payload, target=wrapper):
+            return f"echo '{json.dumps(payload)}' | {target}"
+
+        for cmd in [
+            pm, r"printf '%s\n' '{}' | " + dispatch + "allocate pm x --risk risky --catalog",
+            pm.replace("--vendor claude", "--instance claudeAgent_2 --head " + "a" * 40),
+            "~/.claude/bin/claude-inflight", release, pipe(sample),
+            pipe(dict(sample, child_thread_id="thread:delegated-task:command%3Amcp%3A1")),
+            pipe(dict(request_id=token, result="first_pass", tokens=8200), wrapper + " outcome"),
+            pipe(dict(request_id=token, result="failed"), wrapper + " outcome"),
+            pipe(dict(request_id=token, reason="unavailable"), dispatch + "shadow skip"),
+        ]:
+            with self.subTest(cmd=cmd):
+                inp = dict(command=cmd, description="PM handoff", timeout=1000, run_in_background=False)
+                self.assertIsNone(self.tool("Bash", inp))
+                self.tool("Bash", inp, hook_event_name="PostToolUse", tool_response={})
+        self.assertIsNotNone(self.own())
+
+        for cmd in [
+            pm.replace(" pm ", " implement "), pm.replace("--risk small ", ""),
+            pm.replace("--vendor claude", "--warm"), pm.replace("--catalog", ""),
+            pm.replace("--catalog", "--catalog --catalog"), pm.replace("small", "small --risk small"),
+            pm.replace(catalog, '[]'), pm.replace(catalog, '{"providers":[]}'),
+            pm.replace(catalog, '{"codex":{"top":"A","top":"B"}}'),
+            pm.replace("LIVE", "$(id)"), pm.replace("LIVE", "a'$(id)'b"),
+            pm.replace("~/.claude", "/tmp/.claude"), pm.replace("echo", "env echo"),
+            "HOME=/tmp " + pm, "cd /tmp && " + pm, pm + " | cat", pm + " > /tmp/x",
+            pm + "\ngit status", pm + " && true", pm + " # comment", "coproc " + pm,
+            release[:-1], release + " extra", "~/.claude/bin/claude-inflight --list",
+            pipe(dict(sample, role="review")), pipe(dict(sample, extra="brief")),
+            pipe(dict(sample, parent=[])), pipe(dict(sample, request_id="example")),
+            pipe(dict(request_id=token, result="failed", tokens=True), wrapper + " outcome"),
+            pipe(dict(request_id=token, reason="retry"), dispatch + "shadow skip"),
+            pipe(sample, dispatch + "shadow request"),
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.tool("Bash", {"command": cmd}))
+        self.assertIsNotNone(self.tool("Monitor", {"command": pm}))
+        self.assertIsNotNone(self.tool("Bash", {"command": pm, "run_in_background": True}))
+        self.assertIsNotNone(self.tool("Bash", {"command": pm, "env": {"HOME": "/tmp"}}))
+
     def test_t3_delegate_resets(self):
         self.prompt("<command-name>/resume-project</command-name> myproject")
         for _ in range(3):

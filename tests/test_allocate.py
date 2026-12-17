@@ -288,6 +288,67 @@ class Allocate(unittest.TestCase):
                                   "claudeAgent_2")["action"], "queue")
         self.assertEqual(self.cli(*opts, "--instance", "codex_private")["action"], "spawn")
 
+    def set_advisory(self, value):
+        config = json.loads(self.pool.read_text())
+        config["pm_advisory_concurrency"] = value
+        self.pool.write_text(json.dumps(config))
+
+    def test_pm_concurrency_requires_explicit_boolean(self):
+        self.sql(self.source, """INSERT INTO orchestration_v2_projection_runs VALUES
+            ('codex_private','running'), ('codex_private','queued')""")
+        args = ("pm", "job", "--risk", "small", "--vendor", "codex")
+        self.assertEqual(self.cli(*args)["action"], "queue")
+        self.set_advisory(False)
+        self.assertEqual(self.cli(*args)["action"], "queue")
+        for value in (1, 0, "true", None, [], {}):
+            self.set_advisory(value)
+            self.assertEqual(self.cli(*args)["reason"], "invalid-pool")
+        self.set_advisory(True)
+        self.assertEqual(self.cli(*args)["action"], "spawn")
+        self.assertEqual(self.cli("pm", "next", "--risk", "small", "--vendor", "codex")["action"], "spawn")
+
+    def test_pm_shared_cap_prefers_normal_capacity_and_keeps_pins(self):
+        self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs VALUES " +
+                 ",".join(["('claudeAgent','queued')"] * 5 + ["('codex_private','running')"]))
+        args = ("--risk", "small", "--instance", "claudeAgent_2")
+        self.assertEqual(self.cli("pm", "pinned", *args)["action"], "queue")
+        self.set_advisory(True)
+        self.assertEqual(self.cli("pm", "free", "--risk", "small")["vendor"], "codex")
+        self.assertEqual(self.cli("pm", "pinned", *args)["vendor"], "claude")
+        self.assertEqual(self.cli("pm", "conflict", *args, "--vendor", "codex")["reason"], "pin-conflict")
+        self.assertEqual(self.cli("pm", "absent", *args, "--available", "codex_private")["action"], "queue")
+        self.assertEqual(self.cli("pm", "risk", "--risk", "risky")["reason"], "risk-policy")
+        self.assertEqual(self.cli("director", "other", *args)["action"], "queue")
+
+    def test_pm_overflow_balances_leases_and_keeps_other_caps(self):
+        self.set_advisory(True)
+        self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs VALUES " +
+                 ",".join(["('claudeAgent_2','running')", "('codex_private','queued')"] * 3))
+        with ThreadPoolExecutor(5) as pool:
+            rows = list(pool.map(lambda _: self.cli("pm", "same", "--risk", "small"), range(5)))
+        self.assertCountEqual([row["action"] for row in rows], ["spawn"] + ["join"] * 4)
+        first = next(row for row in rows if row["action"] == "spawn")
+        self.assertEqual(first["vendor"], "claude")
+        self.assertEqual(self.cli("pm", "next", "--risk", "small")["vendor"], "codex")
+        self.assertTrue(self.cli("release", first["lease"])["released"])
+        for role in ("director", "implement", "design", "debug", "extract"):
+            self.assertEqual(self.cli(role, role, "--risk", "small")["action"], "queue")
+        self.assertEqual(self.cli("review", "pr", "--risk", "small", "--author", "claude",
+                                  "--fresh", "--slot", "primary", "--head", "a"*40)["action"], "queue")
+
+    def test_advisory_pm_still_requires_capacity_recovery_and_live_tier(self):
+        self.set_advisory(True)
+        args = [sys.executable, "-IB", TOOL, "pm", "job", "--risk", "small", "--catalog"]
+        def choose(tier):
+            catalog = {"claudeAgent_2": {tier: "choice"}}
+            return json.loads(subprocess.check_output(args, input=json.dumps(catalog).encode(), env=self.env))
+        for state in ("exhausted", "throttled", "available"):
+            subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
+                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=1)),
+                           env=self.env, text=True, capture_output=True, check=True)
+            self.assertEqual(choose("normal")["action"], "queue")
+            self.assertEqual(choose("top")["action"], "spawn" if state == "available" else "queue")
+
     def test_explicit_capacity_and_shared_cap(self):
         opts = ["--risk", "small", "--instance", "claudeAgent_2"]
         for state in ("exhausted", "throttled", "available"):
