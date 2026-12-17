@@ -103,6 +103,8 @@ type): open the brief with "Act as the `reviewer` agent in
 the exact allocated target or, outside the pool, verify the target in
 `orchestrator_capabilities` per `docs/model-routing.md`. Missing native tools
 never justify self-review. Queue unavailable slots with a wake condition.
+Follow the single-wake protocol in allocation.md. A resource queue or
+model-specific saturation alone never triggers the quota exception.
 
 Effort: reviewers run at medium. Ask for high only on a hard security or design review, with a line
 `Effort: high because <reason>` in the brief (the `effort-guard` hook denies high without it). Through `delegate_task` preserve the provider option in

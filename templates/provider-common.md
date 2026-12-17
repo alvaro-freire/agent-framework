@@ -20,3 +20,10 @@ tools and enforce the same rules even without hooks. Follow
 T3 choice with an enabled pool, `~/.claude/agent-framework/docs/allocation.md`.
 Only `spawn` permits launch with its exact target. Release on handoff or failure
 and follow the guide for sampling and outcomes.
+
+With `resource_admission` enabled, local concurrency counts are advisory for
+all managed roles. Keep host limits, provider blocks, pins and review gates.
+On queue use one capacity or completion wake, or one bounded host wake if
+supported. Retry preflight once on wake, otherwise hand off. Never poll or
+run sleep loops for allocation. This supersedes older local instructions
+allowing a direct launch after waiting. Time alone never authorizes launch.

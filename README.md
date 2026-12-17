@@ -51,7 +51,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 | `bin/merge-ask` | writes the `MERGE-ASK` line for a PR that waits on a person's merge (`merge-ask <pr-url> --after "<next step>"`; thread defaults to `$T3CODE_THREAD_ID`) |
 | `bin/merge-watch` | launchd job: marks `MERGE-ASK` lines when their PR is merged or closed and wakes the waiting thread |
 | `bin/slack-wait.sh` | blocks until someone else posts in a Slack channel or thread (`SLACK_WAIT_FROM`, `SLACK_WAIT_MATCH` narrow it) |
-| `bin/claude-inflight` | counts live Claude runs against the cap; exits 1 when full |
+| `bin/claude-inflight` | counts live Claude runs and exits 1 at the configured cap. Advisory for managed launches with [resource admission](docs/allocation.md#resource-admission-on-macos) |
 | `policies/autonomy.md` | the trust tiers, ready to paste into `CLAUDE.md` |
 | `policies/review-verdict.schema.json` | the reviewer output contract |
 | `templates/` | examples of the private `*.local.*` files and a `CLAUDE.md` snippet |

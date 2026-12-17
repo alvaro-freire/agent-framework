@@ -37,6 +37,95 @@ other roles retain their limits. Check actual host capabilities for GitHub
 and cluster access regardless of vendor. Provider blocks, eligibility, pins,
 risk checks, spending limits and the requirement for `spawn` still apply.
 
+### Resource admission on macOS
+
+Set the top-level boolean `"resource_admission": true` alongside `instances`
+in the private pool to opt in. It defaults to `false`. Restore `false` or
+remove just this key to return to slot limits and the configured PM policy.
+Before reverting to an older allocator remove this key entirely. Older
+versions reject unknown keys even when set to `false`.
+
+With it enabled, every managed role uses the same machine-wide resource
+check before a new launch. Slot counts still guide placement. Neither those
+counts nor `claude-inflight` set a fixed concurrency ceiling. This takes
+precedence over `pm_advisory_concurrency`. Host and role limits, provider
+blocks, pins, risk, spending and independent review requirements still apply.
+
+Operators can inspect local measurements without requesting a launch.
+
+```sh
+~/.claude/agent-framework/tools/dispatch/allocate resources
+```
+
+This diagnostic grants no permission and adds no director guard exemption.
+The snapshot reports current `cpu_pct`, `ram_pct`, `pressure` and `band`
+separately from `reservations`, `reserved_cpu_pct`, `reserved_ram_pct` and
+per-role `estimates`. Even a normal band can lead to a projected queue.
+The allocator samples busy CPU across all cores over 150 ms. If the counters
+stay unchanged, it waits up to three more 150 ms intervals (600 ms total).
+Unchanged counters after the last interval or any decrease invalidate the sample.
+Effective RAM is wired, anonymous and physical compressor pages as a percentage of
+physical memory. macOS memory pressure is checked separately. Missing or
+invalid telemetry requires manual resolution (`resource-telemetry`). Check
+the host and measurement availability before trying again.
+
+- Warning or critical pressure queues work (`resource-pressure`). CPU or
+  effective RAM at or above 90% blocks starts (`resource-limit`). The
+  projection also has to stay below 90% on **both** measures
+  (`resource-projected`). At 80% load including reservations, the soft
+  band adds one percentage point of margin.
+- The projection includes outstanding startup reservations and an estimate
+  for the incoming role. Estimates start at 4 CPU and 3 RAM percentage
+  points for implementation, 2 and 2 for extraction, 5 and 4 otherwise.
+  A subsequent admission check 3–20 seconds after an isolated start can
+  adjust these estimates using a weighted average of observed changes.
+  An unreleased reservation expires with the lease. The first release
+  before expiry sets a new deadline 20 seconds from release, even if the
+  lease had less time left. This grace period lets concurrent callers
+  account for load that may take time to appear. Release promptly as usual.
+- Samples reflect the entire machine. Unrelated workloads can affect estimates,
+  and a child can grow after startup. Admission cannot guarantee future load,
+  stop running work or enforce a ceiling on unmanaged clients.
+
+### Queued work
+
+Persist the work key, constraints, reason and wake condition. Use one wake
+on capacity change or child completion, or one bounded host wake if supported.
+Respect provider timing and any `retry_after_s` (15 seconds for resource
+queues). With resource admission, `provider-blocked` calls for verified
+recovery and `no-eligible-instance` calls for a change in eligible choices.
+On wake reconcile existing work, refresh eligibility and retry preflight
+once. The next eligible attempt
+automatically reassesses resources. If still blocked or no wake is available,
+hand off with the pending condition. Never run `waitalloc`, polling or sleep
+loops, launch a waiter or bypass the allocator. A queue creates no scheduler.
+This supersedes older local instructions allowing direct launch after a wait.
+
+### Model-specific saturation
+
+When provider evidence identifies saturation of one model, omit that model
+on the affected instance. Preserve other verified choices, required tiers,
+pins and longer provider backoffs. Never infer model saturation from an
+empty result, a local resource queue or an ambiguous provider error.
+
+With resource admission enabled, a PM records the confirmed failure once.
+Use the actual configured instance ID in both places and exactly one tier
+with the affected live model ID. Directors pass the evidence to an existing
+PM or leave it in the handoff. This command is outside the director's
+standalone coordination forms.
+
+```sh
+echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate model-throttle INSTANCE_ID --catalog
+```
+
+A `recorded` response starts a 60-second cooldown for that instance and
+model. It grants no launch. A matching choice can queue as `model-throttled`.
+A different verified model on that instance remains eligible under the
+usual rules. Without a catalog the allocator cannot distinguish the models
+and excludes the instance during the cooldown. Follow the [queue protocol](#queued-work).
+Expiry permits reassessment. It never clears subscription limits or
+qualifies a reviewer for a quota exception.
+
 ## Caller protocol
 
 For a configured pool and managed T3 choice use
@@ -89,7 +178,7 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
 ```
 
 Only after `spawn`, check local concurrency before launching a Claude PM.
-With `pm_advisory_concurrency` enabled, this check is advisory.
+With `resource_admission` or `pm_advisory_concurrency` enabled, this check is advisory.
 
 ```bash
 ~/.claude/bin/claude-inflight
@@ -127,7 +216,11 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
    no exact approved mapping exists, release and queue. Never guess a model.
 4. Launch once before `expires` (Unix seconds), release with the returned
    lease when T3 records the launch or it is abandoned. Release also on error.
-   Never retry an exhausted seat automatically. Log confirmed limits with [capacity](dispatch.md).
+   Never retry an exhausted seat automatically. For confirmed model-specific
+   saturation, [record the affected model](#model-specific-saturation)
+   and omit it from the live map. Keep any required pin
+   and tier. Such a failure alone cannot justify blocking a subscription or
+   using a review exception. Log confirmed instance limits with [capacity](dispatch.md).
    Send `{"instance":"INSTANCE_ID","state":"exhausted"}` on stdin to
    `~/.claude/agent-framework/tools/dispatch/agent-dispatch capacity`, replacing
    the ID. Send state `available` only after verified recovery.
@@ -158,14 +251,21 @@ with the instance ID wins. This gives repeatable choices across pool order
 without a vendor preference. Keep the same work key on replay. Other roles
 break ties in favor of Codex for implementation and Claude otherwise.
 The allocator reads local T3 running/queued runs
-and native subagents only, plus outstanding reservations. One slot per
+and native subagents only, plus outstanding reservations. Under slot limits one slot per
 multi-slot instance and the sixth shared Claude slot are reserved for reviews.
 Repeated flags (except `--available`) and duplicate JSON keys are rejected.
 A missing active instance ID makes accounting unreliable and returns manual.
 Queued jobs count until reconciled. This snapshot cannot account for
 external clients or measure quota. Unknown
-headroom remains unknown. Blocked instances stay excluded until a confirmed
-`available` signal. The private shadow database holds temporary hashed lease,
+headroom remains unknown. Normally blocked instances require a confirmed
+`available` signal. With resource admission enabled, the allocator can also
+clear an elapsed throttle after verifying a completed T3 run on the same
+instance that started after the throttle deadline and any newer failure.
+Cancelled and rolled-back runs supply no evidence either way. Missing or
+ambiguous terminal evidence keeps the throttle in place. Time alone is
+insufficient. Explicit exhaustion remains in effect through subsequent
+throttles and successful runs until confirmed `available`. The private
+shadow database holds temporary hashed lease,
 model, instance and work IDs, vendor and expiry. Expired records clear on allocation.
 
 ## Troubleshooting preflight
@@ -186,7 +286,8 @@ leases, weaken permissions or guess missing values to proceed.
 
 The executable private `~/.claude/dispatch/clef-shadow` opts into paid
 [advisory comparisons](dispatch.md#compare-decisions) within existing limits.
-Keep code pins reviewed and current. Before preflight note your own proposed
+When upgrading, re-pin the wrapper's `dispatch.py` digest to the reviewed
+version before sampling. Before preflight note your own proposed
 tier and effort. For **every non-sensitive managed launch** including routine
 tasks, pins, retries with a new launch, PMs, directors and each review slot,
 after confirmed handoff and lease release send the wrapper one JSON line.

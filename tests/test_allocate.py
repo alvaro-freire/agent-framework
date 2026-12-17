@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 TOOL = Path(__file__).resolve().parents[1] / "tools/dispatch/allocate"
@@ -393,3 +394,214 @@ class Allocate(unittest.TestCase):
         self.assertEqual(self.cli(*args, "primary")["action"], "join")
         self.assertEqual(self.cli(*args, "adversarial")["target"]["providerInstanceId"], "codex_private")
         self.assertEqual(self.cli(*args[:-2], "b"*40, "--slot", "primary")["action"], "spawn")
+
+    def resources(self, enabled=True):
+        config = json.loads(self.pool.read_text())
+        config["resource_admission"] = enabled
+        self.pool.write_text(json.dumps(config))
+
+    def sampled(self, *args, cpu=15):
+        # Exercise the actual CLI and SQLite transaction in independent processes.
+        script = """
+import runpy, sys
+from pathlib import Path
+cpu = int(sys.argv.pop(1))
+sys.argv.pop(0)
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+import resource_gate
+resource_gate._sample = lambda: (cpu, 40.0, 'normal')
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        cmd = [sys.executable, "-IB", "-c", script, str(cpu), TOOL, *args]
+        return json.loads(subprocess.check_output(cmd, env=self.env))
+
+    def test_resources_snapshot_is_read_only(self):
+        before = list(self.pool.parent.iterdir())
+        self.assertNotEqual(self.sampled("resources").get("action"), "manual")
+        self.assertEqual(list(self.pool.parent.iterdir()), before)
+        self.resources()
+        self.sampled("implement", "job", "--risk", "small")
+        files = {path: path.read_bytes() for path in self.pool.parent.iterdir()}
+        self.assertNotEqual(self.sampled("resources").get("action"), "manual")
+        self.assertEqual(files, {path: path.read_bytes() for path in self.pool.parent.iterdir()})
+
+    def test_resources_advisory_for_all_roles(self):
+        self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs VALUES " +
+                 ",".join(["('claudeAgent_2','running')"] * 7))
+        opts = ["--risk", "small", "--instance", "claudeAgent_2"]
+        self.resources(1)
+        self.assertEqual(self.cli("pm", "job", *opts)["reason"], "invalid-pool")
+        self.resources(False)
+        self.assertEqual(self.cli("pm", "job", *opts), {"action": "queue"})
+        self.resources()
+        for role in ("pm", "director", "implement", "extract", "debug", "design", "review"):
+            review = ["--fresh", "--slot", "primary", "--head", "a"*40, "--author", "codex"]
+            result = self.sampled(role, role, *opts, *(review if role == "review" else []))
+            self.assertEqual(result["action"], "spawn", result)
+            self.assertEqual(result["target"]["providerInstanceId"], "claudeAgent_2")
+        self.assertEqual(self.sampled("pm", "pm", *opts, cpu=99)["action"], "join")
+        self.assertEqual(self.sampled("pm", "fresh", *opts, "--warm", cpu=99)["action"], "inline")
+        self.assertEqual(self.sampled("pm", "none", *opts, "--available", "absent")["reason"],
+                         "no-eligible-instance")
+
+    def test_resources_concurrent_reservations(self):
+        self.resources()
+        def choose(index):
+            return self.sampled("implement", str(index), "--risk", "small", cpu=84)
+        with ThreadPoolExecutor(6) as pool:
+            rows = list(pool.map(choose, range(6)))
+        self.assertCountEqual([row.get("reason", row["action"]) for row in rows],
+                              ["spawn"] + ["resource-projected"] * 5)
+        first = next(row for row in rows if row["action"] == "spawn")
+        self.assertTrue(self.cli("release", first["lease"])["released"])
+        self.assertGreater(choose(7)["retry_after_s"], 0)
+
+    def test_passive_recovery_only_from_unambiguous_later_success(self):
+        self.resources()
+        args = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
+        self.cli("status", "init")
+        key = hashlib.sha256(b"codex_private").hexdigest()[:32]
+        self.sql(self.state, f"INSERT INTO limits VALUES('{key}',1,'throttled',10)")
+        def blocked():
+            self.assertEqual(self.sampled(*args)["reason"], "provider-blocked")
+        blocked()  # Legacy schema lacks timestamps.
+        self.sql(self.source, """
+            ALTER TABLE orchestration_v2_projection_runs ADD COLUMN requested_at;
+            ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at;
+            INSERT INTO orchestration_v2_projection_runs VALUES
+            ('codex_private','cancelled',NULL,NULL),
+            ('codex_private','rolled_back','1970-01-01T00:00:16Z',NULL),
+            ('codex_private','cancelled','1970-01-01T00:00:20Z','1970-01-01T00:00:21Z'),
+            ('claudeAgent_2','completed','1970-01-01T00:00:20Z','1970-01-01T00:00:21Z'),
+            ('codex_private','completed','1970-01-01T00:00:09Z','1970-01-01T00:00:22Z');
+        """)
+        blocked()
+        self.sql(self.source, """
+            INSERT INTO orchestration_v2_projection_runs VALUES
+            ('codex_private','completed','1970-01-01T00:00:12Z','1970-01-01T00:00:14Z'),
+            ('codex_private','failed','1970-01-01T00:00:15Z','1970-01-01T00:00:17Z');
+        """)
+        blocked()
+        self.sql(self.source, "UPDATE orchestration_v2_projection_runs SET completed_at=NULL WHERE status='failed'")
+        blocked()
+        self.sql(self.source, "UPDATE orchestration_v2_projection_runs SET status='unknown', "
+                              "completed_at='1970-01-01T00:00:17Z' WHERE status='failed'")
+        blocked()
+        self.sql(self.source, "DELETE FROM orchestration_v2_projection_runs WHERE status='unknown'")
+        self.sql(self.state, "UPDATE limits SET state='exhausted'")
+        blocked()
+        self.sql(self.state, "UPDATE limits SET state='throttled',until_ts=4102444800")
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+        self.sql(self.state, "UPDATE limits SET until_ts=10")
+        self.resources(False)
+        self.assertEqual(self.cli(*args), {"action": "queue"})
+        self.resources()
+        self.assertEqual(self.sampled(*args)["action"], "spawn")
+        self.assertEqual(self.cli("pm", "other", *args[2:], "--warm")["action"], "inline")
+        # A delayed explicit signal received before this allocation must win.
+        db = sqlite3.connect(self.state)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT state,ts FROM limits").fetchone(), ("available", 1))
+        with db:
+            db.execute("UPDATE limits SET state='exhausted', ts=30 WHERE ts<=30")
+        self.assertEqual(self.sampled("pm", "other", *args[2:])["reason"], "provider-blocked")
+
+    def test_scoped_model_throttle(self):
+        instance = "codex_private"
+        model = "private-model"
+        def catalog(*args, tiers=None):
+            data = {instance: {"top": model} if tiers is None else tiers}
+            cmd = [sys.executable, "-IB", TOOL, *args, "--catalog"]
+            return json.loads(subprocess.check_output(cmd, env=self.env, input=json.dumps(data).encode()))
+        self.resources()
+        record = ["model-throttle", instance]
+        self.assertEqual(catalog(*record, tiers={"top": model, "small": model})["action"], "manual")
+        self.assertEqual(catalog(*record), {"action": "recorded", "retry_after_s": 60})
+        args = ["pm", "job", "--risk", "small", "--instance", instance, "--warm"]
+        self.assertEqual(catalog(*args)["reason"], "model-throttled")
+        self.assertGreater(self.cli(*args)["retry_after_s"], 0)
+        self.assertEqual(catalog(*args, tiers={"top": "alternative"})["action"], "inline")
+        self.assertEqual(self.cli(*args[:-2], "claudeAgent_2", "--warm")["action"], "inline")
+        for path in (self.state, self.pool.with_name("decisions.sqlite3")):
+            for value in (instance, model):
+                self.assertNotIn(value.encode(), path.read_bytes())
+        self.sql(self.state, "UPDATE model_limits SET expires=1")
+        self.assertEqual(catalog(*args)["action"], "inline")
+
+    def test_capacity_waits_for_allocator_and_preserves_signal_time(self):
+        self.resources()
+        self.cli("status", "init")
+        # Acknowledge the first open attempt to avoid timing against process
+        # startup. Advance the clock during the wait to catch re-dated signals.
+        script = """
+import runpy, sys, time
+from pathlib import Path
+sys.argv.pop(0)
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+import dispatch
+original = dispatch.open_db
+time.time = lambda: 100
+def opening():
+    if time.time() == 100:
+        print("opening", flush=True)
+    time.time = lambda: 300
+    return original()
+dispatch.open_db = opening
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        cmd = [sys.executable, "-IB", "-c", script, TOOL.with_name("agent-dispatch"), "capacity"]
+        db = sqlite3.connect(self.state)
+        self.addCleanup(db.close)
+        for lock, state in (("IMMEDIATE", "exhausted"), ("EXCLUSIVE", "available")):
+            db.execute("BEGIN " + lock)
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True, env=self.env) as proc:
+                proc.stdin.write(json.dumps(dict(instance="codex_private", state=state)))
+                proc.stdin.close()
+                self.assertEqual(proc.stdout.readline().strip(), "opening")
+                time.sleep(0.45)
+                if state == "available":
+                    db.execute("UPDATE limits SET ts=200")
+                db.commit()
+                self.assertEqual(proc.wait(timeout=10), 0)
+                self.assertEqual(json.load(proc.stdout), {"updated": state == "exhausted"})
+            result = self.sampled("implement", "job", "--risk", "small", "--instance", "codex_private")
+            self.assertEqual(result["reason"], "provider-blocked")
+
+    def test_throttle_after_exhaustion_cannot_enable_passive_recovery(self):
+        self.resources()
+        self.sql(self.source, """
+            ALTER TABLE orchestration_v2_projection_runs ADD COLUMN requested_at;
+            ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at;
+            INSERT INTO orchestration_v2_projection_runs VALUES
+            ('codex_private','completed','1970-01-01T00:02:00Z','1970-01-01T00:02:10Z');
+        """)
+        script = """
+import runpy, sys, time
+sys.argv.pop(0)
+received = int(sys.argv.pop())
+time.time = lambda: received
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        cmd = [sys.executable, "-IB", "-c", script, TOOL.with_name("agent-dispatch"), "capacity"]
+        args = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
+
+        def signal(state, ts):
+            data = json.dumps(dict(instance="codex_private", state=state)).encode()
+            output = subprocess.check_output([*cmd, str(ts)], env=self.env, input=data)
+            self.assertTrue(json.loads(output)["updated"])
+
+        signal("throttled", 20)
+        recovered = self.sampled(*args)
+        self.assertEqual(recovered["action"], "spawn")
+        self.cli("release", recovered["lease"])
+        signal("exhausted", 10)
+        self.assertEqual(self.sampled(*args)["reason"], "provider-blocked")
+        signal("available", 20)
+        signal("throttled", 40)
+        signal("exhausted", 30)
+        self.assertEqual(self.sampled(*args)["reason"], "provider-blocked")
+        for state in ("exhausted", "throttled", "available"):
+            signal(state, 50)
+            result = self.sampled(*args)
+            self.assertEqual(result["action"], "spawn" if state == "available" else "queue")

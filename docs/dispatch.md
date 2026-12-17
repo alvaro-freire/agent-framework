@@ -42,12 +42,28 @@ for examples so they stay out of real measurements.
   primary, unknown vendor or exception requires separate panel verification.
   Reviewers never join another slot. Validate head, policy, evidence and
   independence separately before merging.
-- `capacity` accepts explicit per-instance signals only. Use `throttled`
+- `capacity` accepts explicit per-instance signals only. Exclude a confirmed
+  saturated model from the launch catalog without marking its entire instance
+  unavailable. Local CPU and RAM queues also stay out of `capacity`. Use `throttled`
   with `until` as Unix seconds from retry guidance (60 seconds by default),
   or `exhausted` for a hard limit. Both recommend queueing. At expiry
   `probe-due` still queues while one designated owner checks recovery. Record
-  `available` only after confirmation. The latest signal replaces the prior
-  one. Earlier history has unknown capacity. Never infer account ownership
+  `available` only after confirmation. With [resource admission](allocation.md#resource-admission-on-macos),
+  the allocator can confirm an elapsed throttle from a newer successful T3
+  run on that instance. Only explicit `available` clears exhaustion. A later
+  throttle advances the signal timestamp while keeping the instance exhausted.
+  A wrapper that pins `dispatch.py` must be re-pinned to the reviewed file
+  digest when deploying this change.
+  The capacity CLI allows a bounded wait for concurrent allocations at
+  database initialization and write time. It timestamps each signal before
+  waiting. For each hashed instance the database tracks the latest explicit
+  exhaustion and availability separately. Delayed exhaustion still blocks a
+  newer throttle, even after passive recovery, unless explicit availability
+  superseded that exhaustion. Delayed availability cannot clear a newer signal.
+  Explicit signals in the same second follow write order. Legacy exhaustion
+  is retained. Legacy availability could reflect passive recovery, so it
+  cannot disprove a delayed exhaustion report.
+  Earlier history has unknown capacity. Never infer account ownership
   from transcript paths. The caller owns wake-ups, reconciliation and retries.
 - `outcome` records each of started, blocked, failed, cancelled, accepted and
   reopened once per request. Supply optional nonnegative `fresh_tokens` and
