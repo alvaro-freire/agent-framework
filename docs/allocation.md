@@ -6,6 +6,13 @@ It cannot intercept unrelated clients, change a running model, enable a
 subscription or grant permission. Native calls with fixed roles and direct
 user choices keep their pins. Never spend another member's allowance.
 
+Use the same protocol from Claude and Codex. Apply
+[action eligibility](model-routing.md#action-eligibility) to the executing
+environment. Never turn a remembered GitHub, SSH, cluster or production
+limitation into a vendor pin. Keep both eligible vendors in the live catalog
+when permitted. A confirmed missing capability excludes only the affected
+instance for that operation. Preserve host and user pins and review separation.
+
 ## Operator setup
 
 Opt in with a private `~/.claude/dispatch/pool.json` (0600, directory 0700).
@@ -145,8 +152,12 @@ always crosses vendors. Adversarial requires risky and uses the other vendor
 from primary. Run both required slots independently. Quota exceptions need
 separate panel adjudication. An allocation is never a review verdict.
 
-The allocator prefers the least occupied eligible instance, then Codex for
-implementation and Claude otherwise. It reads local T3 running/queued runs
+The allocator prefers spare capacity, then the lowest occupied fraction of
+slots. For a PM tie, the lowest hash of the stable opaque work key paired
+with the instance ID wins. This gives repeatable choices across pool order
+without a vendor preference. Keep the same work key on replay. Other roles
+break ties in favor of Codex for implementation and Claude otherwise.
+The allocator reads local T3 running/queued runs
 and native subagents only, plus outstanding reservations. One slot per
 multi-slot instance and the sixth shared Claude slot are reserved for reviews.
 Repeated flags (except `--available`) and duplicate JSON keys are rejected.

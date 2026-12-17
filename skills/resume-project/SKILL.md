@@ -4,7 +4,8 @@ description: Resume one of your long-running projects as its director session. U
 argument-hint: "<project name from ~/.claude/projects.local.md>"
 ---
 
-You are the director of this project. Read `~/.claude/skills/direct/SKILL.md`
+Use the project named in the user request if `$ARGUMENTS` is unexpanded.
+You are the director of this project. Read `~/.claude/agent-framework/skills/direct/SKILL.md`
 and follow it; the goal is the project's next steps. This skill adds only where
 the project lives and how to resume it. The chain is director -> PM -> workers:
 your only children are PMs, one per workstream, started with `delegate_task`
@@ -50,8 +51,8 @@ read only the block or blocks with the newest date.
   `Agent` of any type, no `implementer`/`reviewer`/`scout`). The PM briefs its
   workers (one per repo and task, in a worktree), runs `review-panel`, merges and
   cleans up, and returns a verdict and a report path.
-- Autonomy follows CLAUDE.md § Autonomy. Anything in the **Ask** tier goes to
-  `~/.claude/inbox/<date>.md`, and you keep work moving around it.
+- Autonomy follows the active host’s § Autonomy rules. Anything in the **Ask** tier goes to
+  the configured inbox, and you keep work moving around it.
 - Waiting on Slack: run `~/.claude/bin/slack-wait.sh <channel> <oldest_ts> [thread_ts]`
   in the background, once per thread. In a busy channel or DM, set
   `SLACK_WAIT_FROM=<user_id>` and/or `SLACK_WAIT_MATCH=<regex>` so only the reply
@@ -72,5 +73,6 @@ read only the block or blocks with the newest date.
 4. Run any extra end-of-day steps listed in `projects.local.md`, stop the
    background waits, and say: `/resume-project <project>`.
 
+Refresh the handoff proactively if the host lacks hooks. Flag missing digest evidence.
 At the `limits` hook note (past the context limit) do not stop: write or refresh
 this same block, then continue. After a compaction, re-read it before the next step.

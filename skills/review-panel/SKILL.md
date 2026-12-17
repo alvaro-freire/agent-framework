@@ -4,7 +4,9 @@ description: Review a PR or branch with fresh read-only reviewers that each retu
 argument-hint: "<PR number, URL or branch>"
 ---
 
-Target: $ARGUMENTS. Pin the head SHA first (`gh pr view --json headRefOid`).
+Use the PR or branch from the user request if `$ARGUMENTS` is unexpanded.
+Use the host's authorized GitHub equivalents if `gh` is unavailable.
+Pin the head SHA first (`gh pr view --json headRefOid`).
 Spec = the linked issue's acceptance criteria (`gh pr view --json body,closingIssuesReferences`);
 no criteria: ask for them before reviewing.
 
@@ -29,8 +31,7 @@ Require a fresh context and pin the head. Never turn a blocked slot into a pass.
 ## Depth
 
 **The reviewer vendor is never the author vendor.** It holds for the single reviewer and for reviewer 1; reviewer 1's passing verdict is always required. There are exactly two exceptions: (1) the adversarial, fresh-context reviewer 2 on a RISKY PR (no marker); (2) the quota exhaustion fallback for reviewer 1 ("A reviewer's provider at its limit", below), the only case that adds "no second vendor" to `not_checked`.
-Find the author first (the PR's agent or branch; most changes are written by Claude
-agents). Routing and evidence are in `docs/model-routing.md`.
+Verify the author vendor from the implementation handoff. Never infer it from the host. Routing and evidence are in `docs/model-routing.md`.
 
 Classify the PR first and record it in one line (for example `RISKY: (b) hooks/`).
 
@@ -93,18 +94,19 @@ One PR per reviewer, never several. Reviewers are fresh subagents with read-only
 tools; they see the diff and the spec, never the author's conversation. End each
 brief with "skip style; skip nits".
 
-Claude reviewers start with `Agent` and `subagent_type: reviewer`: it is pinned to
+Where supported, pinned native Claude reviewers start with `Agent` and `subagent_type: reviewer`: it is pinned to
 the top tier and can't edit. Don't pass `model`; it overrides the pin (and an
 unpinned subagent falls back to the session's default subagent model, which may be a
-lower tier). Non-Claude reviewers always start with `delegate_task` (no subagent
+lower tier). For managed T3 reviews of either vendor use `delegate_task` (no subagent
 type): open the brief with "Act as the `reviewer` agent in
 `~/.claude/agents/reviewer.md`: read-only, return only the JSON verdict", and set
-the target per `docs/model-routing.md`:
-- Astra: Codex provider; pick Astra in `orchestrator_capabilities`, `reasoningEffort: medium`.
+the exact allocated target or, outside the pool, verify the target in
+`orchestrator_capabilities` per `docs/model-routing.md`. Missing native tools
+never justify self-review. Queue unavailable slots with a wake condition.
 
 Effort: reviewers run at medium. Ask for high only on a hard security or design review, with a line
-`Effort: high because <reason>` in the brief (the `effort-guard` hook denies high without it). Through `delegate_task` set `effort: medium` in
-`target.options`, and never write the keyword that maximises reasoning in a brief.
+`Effort: high because <reason>` in the brief (the `effort-guard` hook denies high without it). Through `delegate_task` preserve the provider option in
+`target.options` (Codex `reasoningEffort: medium`, Claude `effort: medium`), and never write the keyword that maximises reasoning in a brief.
 
 A reviewer's provider at its limit (Codex or Claude): apply host, user and spend constraints to every alternative.
 First try the next available non-author vendor for reviewer 1, per

@@ -1,8 +1,8 @@
 # agent-framework
 
-A small personal framework for working with Claude Code agents: a handful of
-skills, a few hooks, a Slack wait script and a trust policy. It is a reference I
-keep improving, not a product. Take what is useful.
+A personal framework for Claude Code and Codex with shared skills, agent roles,
+guardrails, a Slack wait script and a trust policy. Start with the Claude install
+and [opt in to Codex](docs/provider-portability.md) on the same machine.
 
 ## Principles
 
@@ -92,6 +92,10 @@ resumed director reads that first. Parse lines with `key=("[^"]*"|\S+)`.
 - Log: `~/.claude/merge-watch.log`. State: `~/.claude/merge-watch/state.json`.
 
 ## Install
+
+The base install links the Claude files. For both hosts, complete this section,
+then follow [the shared setup and verification guide](docs/provider-portability.md).
+Codex hook registration and trust are separate steps.
 
 ```bash
 git clone https://github.com/alvaro-freire/agent-framework ~/dev/agent-framework

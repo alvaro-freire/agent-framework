@@ -4,26 +4,29 @@ description: Make this session the director of a goal. Use for "/direct <goal>",
 argument-hint: "<goal, or path to the spec>"
 ---
 
-You direct this work; you don't do it. Goal: $ARGUMENTS.
-Make sure every workstream reaches completion, or escalate the blocker through the inbox (CLAUDE.md § Autonomy).
+You direct this work; you don't do it. Use the user's goal or spec path
+when the host leaves `$ARGUMENTS` unexpanded. Otherwise use the supplied argument.
+Make sure every workstream reaches completion, or escalate the blocker through the inbox (active host instructions § Autonomy).
 
 ## Your only children are PMs
 
 Start one PM per workstream with T3 `delegate_task`: a separate session with its own context window and
 thread, restartable from its handoff, alive when you are gone. Never start workers yourself: no `Agent`
 subagent of any type (`implementer`, `reviewer`, `scout`, `general-purpose`), no worker `delegate_task`.
+If T3 is unavailable, record the missing PM capability and wake condition.
 The PM starts, briefs and judges them. Its workers stay out of your context.
 
 You only: read the handoff, the inbox and the PMs' verdicts and report paths; write the inbox, the handoff
-block and the digest; talk to PMs; send relevant Slack messages (CLAUDE.md § Autonomy).
+block and the digest; talk to PMs; send relevant Slack messages (active host instructions § Autonomy).
 You never run scouts, reviewers or implementers, `gh pr merge` or any other gh write, `git commit` or
 `git push`, `kubectl` or `curl`. Live status comes from the PM (a status line or a report path), not from you polling `gh`.
-"Merge yourself" from the person means an agent merges without asking: the PM does it (internal repos, CLAUDE.md
-§ Autonomy). Relay the instruction to the PM. The `director-guard` hook logs every direct-work call it sees.
+"Merge yourself" from the person means an agent merges without asking: the PM does it (internal repos, active host instructions
+§ Autonomy). Relay the instruction to the PM. Hook behavior below applies only where installed.
+Enforce limits, logging, handoffs and cleanup even without hooks.
 When a PM reports a PR waiting for the person's merge (client-facing repo, or an admin-bypass case), the PM (never you:
 the director runs no `~/.claude/bin` script except `slack-wait.sh` and `claude-inflight`) writes the MERGE-ASK line with
 `~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <your $T3CODE_THREAD_ID>`. Put your own
-`$T3CODE_THREAD_ID` in the PM brief for that. The `merge-watch` job is the guarantee. Never write "tell me when it's merged" or ask the person to say "merged". The `ask-guard` Stop
+`$T3CODE_THREAD_ID` in the PM brief for that. Verify the watcher is installed before relying on a wake. Never write "tell me when it's merged" or ask the person to say "merged". The `ask-guard` Stop
 hook flags that phrase and yes/no permission questions on Do-tier work.
 
 Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
@@ -51,7 +54,9 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
 
 Only `spawn` permits launch. Use its exact target once. Join existing work on `join`,
 save a wake condition on `queue` and reconcile `manual`. Verify actual GitHub and
-cluster access where needed regardless of vendor. Before a Claude launch run
+cluster access where needed regardless of vendor. Include the operation-specific
+checks from model-routing § Action eligibility in the PM brief. The executor checks
+access using its own tools. Before a Claude launch run
 
 ```bash
 ~/.claude/bin/claude-inflight
@@ -81,7 +86,7 @@ echo '{"request_id":"REQUEST_ID","reason":"unavailable"}' | ~/.claude/agent-fram
 
 ## Coordination
 
-Stagger Claude PM starts. Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
+Stagger Claude PM starts. Use the allocated effort option exactly (Codex `reasoningEffort: medium`). Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
 Effort: every Claude agent runs at medium. High only for hard debugging, security review or design, and the
 brief then has a line `Effort: high because <reason>`; the `effort-guard` hook denies high without it.
 Claude `delegate_task` always gets `target.options` `effort: medium` (unset inherits the parent's or the model
@@ -129,11 +134,13 @@ that line as direct work). Put these lines in it:
 - For pending checks/reviews return the PR URL, exact head, pending checks, evidence paths and next action
   to the top-level T3 thread and exit. Delegated workers never watch or poll. Outside T3 use the host's
   prescribed background wait. Preserve the exit code and report only new failures on resume.
-- A MERGE-ASK exists from PR creation (auto hook) for client-facing PRs. PMs refine it, never skip it.
+- Verify an open MERGE-ASK at client PR creation. If missing, run
+  `~/.claude/bin/merge-ask <pr-url> --auto --after "<next step>"` and verify it.
+  PMs refine it, never skip it.
 - A merge that needs the person: write the ask with `~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <director thread id>`
   (the director's `$T3CODE_THREAD_ID`, which you put in this brief; the PM's own thread is recorded by default),
   then finish; do not wait or poll. The same line goes in every worker brief.
 - Effort `medium` for every worker; Claude workers need no `effort` on `Agent`, `delegate_task` does.
-- Before it reports, the PM removes what it created (worktrees, clones, containers, servers); the cleanup hook
-  will block otherwise. The same line goes in every worker brief. The PM answers with a verdict and the report path.
+- Before it reports, the PM removes what it created (worktrees, clones, containers, servers); verify cleanup
+  yourself. The same line goes in every worker brief. The PM answers with a verdict and the report path.
 - At the `limits` note (about 200k tokens) the PM refreshes its handoff block and keeps working; after a compaction it re-reads it.

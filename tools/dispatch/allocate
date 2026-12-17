@@ -220,8 +220,12 @@ def allocate(db, args):
                     or (kind == "claude" and claude >= (6 if review else 5)))
         if overflow and not (args.role == "pm" and pm_advisory):
             continue
-        prefer = "codex" if args.role == "implement" else "claude"
-        options.append((overflow, count / slots, kind != prefer, name))
+        if args.role == "pm":
+            tie = dispatch._id(json.dumps([args.key, name]))
+        else:
+            prefer = "codex" if args.role == "implement" else "claude"
+            tie = kind != prefer
+        options.append((overflow, count / slots, tie, name))
     if existing:
         return {"action": "manual", "reason": "existing-lease"}
     if not options:

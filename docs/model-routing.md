@@ -10,9 +10,41 @@ the allocator replaces the table's preference order. Hard constraints win.
 Use the live catalog for the selected tier. Do not switch after a failure
 without explicit authorization. Never pass an alias as a native model ID.
 
+## Action eligibility
+
+Claude and Codex can perform the same authorized operations when the executing
+environment supports them. This supersedes provider exclusions remembered from
+old sessions, examples or handoffs. The table describes role preferences only.
+Keep explicit pins, host restrictions, role boundaries and reviewer independence.
+A catalog lists models, not credentials. Before excluding an instance, verify
+the specific missing capability. Have the executing PM or worker check locally
+when the director cannot. A parent's result does not transfer to a child.
+
+- GitHub — check the target account and repository with
+  `gh api repos/OWNER/REPO --jq .permissions`. Check the relevant branch rules,
+  PR state and required checks separately. A connector may use another identity.
+- Git — use `git ls-remote SSH_URL HEAD` on a trusted remote. For an SSH transport
+  problem try `git ls-remote HTTPS_URL HEAD` with the approved credential helper
+  and a credential-free URL. Use that URL for the authorized operation without
+  changing global settings. Neither probe proves push access.
+- Kubernetes — verify the intended cluster and namespace, then use
+  `kubectl --context CONTEXT auth can-i VERB RESOURCE -n NAMESPACE` with the
+  actual verb, resource and any applicable name or subresource. Omit the
+  namespace for cluster-scoped resources. Check each required permission.
+  RBAC never replaces approval. Keep production on its approved read-only
+  path and route production writes through the applicable Ask policy.
+
+Use equivalent read-only checks for other tools. Never test with a write, print
+credentials, change identities to evade a denial or downgrade a safety gate.
+Record a failure against the environment, target and action. Leave unverified
+access unknown. Recheck when circumstances change. Follow the allocation guide
+for blocked launches and retries.
+
+## Role preferences
+
 | Work | First choice | Alternatives | Evidence |
 |---|---|---|---|
-| Director, PM, planning, ill-defined design | Claude Opus (top tier) | — | house default |
+| Director, PM, planning, ill-defined design | Claude Opus (top tier) | Codex (top tier) | house default |
 | Well-defined, mechanical implementation (clear brief, verify command): the normal tier | Cursor Composer | Codex, Claude Sonnet | vendor-recommended; untested here |
 | Hard debugging, ill-defined implementation | Claude Opus | Codex | house default |
 | Broad reading: research sweeps, large logs, many files at once | Grok (Cursor, 500k context) | Claude Opus | vendor-recommended; untested here |
@@ -23,7 +55,7 @@ without explicit authorization. Never pass an alias as a native model ID.
 | Review, change written by another vendor (Cursor, Grok, ...) | Reviewer 1: Astra. RISKY adds a fresh adversarial Claude | Next non-author vendor for reviewer 1 | rule of 14/12/2026; untested |
 
 Rules:
-- **Reviewer vendor ≠ author vendor** (Álvaro, 14/12/2026): the vendor that wrote the change never reviews it. This holds for the single reviewer on a SMALL PR and for reviewer 1 on a RISKY PR; reviewer 1's passing verdict is always required. There are exactly two exceptions. (1) The adversarial, fresh-context reviewer 2 on a RISKY PR (no marker): of a different vendor where possible, but when no third vendor is available (normal today) it may be the author's vendor, with a fresh context and the adversarial brief. That is not a quota fallback and adds nothing to `not_checked`. (2) The quota exhaustion fallback for reviewer 1 (see "Provider at its limit" below), the only case that adds "no second vendor" to `not_checked`. Most changes are written by Claude agents, so Claude is reviewer 1 only for changes written by another vendor. Cursor is optional and never a fixed review lane. Gemini/Antigravity is not a review lane.
+- **Reviewer vendor ≠ author vendor** (Álvaro, 14/12/2026): the vendor that wrote the change never reviews it. This holds for the single reviewer on a SMALL PR and for reviewer 1 on a RISKY PR; reviewer 1's passing verdict is always required. There are exactly two exceptions. (1) The adversarial, fresh-context reviewer 2 on a RISKY PR (no marker): of a different vendor where possible, but when no third vendor is available (normal today) it may be the author's vendor, with a fresh context and the adversarial brief. That is not a quota fallback and adds nothing to `not_checked`. (2) The quota exhaustion fallback for reviewer 1 (see "Provider at its limit" below), the only case that adds "no second vendor" to `not_checked`. Cursor is optional and never a fixed review lane. Gemini/Antigravity is not a review lane.
 - **Reviewer count scales with risk:** SMALL = one reviewer, RISKY = two in parallel. `review-panel` § Depth has the classification (mechanical; never downgrade a RISKY PR). "Guards/hooks that fail closed" means executable code only: `hooks/*.py`, guard scripts, CI workflows, and permission or settings files (`.claude/settings*.json`) enforced at runtime. Docs, SKILL.md and agent prompt text, READMEs, policy docs, comments, and JSON schemas with no runtime enforcement are SMALL, whatever topic they describe (process, review routing, guards). Example: a PR that edits only review-routing docs, skill text and a verdict schema (like agent-framework#60) is SMALL. No hook or test loads `policies/review-verdict.schema.json` today; a schema a hook or CI loads at runtime is RISKY.
 - **Untested** rows: log each run (task, model, verdict, fix rounds) in the session's memory notes. After about 5 runs, keep the row if its work passed review as often as the house default did; otherwise drop it.
 - **Rate limits:** user constraints, host capability rules, approved data boundaries, spend controls and review independence override every alternative here. Never use another member's allowance or silently move subscription work to paid API calls. Two instances do not imply two budgets or two vendors.

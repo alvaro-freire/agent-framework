@@ -5,9 +5,9 @@ description: Turn a correction the user just gave into the cheapest durable fix,
 
 Pick the first option that fits, and say which and why in one line:
 
-1. **Hard rule with no exceptions** → a hook or a permission rule in
-   `~/.claude/settings.json` (or the repo's hook). A rule repeated in prose with
-   more and more emphasis belongs here.
+1. **Hard rule with no exceptions** → a supported host permission rule or
+   repository check. Verify enforcement on the affected hosts. Claude Code's
+   `~/.claude/settings.json` hooks do not enforce Codex policy.
 2. **A fact the model can't see** → one pointer line in the project's index or
    handoff, or a Gotchas bullet in the skill that was running.
 3. **A judgement preference** → one line in a memory file, linked from the memory index.

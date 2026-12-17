@@ -320,6 +320,25 @@ class Allocate(unittest.TestCase):
         self.assertEqual(self.cli("pm", "risk", "--risk", "risky")["reason"], "risk-policy")
         self.assertEqual(self.cli("director", "other", *args)["action"], "queue")
 
+    def test_pm_tie_depends_on_work_key_and_instance_not_pool_order(self):
+        def choose(key):
+            row = self.cli("pm", key, "--risk", "small")
+            self.assertTrue(self.cli("release", row["lease"])["released"])
+            return row["target"]["providerInstanceId"]
+
+        # Fixed vectors for the two synthetic instance IDs above.
+        for _ in range(2):
+            self.assertEqual(choose("alpha"), "codex_private")
+            self.assertEqual(choose("gamma"), "claudeAgent_2")
+            config = json.loads(self.pool.read_text())
+            config["instances"].reverse()
+            self.pool.write_text(json.dumps(config))
+
+        # Even the key that preferred Codex must choose the less loaded seat.
+        self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs "
+                              "VALUES ('codex_private','running')")
+        self.assertEqual(choose("alpha"), "claudeAgent_2")
+
     def test_pm_overflow_balances_leases_and_keeps_other_caps(self):
         self.set_advisory(True)
         self.sql(self.source, "INSERT INTO orchestration_v2_projection_runs VALUES " +
@@ -328,8 +347,8 @@ class Allocate(unittest.TestCase):
             rows = list(pool.map(lambda _: self.cli("pm", "same", "--risk", "small"), range(5)))
         self.assertCountEqual([row["action"] for row in rows], ["spawn"] + ["join"] * 4)
         first = next(row for row in rows if row["action"] == "spawn")
-        self.assertEqual(first["vendor"], "claude")
-        self.assertEqual(self.cli("pm", "next", "--risk", "small")["vendor"], "codex")
+        second = self.cli("pm", "next", "--risk", "small")
+        self.assertCountEqual([first["vendor"], second["vendor"]], ["claude", "codex"])
         self.assertTrue(self.cli("release", first["lease"])["released"])
         for role in ("director", "implement", "design", "debug", "extract"):
             self.assertEqual(self.cli(role, role, "--risk", "small")["action"], "queue")
