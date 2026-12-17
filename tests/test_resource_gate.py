@@ -1,10 +1,11 @@
 """Synthetic macOS counters and private in-memory admission transactions."""
+import ctypes
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/dispatch"))
 import resource_gate as gate
@@ -19,11 +20,60 @@ Pages occupied by compressor: 100.
 
 
 class Measurements(unittest.TestCase):
+    def test_per_cpu_counters_release_mach_buffer(self):
+        data = (ctypes.c_uint32 * 8)(1, 2, 3, 0, 4, 5, 6, 1)
+        for cores, size in [(2, 8), (2, 7), (0, 8)]:
+            def read(host, flavor, cpu_out, counts_out, size_out):
+                self.assertEqual((host, flavor), (23, 2))
+                cpu_out._obj.value = cores
+                size_out._obj.value = size
+                ctypes.cast(counts_out, ctypes.POINTER(ctypes.c_void_p))[0] = ctypes.addressof(data)
+                return 0
+
+            with patch.object(ctypes, "CDLL") as loader, patch.object(ctypes, "c_uint") as uint:
+                lib = loader.return_value
+                uint.in_dll.return_value.value = 42
+                lib.mach_host_self.return_value = 23
+                lib.host_processor_info.side_effect = read
+                lib.vm_deallocate.return_value = 0
+                if cores == 2 and size == 8:
+                    self.assertEqual(gate._ticks(), (5, 7, 9, 1))
+                else:
+                    with self.assertRaises(ValueError):
+                        gate._ticks()
+                lib.vm_deallocate.assert_called_once()
+                task, buffer, length = lib.vm_deallocate.call_args.args
+                self.assertEqual((task, buffer.value, length.value), (42, ctypes.addressof(data), size * 4))
+
+    def test_processor_query_error(self):
+        with patch.object(ctypes, "CDLL") as loader, patch.object(ctypes, "c_uint"):
+            lib = loader.return_value
+            lib.host_processor_info.return_value = 1
+            with self.assertRaises(ValueError):
+                gate._ticks()
+            lib.vm_deallocate.assert_not_called()
+
     def test_sample(self):
         with patch.object(sys, "platform", "darwin"), patch.object(gate.time, "sleep"), \
                 patch.object(gate, "_ticks", side_effect=[(1, 2, 3, 0), (11, 12, 73, 10)]), \
                 patch.object(subprocess, "check_output", side_effect=[STATS, "16384000\n2\n"]):
             self.assertEqual(gate._sample(), (30, 60, "warning"))
+
+    def test_cached_ticks_recover_on_last_attempt(self):
+        ticks = [(1, 2, 3, 0)] * 4 + [(11, 12, 73, 10)]
+        with patch.object(sys, "platform", "darwin"), patch.object(gate.time, "sleep") as sleep, \
+                patch.object(gate, "_ticks", side_effect=ticks), \
+                patch.object(subprocess, "check_output", side_effect=[STATS, "16384000\n1\n"]):
+            self.assertEqual(gate._sample(), (30, 60, "normal"))
+            self.assertEqual(sleep.call_args_list, [call(0.15)] * 4)
+
+    def test_stale_or_decreasing_ticks_fail_closed(self):
+        first = (1, 2, 3, 0)
+        for ticks in ([first] * 5, [first, (0, 3, 4, 0)]):
+            with patch.object(sys, "platform", "darwin"), patch.object(gate.time, "sleep") as sleep, \
+                    patch.object(gate, "_ticks", side_effect=ticks):
+                self.assertEqual(gate.snapshot(None, 0), dict(action="manual", reason="resource-telemetry"))
+                self.assertEqual(sleep.call_args_list, [call(0.15)] * (len(ticks) - 1))
 
     def test_reject_bad_counters(self):
         for end in [(1, 1, 1, 1), (0, 3, 1, 1)]:

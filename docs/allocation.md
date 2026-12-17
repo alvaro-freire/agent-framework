@@ -61,8 +61,10 @@ This diagnostic grants no permission and adds no director guard exemption.
 The snapshot reports current `cpu_pct`, `ram_pct`, `pressure` and `band`
 separately from `reservations`, `reserved_cpu_pct`, `reserved_ram_pct` and
 per-role `estimates`. Even a normal band can lead to a projected queue.
-The allocator samples busy CPU across all cores over 150 ms. Effective
-RAM is wired, anonymous and physical compressor pages as a percentage of
+The allocator samples busy CPU across all cores over 150 ms. If the counters
+stay unchanged, it waits up to three more 150 ms intervals (600 ms total).
+Unchanged counters after the last interval or any decrease invalidate the sample.
+Effective RAM is wired, anonymous and physical compressor pages as a percentage of
 physical memory. macOS memory pressure is checked separately. Missing or
 invalid telemetry requires manual resolution (`resource-telemetry`). Check
 the host and measurement availability before trying again.

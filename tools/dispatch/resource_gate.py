@@ -15,13 +15,24 @@ PRESSURE = {"1": "normal", "2": "warning", "4": "critical"}
 
 
 def _ticks():
-    # HOST_CPU_LOAD_INFO returns aggregate user, system, idle and nice ticks.
+    # PROCESSOR_CPU_LOAD_INFO returns user, system, idle and nice for each CPU.
+    # host_statistics can serve cached totals during bursts of allocations.
     lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-    counts = (ctypes.c_uint32 * 4)()
-    size = ctypes.c_uint32(4)
-    if lib.host_statistics(lib.mach_host_self(), 3, counts, ctypes.byref(size)) or size.value != 4:
+    task = ctypes.c_uint.in_dll(lib, "mach_task_self_").value
+    cpus = ctypes.c_uint32()
+    counts = ctypes.POINTER(ctypes.c_uint32)()
+    size = ctypes.c_uint32()
+    if lib.host_processor_info(lib.mach_host_self(), 2, ctypes.byref(cpus),
+                               ctypes.byref(counts), ctypes.byref(size)) or not counts:
         raise ValueError
-    return tuple(counts)
+    try:
+        if not cpus.value or size.value != 4 * cpus.value:
+            raise ValueError
+        return tuple(sum(counts[i:size.value:4]) for i in range(4))
+    finally:
+        if lib.vm_deallocate(task, ctypes.cast(counts, ctypes.c_void_p),
+                             ctypes.c_size_t(4 * size.value)):
+            raise ValueError
 
 
 def _cpu(before, after):
@@ -56,8 +67,13 @@ def _sample():
                                        env={"LC_ALL": "C"}, text=True)
 
     before = _ticks()
-    time.sleep(0.15)
-    cpu = _cpu(before, _ticks())
+    # macOS can return cached counters. Retry only an unchanged tuple.
+    for _ in range(4):
+        time.sleep(0.15)
+        after = _ticks()
+        if after != before:
+            break
+    cpu = _cpu(before, after)
     stats = read("/usr/bin/vm_stat")
     total, level = read("/usr/sbin/sysctl", "-n", "hw.memsize",
                         "kern.memorystatus_vm_pressure_level").split()
