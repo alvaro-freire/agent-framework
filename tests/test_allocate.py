@@ -579,13 +579,29 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         script = """
 import runpy, sys, time
 sys.argv.pop(0)
-time.time = lambda: 10
+received = int(sys.argv.pop())
+time.time = lambda: received
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
         cmd = [sys.executable, "-IB", "-c", script, TOOL.with_name("agent-dispatch"), "capacity"]
         args = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
-        for state in ("exhausted", "throttled", "available"):
+
+        def signal(state, ts):
             data = json.dumps(dict(instance="codex_private", state=state)).encode()
-            self.assertTrue(json.loads(subprocess.check_output(cmd, env=self.env, input=data))["updated"])
+            output = subprocess.check_output([*cmd, str(ts)], env=self.env, input=data)
+            self.assertTrue(json.loads(output)["updated"])
+
+        signal("throttled", 20)
+        recovered = self.sampled(*args)
+        self.assertEqual(recovered["action"], "spawn")
+        self.cli("release", recovered["lease"])
+        signal("exhausted", 10)
+        self.assertEqual(self.sampled(*args)["reason"], "provider-blocked")
+        signal("available", 20)
+        signal("throttled", 40)
+        signal("exhausted", 30)
+        self.assertEqual(self.sampled(*args)["reason"], "provider-blocked")
+        for state in ("exhausted", "throttled", "available"):
+            signal(state, 50)
             result = self.sampled(*args)
             self.assertEqual(result["action"], "spawn" if state == "available" else "queue")

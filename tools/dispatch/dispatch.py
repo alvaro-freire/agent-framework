@@ -52,6 +52,8 @@ def open_db():
             instance TEXT, effort TEXT, vendor TEXT, risk INTEGER, response TEXT);
         CREATE TABLE IF NOT EXISTS limits(
             instance TEXT PRIMARY KEY, ts INTEGER, state TEXT, until_ts INTEGER);
+        CREATE TABLE IF NOT EXISTS explicit_limits(
+            instance TEXT PRIMARY KEY, exhausted_ts INTEGER, available_ts INTEGER);
         CREATE TABLE IF NOT EXISTS outcomes(
             id TEXT, ts INTEGER, result TEXT, fresh INTEGER, elapsed INTEGER,
             PRIMARY KEY(id, result));
@@ -82,24 +84,40 @@ def _now(now):
 
 
 def capacity(db, req, now=None):
-    """Only explicit provider signals update a specific instance. Ignore older events."""
+    """Order hard limits independently of throttles and passive recovery."""
     state = _enum(req["state"], ("throttled", "exhausted", "available"))
     now = _now(now)
     until = _number(req.get("until"))
     if state == "throttled" and until is None:
         until = now + 60
-    # A softer signal advances the ordering watermark but cannot downgrade
-    # exhaustion to a throttle eligible for automatic recovery.
+    key = _id(req["instance"])
     with db:
-        cursor = db.execute("""INSERT INTO limits VALUES(?,?,?,?)
-            ON CONFLICT(instance) DO UPDATE SET ts=excluded.ts,
-            state=CASE WHEN limits.state='exhausted' AND excluded.state='throttled'
-                       THEN limits.state ELSE excluded.state END,
-            until_ts=CASE WHEN limits.state='exhausted' AND excluded.state='throttled'
-                          THEN limits.until_ts ELSE excluded.until_ts END
-            WHERE excluded.ts >= limits.ts""",
-                            (_id(req["instance"]), now, state, until))
-    return {"updated": bool(cursor.rowcount)}
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT ts,state,until_ts FROM limits WHERE instance=?", (key,)).fetchone()
+        latest, prior, expiry = row or (-1, None, None)
+        history = db.execute("SELECT exhausted_ts,available_ts FROM explicit_limits WHERE instance=?",
+                             (key,)).fetchone()
+        # A legacy available row may reflect a passive probe. Only seed a hard block.
+        exhausted, available = history or (latest if prior == "exhausted" else -1, -1)
+        if state != "throttled":
+            previous = max(exhausted, available)
+            if state == "exhausted":
+                exhausted = max(exhausted, now)
+            else:
+                available = max(available, now)
+            db.execute("INSERT OR REPLACE INTO explicit_limits VALUES(?,?,?)",
+                       (key, exhausted, available))
+            # Delayed exhaustion still blocks a newer throttle, even after a
+            # passive recovery. A delayed release cannot clear a newer signal.
+            if now < previous or (state == "available" and now < latest):
+                return {"updated": False}
+        elif now < latest:
+            return {"updated": False}
+        elif prior == "exhausted":
+            state, until = prior, expiry
+        db.execute("INSERT OR REPLACE INTO limits VALUES(?,?,?,?)",
+                   (key, max(latest, now), state, until))
+    return {"updated": True}
 
 
 def _plan(req, role, vendor, state):

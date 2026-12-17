@@ -82,6 +82,36 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT state,ts,until_ts FROM limits").fetchone(),
                          ("throttled", 121, 181))
 
+    def test_delayed_exhaustion_tracks_explicit_signals_across_throttles(self):
+        def signal(state, ts):
+            return dispatch.capacity(self.db, dict(instance="a", state=state), ts)["updated"]
+
+        def current():
+            return self.db.execute("SELECT state,ts,until_ts FROM limits").fetchone()
+
+        self.assertTrue(signal("available", 110))
+        self.assertTrue(signal("throttled", 120))
+        self.assertFalse(signal("exhausted", 100))
+        self.assertEqual(current(), ("throttled", 120, 180))
+        self.assertTrue(signal("exhausted", 115))
+        self.assertFalse(signal("exhausted", 113))
+        self.assertFalse(signal("available", 114))
+        self.assertEqual(current(), ("exhausted", 120, None))
+        self.assertTrue(signal("available", 120))
+        self.assertTrue(signal("throttled", 140))
+        self.assertFalse(signal("available", 135))
+        self.assertFalse(signal("exhausted", 130))
+        self.assertEqual(current(), ("throttled", 140, 200))
+
+    def test_legacy_capacity_without_explicit_history(self):
+        for state in ("available", "throttled", "exhausted"):
+            key = dispatch._id(state)
+            with self.db:
+                self.db.execute("INSERT INTO limits VALUES(?,120,?,180)", (key, state))
+            dispatch.capacity(self.db, dict(instance=state, state="exhausted", until=160), 100)
+            row = self.db.execute("SELECT state,ts,until_ts FROM limits WHERE instance=?", (key,))
+            self.assertEqual(row.fetchone(), ("exhausted", 120, 180 if state == "exhausted" else 160))
+
     def test_concurrent_replays(self):
         def replay(_):
             db = dispatch.open_db()

@@ -56,7 +56,13 @@ for examples so they stay out of real measurements.
   digest when deploying this change.
   The capacity CLI allows a bounded wait for concurrent allocations at
   database initialization and write time. It timestamps each signal before
-  waiting so a delayed signal cannot displace a signal with a later timestamp.
+  waiting. For each hashed instance the database tracks the latest explicit
+  exhaustion and availability separately. Delayed exhaustion still blocks a
+  newer throttle, even after passive recovery, unless explicit availability
+  superseded that exhaustion. Delayed availability cannot clear a newer signal.
+  Explicit signals in the same second follow write order. Legacy exhaustion
+  is retained. Legacy availability could reflect passive recovery, so it
+  cannot disprove a delayed exhaustion report.
   Earlier history has unknown capacity. Never infer account ownership
   from transcript paths. The caller owns wake-ups, reconciliation and retries.
 - `outcome` records each of started, blocked, failed, cancelled, accepted and
