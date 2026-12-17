@@ -236,7 +236,13 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
    automatic launch on any of these results.
 
 Status uses a tool. For a still-eligible warm owner, `--warm --instance ID`
-allows inline work within scope. Extract uses small, implement normal,
+allows inline work within scope. When the host permits, reuse a suitable
+same-task worker or PM on either vendor. Respect limits on contacting active
+delegates. Sending to a finished T3 child starts a new task. Every managed
+relaunch requires normal preflight and a fresh `spawn` matching the exact
+target, even on the same thread. Always start fresh for review and rechecks.
+
+Extract uses small, implement normal,
 debug/design/pm/director top. Both coordination roles use architect at
 medium effort. `implementer` is accepted as `implement` with the same lease
 identity. Use `extract` for scoped scout work and `review` for reviewers. Risky non-review and unknown work stay manual. Review
@@ -250,6 +256,13 @@ slots. For a PM tie, the lowest hash of the stable opaque work key paired
 with the instance ID wins. This gives repeatable choices across pool order
 without a vendor preference. Keep the same work key on replay. Other roles
 break ties in favor of Codex for implementation and Claude otherwise.
+With resource admission, the same stable PM tie rule applies to other
+non-review roles except implementation. Only eligible seats contribute to
+shared Claude pressure. At five or more Claude jobs including reservations,
+unpinned implementation compares occupied fractions directly, discounting
+one job on Codex seats with at least two slots free. The discount ends at
+the last advisory slot. Equal implementation scores favor Codex.
+
 The allocator reads local T3 running/queued runs
 and native subagents only, plus outstanding reservations. Under slot limits one slot per
 multi-slot instance and the sixth shared Claude slot are reserved for reviews.
@@ -296,6 +309,7 @@ that case, never invent a replacement, and release the lease as usual.
 Use the random `request_id` from that spawn, canonical role (`implement` for
 `implementer`) and exact classified risk. Keep the ID with the private handoff
 until completion. Include the optional child thread ID locally when known.
+For every sampled handoff include the known child ID and record the actual outcome at completion.
 The local tool hashes it and excludes it from both predictions. Never pass
 leases, briefs, account names, provider IDs, model IDs or credentials.
 

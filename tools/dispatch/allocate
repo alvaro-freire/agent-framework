@@ -276,7 +276,7 @@ def allocate(db, args):
     reserved = Counter(instance for instance, _ in pending)
     claude = (sum(n for name, n in load.items() if name.startswith("claudeAgent"))
               + sum(v == "claude" for _, v in pending))
-    options = []
+    eligible = {}
     blocked = False
     retries = []
     if resources:
@@ -317,12 +317,19 @@ def allocate(db, args):
                 continue
         if args.warm:
             return {"action": "inline"}
-        count = load[name] + reserved[key]
+        eligible[name] = load[name] + reserved[key]
+
+    if resources:
+        # A backlog on a blocked or unavailable seat must not penalize its peers.
+        claude = sum(count for name, count in eligible.items() if pool[name][0] == "claude")
+    options = []
+    for name, count in eligible.items():
+        kind, slots = pool[name]
         overflow = (count >= slots - int(not review and slots > 1)
                     or (kind == "claude" and claude >= (6 if review else 5)))
         if overflow and not resources and not (args.role == "pm" and pm_advisory):
             continue
-        if args.role == "pm":
+        if args.role == "pm" or (resources and not review and args.role != "implement"):
             tie = dispatch._id(json.dumps([args.key, name]))
         else:
             prefer = "codex" if args.role == "implement" else "claude"
@@ -338,7 +345,22 @@ def allocate(db, args):
         if retries:
             result["retry_after_s"] = min(retries)
         return result
-    name = min(options)[-1]
+    if resources and args.role == "implement" and not vendor and not args.instance and claude >= 5:
+        # Compare each vendor's least occupied seat. Discount one Codex job
+        # only while there is room before its advisory review slot.
+        best = {}
+        for _, fraction, tie, name in options:
+            kind = pool[name][0]
+            candidate = (fraction, tie, name)
+            best[kind] = min(candidate, best.get(kind, candidate))
+        if "codex" in best:
+            _, tie, name = best["codex"]
+            slots = pool[name][1]
+            if eligible[name] < slots - 1:
+                best["codex"] = ((eligible[name] - 1) / slots, tie, name)
+        name = min(best.values())[-1]
+    else:
+        name = min(options)[-1]
     kind = pool[name][0]
     token = secrets.token_hex(16)
     expires = now + 120

@@ -42,6 +42,9 @@ for blocked launches and retries.
 
 ## Role preferences
 
+For managed work, use the allocator's exact target for PMs, implementation,
+design and debugging too. Apply the preferences below only outside allocation.
+
 | Work | First choice | Alternatives | Evidence |
 |---|---|---|---|
 | Director, PM, planning, ill-defined design | Claude Opus (top tier) | Codex (top tier) | house default |

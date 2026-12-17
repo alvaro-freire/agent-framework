@@ -32,6 +32,7 @@ def utc(value):
 def trial_links(path):
     trials = defaultdict(list)
     panels = {}
+    outcomes = {}
     if path:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             for trial, child in db.execute("SELECT id,child_hash FROM child_links ORDER BY id"):
@@ -44,7 +45,13 @@ def trial_links(path):
                         WHERE slot IN ('primary','adversarial')"""):
                     if isinstance(head, str) and re.fullmatch("[0-9a-f]{32}", head):
                         panels[trial] = (head, slot)
-    return trials, panels
+            columns = {r[1] for r in db.execute("PRAGMA table_info(trials)")}
+            if {"id", "result", "synthetic"} <= columns:
+                outcomes = dict(db.execute("""
+                    SELECT id,result FROM trials JOIN child_links USING(id)
+                    WHERE synthetic=0 AND result IN ('first_pass','rework','failed')
+                    GROUP BY id HAVING count(*)=1"""))
+    return trials, panels, outcomes
 
 
 def index(db, since, until, diagnostics):
@@ -52,6 +59,12 @@ def index(db, since, until, diagnostics):
     roles = defaultdict(Counter)
     owners = defaultdict(set)
     counts = defaultdict(Counter)
+    vendors = defaultdict(set)
+
+    def observe(thread, provider):
+        if provider:
+            vendors[thread].add({"codex": "codex", "claudeAgent": "claude"}.get(
+                str(provider).split("_")[0], "unknown"))
 
     def link(provider, ref, thread):
         if isinstance(provider, str) and isinstance(ref, str) and ref:
@@ -77,6 +90,7 @@ def index(db, since, until, diagnostics):
                  THEN substr(json_extract(payload_json,'$.prompt'),1,48) END
         FROM {PREFIX}subagents WHERE child_thread_id IS NOT NULL"""):
         parents[child].add(parent)
+        observe(child, provider)
         review = isinstance(prompt, str) and prompt.lower().startswith("act as the review sub-agent for ")
         roles[child][review] += 1
         if overlaps(start, end):
@@ -91,12 +105,25 @@ def index(db, since, until, diagnostics):
             THEN json_extract(payload_json,'$.nativeThreadRef.nativeId') END
         FROM {PREFIX}provider_threads"""):
         link(provider, ref, thread)
+        if thread in parents:
+            observe(thread, provider)
 
-    for thread, start, end, ordinal in db.execute(f"""
-        SELECT thread_id,requested_at,completed_at,ordinal FROM {PREFIX}runs"""):
+    columns = {r[1] for r in db.execute(f"PRAGMA table_info({PREFIX}runs)")}
+    status_field = "status" if "status" in columns else "NULL"
+    provider_field = "provider" if "provider" in columns else "NULL"
+    for thread, start, end, ordinal, status, provider in db.execute(f"""
+        SELECT thread_id,requested_at,completed_at,ordinal,{status_field},{provider_field}
+        FROM {PREFIX}runs"""):
+        if thread in parents:
+            observe(thread, provider)
         if thread in parents and overlaps(start, end):
             counts[thread]["runs"] += 1
-            counts[thread]["followup_runs"] += int(ordinal > 1)
+            if type(ordinal) is int and ordinal >= 1:
+                counts[thread]["fresh_runs" if ordinal == 1 else "followup_runs"] += 1
+            else:
+                counts[thread]["unknown_ordinal_runs"] += 1
+            state = status if status in ("completed", "failed") else "other"
+            counts[thread][state + "_runs"] += 1
 
     for thread, stamp in db.execute(f"""
         SELECT thread_id,CASE WHEN json_valid(payload_json)
@@ -108,7 +135,7 @@ def index(db, since, until, diagnostics):
                     counts[thread]["repeat_attempts"] += 1
             except ValueError:
                 diagnostics["invalid_timestamps"] += 1
-    return parents, owners, counts, roles
+    return parents, owners, counts, roles, vendors
 
 
 def tokens(vendor, row):
@@ -175,7 +202,7 @@ def measure(paths, vendor, since, until, diagnostics):
 
 def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()):
     try:
-        trials, panels = trial_links(shadow_db)
+        trials, panels, outcomes = trial_links(shadow_db)
     except (OSError, sqlite3.Error):
         sys.exit("Unable to read --shadow-db. Check the path and shadow schema.")
     diagnostics = Counter()
@@ -185,7 +212,7 @@ def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()
     path = home / ".t3/userdata/statev2.sqlite"
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        parents, owners, counts, roles = index(db, since, until, diagnostics)
+        parents, owners, counts, roles, vendors = index(db, since, until, diagnostics)
 
     files = defaultdict(set)
     folders = {("claudeAgent", (root / "projects").resolve()) for root in (home / ".claude", *claude_dirs)}
@@ -225,6 +252,11 @@ def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()
     active = counts.keys() | usage.keys()
     diagnostics["sessions_without_files"] = len({
         ref for child in active for ref in linked[child] if ref not in files})
+    by_vendor = {vendor: dict(children=0, measured_children=0, usage=Counter(),
+                              runs=0, fresh_runs=0, continued_runs=0, unknown_ordinal_runs=0,
+                              completed_runs=0, failed_runs=0, other_runs=0,
+                              outcomes=dict(first_pass=0, rework=0, failed=0, unknown=0))
+                 for vendor in ("claude", "codex", "mixed", "unknown")}
     for child in sorted(active):
         totals.update(usage[child])
         activity.update(counts[child])
@@ -232,6 +264,18 @@ def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()
         reused = sum(roles[child].values()) > 1
         ident = dispatch._id(child)
         links = [] if reused else trials.get(ident, [])
+        evidence = vendors[child]
+        vendor = "mixed" if len(evidence) > 1 else next(iter(evidence), "unknown")
+        bucket = by_vendor[vendor]
+        bucket["children"] += 1
+        bucket["measured_children"] += int(bool(usage[child]))
+        bucket["usage"].update(usage[child])
+        for field in ("runs", "fresh_runs", "unknown_ordinal_runs", "completed_runs",
+                      "failed_runs", "other_runs"):
+            bucket[field] += counts[child][field]
+        bucket["continued_runs"] += counts[child]["followup_runs"]
+        outcome = outcomes.get(links[0], "unknown") if len(links) == 1 else "unknown"
+        bucket["outcomes"][outcome] += 1
         panel = panels.get(links[0]) if review_only and len(links) == 1 else None
         if panel:
             heads.add(panel[0])
@@ -240,7 +284,7 @@ def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()
             review_children += 1
             review_usage.update(usage[child])
         if details:
-            rows.append(dict(child=ident, review_only=review_only,
+            rows.append(dict(child=ident, vendor=vendor, outcome=outcome, review_only=review_only,
                              parents=sorted(map(dispatch._id, parents[child])),
                              reused_thread=reused, trials=links if shadow_db and not reused else None,
                              head_hash=panel[0] if panel else None, slot=panel[1] if panel else None,
@@ -251,7 +295,9 @@ def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()
                              runs=counts[child]["runs"], delegations=counts[child]["delegations"],
                              followup_runs=counts[child]["followup_runs"],
                              repeat_attempts=counts[child]["repeat_attempts"]))
-    result = dict(since=since.isoformat(), until=until.isoformat(), children=len(active),
+    for bucket in by_vendor.values():
+        bucket["usage"] = bucket["usage"] or None
+    result = dict(by_vendor=by_vendor, since=since.isoformat(), until=until.isoformat(), children=len(active),
                   measured_children=sum(bool(v) for v in usage.values()),
                   delegations=activity["delegations"], runs=activity["runs"],
                   followup_runs=activity["followup_runs"], repeat_attempts=activity["repeat_attempts"],

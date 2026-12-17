@@ -70,3 +70,23 @@ reads.
   Diagnostics count unreadable files and malformed candidate records across
   scanned sessions, including history. They cannot detect all missing events.
   Measured children have at least one observation. Their totals can be partial.
+
+## Vendor totals
+
+`by_vendor` groups active children once by lifetime provider evidence from
+delegations, provider threads and runs. Conflicting evidence goes to `mixed`,
+missing or unsupported evidence to `unknown`. Each bucket includes the same
+measured usage fields as the overall total. Shared usage remains outside.
+Native children without runs can still contribute measurements.
+
+Fresh and continued runs have ordinal one and above one respectively. Missing
+or invalid ordinals count separately. Completed and failed are observed run
+statuses for overlapping runs at read time. Other statuses, including open
+runs and missing status fields, count as `other_runs`.
+
+Outcomes count children once, independently of run count or status. They use
+the current recorded `first_pass`, `rework` or `failed` result for a single
+linked non-synthetic trial on a single-delegation child. Without that evidence
+(including when omitting `--shadow-db`) the outcome is unknown. A continuation
+alone says nothing about rework. Overlapping windows can include the same
+child and trial.
