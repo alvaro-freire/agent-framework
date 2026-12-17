@@ -26,8 +26,8 @@ class Evaluate(unittest.TestCase):
         self.request("private", child_thread_id="secret")
         self.request("probe", synthetic=True)
 
-    def request(self, key, risk="small", **extra):
-        shadow(self.db, "request", dict(request_id=key, role="implement", risk=risk,
+    def request(self, key, risk="small", role="implement", **extra):
+        shadow(self.db, "request", dict(request_id=key, role=role, risk=risk,
                                         scope="single", complexity="routine", parent=BASE, **extra))
 
     def report(self, rows=(), path=None):
@@ -41,15 +41,30 @@ class Evaluate(unittest.TestCase):
             self.request(key)
             shadow(self.db, "import", dict(request_id=key, source="jev", choice=dict(tier=tier, effort=effort)))
         self.request("other", "risky")
+        self.request("extract", role="extract")
         self.request("reserved")
         with self.db:
             self.db.execute("INSERT INTO suggestions VALUES (?,'jev',NULL,1)", (digest("reserved"),))
-        shadow(self.db, "outcome", dict(request_id="b", result="failed"))
-        group = self.report()
+        for key, result in (("a", "first_pass"), ("b", "failed"), ("c", "rework"),
+                            ("other", "failed"), ("extract", "first_pass")):
+            shadow(self.db, "outcome", dict(request_id=key, result=result))
+        with self.db:
+            report = module["evaluate"](self.db, {}, None, NOW)
+        groups = report["groups"]
+        self.assertEqual(report["real_trials"], 8)
+        self.assertEqual(set(groups), {"implement/small", "implement/risky", "extract/small"})
+        labels = ("first_pass", "rework", "failed", "pending")
+        for name, expected in (("implement/small", (1, 1, 1, 3)), ("implement/risky", (0, 0, 1, 0)),
+                               ("extract/small", (1, 0, 0, 0))):
+            self.assertEqual(tuple(groups[name]["all"][k] for k in labels), expected)
+            for counts in groups[name].values():
+                self.assertEqual(sum(counts[k] for k in labels), counts["trials"])
+        group = groups["implement/small"]
         for key in ("tier", "effort", "tier_effort", "agree", "missing", "unresolved"):
             self.assertEqual(group[key]["trials"], 1)
         self.assertEqual(group["effort"]["failed"], 1)
-        self.assertEqual(group["all"]["pending"], 5)
+        self.assertEqual(group["tier"]["first_pass"], 1)
+        self.assertEqual(group["agree"]["rework"], 1)
         self.assertEqual(group["all"]["ci_missing"], 6)
 
     def test_followup(self):
@@ -75,6 +90,8 @@ class Evaluate(unittest.TestCase):
             return self.report([dict(request_id="private", tokens=700, fix_rounds=2)], path)["all"]
 
         counts = measure(row)
+        for metric in ("tokens", "window_tokens", "fix_rounds"):
+            self.assertEqual(counts[metric + "_known"], 1)
         self.assertEqual(counts["tokens_sum"], 700)
         self.assertEqual(counts["window_tokens_sum"], 200)
         self.assertEqual(counts["fix_rounds_sum"], 2)
@@ -87,6 +104,28 @@ class Evaluate(unittest.TestCase):
             measure(row, row)
         with self.assertRaises(ValueError):
             measure(dict(row, child=digest("other")))
+
+    def test_known_zero_and_missing(self):
+        self.request("unknown")
+        self.request("extra")
+        shadow(self.db, "outcome", dict(request_id="private", result="first_pass", tokens=0))
+        counts = self.report([dict(request_id="private", fix_rounds=0),
+                              dict(request_id="extra", tokens=37)])["all"]
+        self.assertEqual(counts["trials"], 3)
+        self.assertEqual(counts["tokens_known"], 2)
+        self.assertEqual(counts["tokens_sum"], 37)
+        self.assertEqual(counts["fix_rounds_known"], 1)
+        self.assertIn("fix_rounds_sum", counts)
+        self.assertEqual(counts["fix_rounds_sum"], 0)
+
+    def test_missing_database(self):
+        path = self.path.with_name("missing")
+        run = subprocess.run([sys.executable, "-B", str(TOOL), "--db", str(path)],
+                             capture_output=True, text=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertFalse(path.exists())
+        self.assertEqual(run.stdout, "")
+        self.assertNotIn(str(path), run.stderr)
 
     def test_invalid(self):
         shadow(self.db, "outcome", dict(request_id="private", result="first_pass", tokens=10))
