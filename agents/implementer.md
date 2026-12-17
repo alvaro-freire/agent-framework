@@ -28,11 +28,11 @@ and do what is unambiguous.
   commit IDs. Follow `~/.claude/agent-framework/docs/efficient-workflow.md` on omissions or errors.
 - Never print secrets (tokens, keys, credentials, `kubectl get secret` values, env
   dumps): locate them without reading their values.
-- Prod: read-only, and only through the read-only path CLAUDE.md names. Any prod
-  write goes to the inbox (CLAUDE.md § Autonomy, Ask tier).
+- Prod: read-only, and only through the active host’s approved read-only path. Any prod
+  write goes to the inbox (active § Autonomy rules, Ask tier).
 - UI work (web pages, apps, dashboards, product screens) uses the Innogando design system: read `ai/shared/policies/design-system.md` in the repo (source: Innogando/engineering-platform `policies/design-system.md`; design system: Innogando/design-system).
 - A merge that needs the person: write the ask with a MERGE-ASK line via `merge-ask <pr-url> --after "<next step>"`, give your thread, finish; don't wait or poll.
-- Before you report, remove what you created (worktrees, clones, containers, servers); the cleanup hook will block otherwise.
+- Before you report, remove what you created (worktrees, clones, containers, servers); verify cleanup even without hooks.
 
 ## Report
 

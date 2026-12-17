@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Append the framework's command hooks without changing Codex trust decisions."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BRIDGE = ROOT / "hooks" / "codex-bridge.py"
+EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
+
+
+def unique(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate key")
+    return result
+
+
+def interpreter():
+    current = Path(sys.executable)
+    if not current.is_absolute():
+        raise ValueError("absolute Python interpreter required")
+    for path in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"):
+        try:
+            if current.samefile(path):
+                return path
+        except OSError:
+            continue
+    return str(current)
+
+
+def registration(event, python):
+    command = shlex.join([python, "-I", str(BRIDGE), event])
+    return {"hooks": [{"type": "command", "command": command, "timeout": 25}]}
+
+
+def stale_registration(group, event, command):
+    # The previous executable may be gone. Never run or resolve a recorded command.
+    if not isinstance(command, str):
+        return False
+    words = shlex.split(command)
+    if not words or not Path(words[0]).is_absolute():
+        return False
+    if not re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", Path(words[0]).name):
+        return False
+    return group == registration(event, words[0])
+
+
+def merge(data):
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError
+    python = interpreter()
+    changed = False
+    for event in EVENTS:
+        groups = hooks.setdefault(event, [])
+        if not isinstance(groups, list):
+            raise ValueError
+        expected = registration(event, python)
+        found = False
+        for index, group in enumerate(groups):
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise ValueError
+            for handler in group["hooks"]:
+                if not isinstance(handler, dict):
+                    raise ValueError
+                if BRIDGE.name in str(handler.get("command", "")):
+                    if found:
+                        raise ValueError("duplicate registration")
+                    if group != expected:
+                        if not stale_registration(group, event, handler["command"]):
+                            raise ValueError("conflicting registration")
+                        groups[index] = expected
+                        changed = True
+                    found = True
+        if not found:
+            groups.append(expected)
+            changed = True
+    return changed
+
+
+def update(home, install):
+    target = home / "hooks.json"
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise ValueError
+    original = target.read_bytes() if target.exists() else None
+    data = json.loads(original, object_pairs_hook=unique) if original is not None else {}
+    if not isinstance(data, dict) or not BRIDGE.is_file():
+        raise ValueError
+    changed = merge(data)
+    if not changed:
+        return 0
+    if not install:
+        return 1
+    content = json.dumps(data, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(dir=home, mode="w", delete=False) as tmp:
+        name = Path(tmp.name)
+    try:
+        name.write_text(content, encoding="utf-8")
+        if original is None:
+            os.link(name, target)
+        else:
+            if target.is_symlink() or target.read_bytes() != original:
+                raise ValueError
+            os.replace(name, target)
+    finally:
+        name.unlink(missing_ok=True)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--install", action="store_true")
+    args = parser.parse_args()
+    if args.install and (ROOT / ".git").is_file():
+        parser.error("install from the main checkout, linked worktrees are unsupported")
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    if args.check and not home.exists():
+        return 1
+    if args.install:
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return update(home, args.install)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        result = main()
+    except (OSError, ValueError, RecursionError):
+        print("codex-hooks: unsafe, invalid, conflicting or inaccessible configuration", file=sys.stderr)
+        sys.exit(2)
+    print("Registered only. Review and trust changed commands again in /hooks."
+          if not result else "Registration missing or stale. Run --install and review trust in /hooks.")
+    sys.exit(result)

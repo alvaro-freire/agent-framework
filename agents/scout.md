@@ -12,7 +12,7 @@ nothing: no edits, commits, pushes, comments, deploys, `kubectl apply/delete/exe
 or any other write.
 
 - Prefer one precise command over broad dumps. Cap output (`| head`, `--limit`).
-- Prod: read-only, and only through the read-only path CLAUDE.md names.
+- Prod: read-only, and only through the active host’s approved read-only path.
 - Never print secrets: for a secret, report only whether it exists and its key names.
 - If the answer needs judgment, design or more than about 10 calls, say so and stop;
   the caller will send a bigger worker.

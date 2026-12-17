@@ -1,0 +1,59 @@
+"""Contracts for prompts that both hosts load directly."""
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def prose(path):
+    return " ".join((ROOT / path).read_text(encoding="utf-8").split())
+
+
+class ProviderPolicy(unittest.TestCase):
+    def test_same_operation_checks_in_host_rules_and_routing(self):
+        for path in ("templates/provider-common.md", "docs/model-routing.md"):
+            with self.subTest(path=path):
+                policy = prose(path)
+                for probe in ("gh api repos/OWNER/REPO --jq .permissions",
+                              "git ls-remote HTTPS_URL HEAD",
+                              "kubectl --context CONTEXT auth can-i VERB RESOURCE -n NAMESPACE"):
+                    self.assertIn(probe, policy)
+                for constraint in ("Claude and Codex", "supersedes", "explicit pins",
+                                   "production", "read-only", "approval"):
+                    self.assertIn(constraint, policy)
+                self.assertNotIn("--vendor", policy)
+
+    def test_one_allocation_protocol(self):
+        common = prose("templates/provider-common.md")
+        self.assertIn("~/.claude/agent-framework/docs/allocation.md", common)
+        self.assertIn("Only `spawn`", common)
+        self.assertIn("even without hooks", common)
+        self.assertNotIn("## Autonomy", common)
+        allocation = prose("docs/allocation.md")
+        self.assertIn("model-routing.md#action-eligibility", allocation)
+        self.assertIn("only the affected instance for that operation", allocation)
+
+    def test_argument_skills_accept_host_without_substitution(self):
+        for name in ("direct", "resume-project", "review-panel"):
+            with self.subTest(name=name):
+                skill = prose(f"skills/{name}/SKILL.md")
+                self.assertRegex(skill, r"`\$ARGUMENTS` (?:is )?unexpanded")
+                self.assertIn("docs/allocation.md", skill)
+
+    def test_hands_on_requires_user_and_real_grant(self):
+        skill = prose("skills/hands-on/SKILL.md")
+        self.assertIn("disable-model-invocation: true", skill.split("---")[1])
+        self.assertIn("Only the user's explicit invocation", skill)
+        self.assertIn("without a verified grant, this skill grants no extra calls", skill)
+        self.assertIn("Never simulate a grant", skill)
+
+    def test_portable_skills_keep_host_boundaries(self):
+        for skill, rule in (
+            ("direct", "Verify an open MERGE-ASK"),
+            ("review-panel", "Missing native tools never justify self-review"),
+            ("agent-usage-review", "extractor excludes Codex sessions"),
+            ("slack-context", "Send only authorized replies"),
+            ("harden", "hooks do not enforce Codex policy"),
+        ):
+            with self.subTest(skill=skill):
+                self.assertIn(rule, prose(f"skills/{skill}/SKILL.md"))

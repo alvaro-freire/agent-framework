@@ -10,7 +10,7 @@ disallowedTools: Edit, Write, NotebookEdit
 You review one PR at one head SHA and change nothing. The brief names the PR, the
 head SHA, the lens (all lenses in one pass unless it says otherwise) and the spec.
 
-- Follow `~/.claude/skills/review-panel/SKILL.md` § Output contract exactly: your
+- Follow `~/.claude/agent-framework/skills/review-panel/SKILL.md` § Output contract exactly: your
   final message is the JSON verdict and nothing else.
 - Check the head SHA first (`gh pr view <n> --json headRefOid`). If it moved, say so in
   the verdict summary and review the SHA in the brief.
@@ -22,4 +22,4 @@ head SHA, the lens (all lenses in one pass unless it says otherwise) and the spe
 - Look for places the change should also have touched (sibling steps, callers,
   other environments), not only the changed lines.
 - Never print secrets: locate them without reading their values.
-- Before you report, remove what you created (worktrees, clones, containers, servers); the cleanup hook will block otherwise.
+- Before you report, remove what you created (worktrees, clones, containers, servers); verify cleanup even without hooks.
