@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch
+from dispatch_store import open_store
 import resource_gate
 
 TIERS = dispatch.TIERS
@@ -126,18 +127,6 @@ def resource_snapshot():
         return resource_gate.snapshot(db, int(time.time()))
 
 
-def open_store():
-    # dispatch.open_db initializes the shared schema with a short timeout.
-    deadline = time.monotonic() + 5
-    while True:
-        try:
-            return dispatch.open_db()
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc) or time.monotonic() >= deadline:
-                raise
-            time.sleep(0.05)
-
-
 def t3_connection():
     source = Path.home() / ".t3/userdata/statev2.sqlite"
     return sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=1)
@@ -156,7 +145,8 @@ def successful_probe(name, since, now):
         with closing(t3_connection()) as source:
             rows = source.execute("""
                 SELECT status,requested_at,completed_at FROM orchestration_v2_projection_runs
-                WHERE provider_instance_id=? AND (status IS NULL OR status NOT IN ('running','queued'))
+                WHERE provider_instance_id=?
+                  AND (status IS NULL OR status NOT IN ('running','queued','cancelled','rolled_back'))
                   AND COALESCE(julianday(completed_at) <= julianday(?, 'unixepoch')
                            AND julianday(requested_at) <= julianday(?, 'unixepoch'), 0)=0""",
                                   (name, since, since))
@@ -223,7 +213,6 @@ def throttle_model(db, args):
 
 
 def allocate(db, args):
-    db.execute("PRAGMA busy_timeout=5000")
     db.execute("BEGIN IMMEDIATE")
     if args.role == "model-throttle":
         return throttle_model(db, args)
@@ -309,9 +298,9 @@ def allocate(db, args):
             state, ts, until = row
             if (resources and state == "throttled" and type(ts) is int and type(until) is int
                     and max(ts, until) < now and successful_probe(name, max(ts, until), now)):
-                # BEGIN IMMEDIATE serializes this with explicit capacity updates.
-                db.execute("UPDATE limits SET state='available', until_ts=NULL, ts=? WHERE instance=?",
-                           (now, key))
+                # Keep the last explicit signal time. A newer exhaustion report
+                # may already be waiting behind this transaction.
+                db.execute("UPDATE limits SET state='available', until_ts=NULL WHERE instance=?", (key,))
             else:
                 blocked = True
                 if state == "throttled" and type(until) is int and until > now:

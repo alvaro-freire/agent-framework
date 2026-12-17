@@ -51,8 +51,10 @@ for examples so they stay out of real measurements.
   `available` only after confirmation. With [resource admission](allocation.md#resource-admission-on-macos),
   the allocator can confirm an elapsed throttle from a newer successful T3
   run on that instance. Explicit exhaustion still requires a recovery signal.
-  The latest signal replaces the prior
-  one. Earlier history has unknown capacity. Never infer account ownership
+  The capacity CLI allows a bounded wait for concurrent allocations at
+  database initialization and write time. It timestamps each signal before
+  waiting so a delayed signal cannot displace a signal with a later timestamp.
+  Earlier history has unknown capacity. Never infer account ownership
   from transcript paths. The caller owns wake-ups, reconciliation and retries.
 - `outcome` records each of started, blocked, failed, cancelled, accepted and
   reopened once per request. Supply optional nonnegative `fresh_tokens` and

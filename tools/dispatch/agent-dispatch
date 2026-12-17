@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+import time
 
 
 def main():
@@ -10,6 +11,15 @@ def main():
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import dispatch
+        if mode == "capacity":
+            from dispatch_store import open_store
+            request = json.load(sys.stdin)
+            # A wait behind another writer must not make an older signal newer.
+            received = int(time.time())
+            with open_store() as db:
+                response = dispatch.capacity(db, request, now=received)
+            print(json.dumps(response))
+            return 0
         with dispatch.open_db() as db:
             if mode == "observer":
                 dispatch.observer(db, json.load(sys.stdin))
@@ -17,8 +27,7 @@ def main():
             if mode == "summary":
                 response = dispatch.summary(db)
             else:
-                handler = {"decide": dispatch.decide, "capacity": dispatch.capacity,
-                           "outcome": dispatch.outcome}[mode]
+                handler = {"decide": dispatch.decide, "outcome": dispatch.outcome}[mode]
                 response = handler(db, json.load(sys.stdin))
             print(json.dumps(response))
         return 0

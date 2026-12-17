@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 TOOL = Path(__file__).resolve().parents[1] / "tools/dispatch/allocate"
@@ -468,6 +469,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ALTER TABLE orchestration_v2_projection_runs ADD COLUMN requested_at;
             ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at;
             INSERT INTO orchestration_v2_projection_runs VALUES
+            ('codex_private','cancelled',NULL,NULL),
+            ('codex_private','rolled_back','1970-01-01T00:00:16Z',NULL),
+            ('codex_private','cancelled','1970-01-01T00:00:20Z','1970-01-01T00:00:21Z'),
             ('claudeAgent_2','completed','1970-01-01T00:00:20Z','1970-01-01T00:00:21Z'),
             ('codex_private','completed','1970-01-01T00:00:09Z','1970-01-01T00:00:22Z');
         """)
@@ -480,7 +484,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         blocked()
         self.sql(self.source, "UPDATE orchestration_v2_projection_runs SET completed_at=NULL WHERE status='failed'")
         blocked()
-        self.sql(self.source, "DELETE FROM orchestration_v2_projection_runs WHERE status='failed'")
+        self.sql(self.source, "UPDATE orchestration_v2_projection_runs SET status='unknown', "
+                              "completed_at='1970-01-01T00:00:17Z' WHERE status='failed'")
+        blocked()
+        self.sql(self.source, "DELETE FROM orchestration_v2_projection_runs WHERE status='unknown'")
         self.sql(self.state, "UPDATE limits SET state='exhausted'")
         blocked()
         self.sql(self.state, "UPDATE limits SET state='throttled',until_ts=4102444800")
@@ -491,6 +498,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.resources()
         self.assertEqual(self.sampled(*args)["action"], "spawn")
         self.assertEqual(self.cli("pm", "other", *args[2:], "--warm")["action"], "inline")
+        # A delayed explicit signal received before this allocation must win.
+        db = sqlite3.connect(self.state)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT state,ts FROM limits").fetchone(), ("available", 1))
+        with db:
+            db.execute("UPDATE limits SET state='exhausted', ts=30 WHERE ts<=30")
+        self.assertEqual(self.sampled("pm", "other", *args[2:])["reason"], "provider-blocked")
 
     def test_scoped_model_throttle(self):
         instance = "codex_private"
@@ -513,3 +527,43 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertNotIn(value.encode(), path.read_bytes())
         self.sql(self.state, "UPDATE model_limits SET expires=1")
         self.assertEqual(catalog(*args)["action"], "inline")
+
+    def test_capacity_waits_for_allocator_and_preserves_signal_time(self):
+        self.resources()
+        self.cli("status", "init")
+        # Acknowledge the first open attempt to avoid timing against process
+        # startup. Advance the clock during the wait to catch re-dated signals.
+        script = """
+import runpy, sys, time
+from pathlib import Path
+sys.argv.pop(0)
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+import dispatch
+original = dispatch.open_db
+time.time = lambda: 100
+def opening():
+    if time.time() == 100:
+        print("opening", flush=True)
+    time.time = lambda: 300
+    return original()
+dispatch.open_db = opening
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        cmd = [sys.executable, "-IB", "-c", script, TOOL.with_name("agent-dispatch"), "capacity"]
+        db = sqlite3.connect(self.state)
+        self.addCleanup(db.close)
+        for lock, state in (("IMMEDIATE", "exhausted"), ("EXCLUSIVE", "available")):
+            db.execute("BEGIN " + lock)
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True, env=self.env) as proc:
+                proc.stdin.write(json.dumps(dict(instance="codex_private", state=state)))
+                proc.stdin.close()
+                self.assertEqual(proc.stdout.readline().strip(), "opening")
+                time.sleep(0.45)
+                if state == "available":
+                    db.execute("UPDATE limits SET ts=200")
+                db.commit()
+                self.assertEqual(proc.wait(timeout=10), 0)
+                self.assertEqual(json.load(proc.stdout), {"updated": state == "exhausted"})
+            result = self.sampled("implement", "job", "--risk", "small", "--instance", "codex_private")
+            self.assertEqual(result["reason"], "provider-blocked")

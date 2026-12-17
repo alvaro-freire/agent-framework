@@ -259,7 +259,9 @@ headroom remains unknown. Normally blocked instances require a confirmed
 `available` signal. With resource admission enabled, the allocator can also
 clear an elapsed throttle after verifying a completed T3 run on the same
 instance that started after the throttle deadline and any newer failure.
-Time alone is insufficient. Explicit exhaustion still requires confirmed
+Cancelled and rolled-back runs supply no evidence either way. Missing or
+ambiguous terminal evidence keeps the throttle in place. Time alone is
+insufficient. Explicit exhaustion still requires confirmed
 `available`. The private shadow database holds temporary hashed lease,
 model, instance and work IDs, vendor and expiry. Expired records clear on allocation.
 
