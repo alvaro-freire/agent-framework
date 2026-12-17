@@ -10,7 +10,8 @@ import shlex
 import sys
 import tempfile
 
-BRIDGE = Path(__file__).resolve().parents[1] / "hooks" / "codex-bridge.py"
+ROOT = Path(__file__).resolve().parents[1]
+BRIDGE = ROOT / "hooks" / "codex-bridge.py"
 EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
 
 
@@ -119,6 +120,8 @@ def main():
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--install", action="store_true")
     args = parser.parse_args()
+    if args.install and (ROOT / ".git").is_file():
+        parser.error("install from the main checkout, linked worktrees are unsupported")
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     if args.check and not home.exists():
         return 1

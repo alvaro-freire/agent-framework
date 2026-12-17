@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,11 +15,21 @@ DELEGATE = "mcp__t3_code_direct__delegate_task"
 URL = "https://github.com/Innogando/k8s-infra/pull/1181"
 
 
+def copied_installer(folder):
+    repo = folder / "framework"
+    for src in (CLI, BRIDGE):
+        dst = repo / src.relative_to(ROOT)
+        dst.parent.mkdir(parents=True)
+        shutil.copy2(src, dst)
+    return repo / CLI.relative_to(ROOT)
+
+
 class CodexHooks(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
+        self.installer = copied_installer(self.home)
         self.env = {"HOME": tmp.name, "PATH": os.environ["PATH"], "T3CODE_THREAD_ID": "thread"}
         self.config = self.home / ".codex/hooks.json"
         self.state = self.home / ".claude/state/director/codex-test"
@@ -28,8 +39,21 @@ class CodexHooks(unittest.TestCase):
         (self.home / ".claude/agent-framework.local.json").write_text(json.dumps({"guards": config}))
 
     def cli(self, option, expected=0):
-        result = subprocess.run([CLI, option], env=self.env, cwd=self.home, capture_output=True, timeout=5)
+        result = subprocess.run([self.installer, option], env=self.env, cwd=self.home, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_install_refuses_linked_worktree_before_writing(self):
+        (self.installer.parents[1] / ".git").write_text("gitdir: /example/worktrees/linked\n")
+        alias = self.home / "codex-hooks"
+        alias.symlink_to(self.installer)
+        self.installer = alias
+        self.cli("--install", 2)
+        self.assertFalse(self.config.parent.exists())
+        self.config.parent.mkdir()
+        self.config.write_text("{}")
+        self.cli("--install", 2)
+        self.assertEqual(self.config.read_text(), "{}")
+        self.assertEqual(list(self.config.parent.iterdir()), [self.config])
 
     def test_append_and_check(self):
         self.cli("--check", 1)

@@ -5,6 +5,8 @@ configuration and run `tools/codex-hooks --install`. This explicitly appends
 one command group per event in `$CODEX_HOME/hooks.json` (default
 `~/.codex/hooks.json`). Existing groups, including Orca, retain their order
 and indexes. The first update rewrites JSON formatting and sets mode 600.
+Installation from a linked worktree exits 2 before creating or modifying
+the Codex home. Use the reviewed main checkout so registered paths remain stable.
 A repeated install leaves matching registrations untouched. Conflicting
 bridge entries, duplicate keys and symlinked files require manual review.
 
