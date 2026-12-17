@@ -176,6 +176,9 @@ experiment with no network or credentials, run the following in a scratch home.
   Keep `~/.claude/dispatch/decisions.sqlite3` private and persistent. It
   contains hashed IDs, categories, counts and the spend reservation history.
 
+For offline Jev comparisons, independent checks and delayed outcomes, see
+[Evaluating Jev](evaluation.md).
+
 ### Paid prediction opt-in
 
 Only `predict` can contact a provider. Set `SHADOW_LIVE=1` for that process

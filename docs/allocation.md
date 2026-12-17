@@ -312,6 +312,10 @@ until completion. Include the optional child thread ID locally when known.
 For every sampled handoff include the known child ID and record the actual outcome at completion.
 The local tool hashes it and excludes it from both predictions. Never pass
 leases, briefs, account names, provider IDs, model IDs or credentials.
+For non-sensitive trials retain the hashed trial key locally at handoff.
+Keep observed checks, fixes, totals and later PR follow-up in the separate
+[private evidence file](evaluation.md#optional-private-evidence) when known.
+Never send this evidence to prediction providers.
 
 ```sh
 # Substitute the spawn request ID and actual values. Omit child_thread_id if unknown.
