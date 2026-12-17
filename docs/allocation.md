@@ -261,8 +261,9 @@ clear an elapsed throttle after verifying a completed T3 run on the same
 instance that started after the throttle deadline and any newer failure.
 Cancelled and rolled-back runs supply no evidence either way. Missing or
 ambiguous terminal evidence keeps the throttle in place. Time alone is
-insufficient. Explicit exhaustion still requires confirmed
-`available`. The private shadow database holds temporary hashed lease,
+insufficient. Explicit exhaustion remains in effect through subsequent
+throttles and successful runs until confirmed `available`. The private
+shadow database holds temporary hashed lease,
 model, instance and work IDs, vendor and expiry. Expired records clear on allocation.
 
 ## Troubleshooting preflight
@@ -283,7 +284,8 @@ leases, weaken permissions or guess missing values to proceed.
 
 The executable private `~/.claude/dispatch/clef-shadow` opts into paid
 [advisory comparisons](dispatch.md#compare-decisions) within existing limits.
-Keep code pins reviewed and current. Before preflight note your own proposed
+When upgrading, re-pin the wrapper's `dispatch.py` digest to the reviewed
+version before sampling. Before preflight note your own proposed
 tier and effort. For **every non-sensitive managed launch** including routine
 tasks, pins, retries with a new launch, PMs, directors and each review slot,
 after confirmed handoff and lease release send the wrapper one JSON line.

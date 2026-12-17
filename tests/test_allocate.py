@@ -567,3 +567,25 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(json.load(proc.stdout), {"updated": state == "exhausted"})
             result = self.sampled("implement", "job", "--risk", "small", "--instance", "codex_private")
             self.assertEqual(result["reason"], "provider-blocked")
+
+    def test_throttle_after_exhaustion_cannot_enable_passive_recovery(self):
+        self.resources()
+        self.sql(self.source, """
+            ALTER TABLE orchestration_v2_projection_runs ADD COLUMN requested_at;
+            ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at;
+            INSERT INTO orchestration_v2_projection_runs VALUES
+            ('codex_private','completed','1970-01-01T00:02:00Z','1970-01-01T00:02:10Z');
+        """)
+        script = """
+import runpy, sys, time
+sys.argv.pop(0)
+time.time = lambda: 10
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        cmd = [sys.executable, "-IB", "-c", script, TOOL.with_name("agent-dispatch"), "capacity"]
+        args = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
+        for state in ("exhausted", "throttled", "available"):
+            data = json.dumps(dict(instance="codex_private", state=state)).encode()
+            self.assertTrue(json.loads(subprocess.check_output(cmd, env=self.env, input=data))["updated"])
+            result = self.sampled(*args)
+            self.assertEqual(result["action"], "spawn" if state == "available" else "queue")

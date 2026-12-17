@@ -88,10 +88,16 @@ def capacity(db, req, now=None):
     until = _number(req.get("until"))
     if state == "throttled" and until is None:
         until = now + 60
+    # A softer signal advances the ordering watermark but cannot downgrade
+    # exhaustion to a throttle eligible for automatic recovery.
     with db:
         cursor = db.execute("""INSERT INTO limits VALUES(?,?,?,?)
-            ON CONFLICT(instance) DO UPDATE SET ts=excluded.ts, state=excluded.state,
-            until_ts=excluded.until_ts WHERE excluded.ts >= limits.ts""",
+            ON CONFLICT(instance) DO UPDATE SET ts=excluded.ts,
+            state=CASE WHEN limits.state='exhausted' AND excluded.state='throttled'
+                       THEN limits.state ELSE excluded.state END,
+            until_ts=CASE WHEN limits.state='exhausted' AND excluded.state='throttled'
+                          THEN limits.until_ts ELSE excluded.until_ts END
+            WHERE excluded.ts >= limits.ts""",
                             (_id(req["instance"]), now, state, until))
     return {"updated": bool(cursor.rowcount)}
 

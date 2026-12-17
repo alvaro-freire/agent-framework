@@ -68,6 +68,20 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(route(3002)["action"], "spawn")
         self.assertEqual(route(3002, key="101")["action"], "queue")
 
+    def test_throttle_cannot_downgrade_exhaustion_or_replay_stale_recovery(self):
+        def signal(state, ts):
+            return dispatch.capacity(self.db, dict(instance="a", state=state), ts)["updated"]
+
+        self.assertTrue(signal("exhausted", 100))
+        self.assertTrue(signal("throttled", 120))
+        self.assertFalse(signal("available", 110))
+        self.assertEqual(self.db.execute("SELECT state,ts,until_ts FROM limits").fetchone(),
+                         ("exhausted", 120, None))
+        self.assertTrue(signal("available", 120))
+        self.assertTrue(signal("throttled", 121))
+        self.assertEqual(self.db.execute("SELECT state,ts,until_ts FROM limits").fetchone(),
+                         ("throttled", 121, 181))
+
     def test_concurrent_replays(self):
         def replay(_):
             db = dispatch.open_db()
