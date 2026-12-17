@@ -11,8 +11,15 @@ bridge entries, duplicate keys and symlinked files require manual review.
 **Review and trust the commands in Codex through `/hooks`** in a fresh
 session. The installer never edits trust, features or managed policy.
 `tools/codex-hooks --check` reads registration only. Exit 0 means registered,
-1 means missing and 2 means invalid, conflicting or inaccessible. Recheck
-the absolute interpreter and checkout paths after upgrades. To remove the
+1 means missing or stale and 2 means invalid, conflicting or inaccessible.
+
+The installer prefers `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`
+or `/usr/bin/python3` when the path points to the running interpreter.
+Otherwise it records the running interpreter's absolute path. After an
+upgrade, run `--check` with the intended Python. For an outdated absolute
+Python path in an otherwise identical bridge group, `--install` updates
+that group in place. Review and trust changed commands again in `/hooks`.
+A changed checkout path requires manual review. To remove the
 integration, remove just the three bridge groups and review the remaining
 registrations in Codex.
 
@@ -35,12 +42,15 @@ can fail open. Keep repository and infrastructure access controls in place.
   reach the existing Git tool checks. Native `spawn_agent` and T3 delegation
   use effort policy. T3 server names are normalized for the existing guards.
   Director accounting runs once per permitted tool request. Codex does not
-  enforce `ask`, so the adapter denies it and directs the caller to the inbox.
+  enforce `ask`, so the adapter denies it. Only Ask-tier actions go to the
+  inbox for approval. Never-tier actions such as force pushes remain forbidden
+  even if a shared guard returns `ask`.
   Invalid input, a child failure or the adapter deadline also denies a
   preflight. Events are capped at 4 MiB and the bridge has a 20-second
   deadline inside a 25-second registration timeout.
 - **apply_patch** checks each distinct add, update, delete and move path
-  with the production guard as a file write. It rejects direct patches to
+  with the production guard as a file write. It checks both the absolute
+  destination and the resolved symlink target. It rejects direct patches to
   `.codex/hooks.json` and Claude settings because a diff cannot prove the
   resulting configuration safe. This covers paths only. Shell writes to
   Codex configuration, TOML changes, other editors and indirect changes

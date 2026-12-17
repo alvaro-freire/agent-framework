@@ -62,7 +62,7 @@ class CodexHooks(unittest.TestCase):
 
     def hook(self, event="PreToolUse", tool="Bash", inp=None, **extra):
         payload = dict(hook_event_name=event, session_id="test", tool_name=tool,
-                       tool_input=inp or {}, cwd=str(self.home), **extra)
+                       tool_input=inp or {}, cwd=str(extra.pop("cwd", self.home)), **extra)
         result = subprocess.run([sys.executable, "-I", BRIDGE, event], env=self.env, cwd=self.home,
                                 input=json.dumps(payload), text=True, capture_output=True,
                                 check=True, timeout=25)
@@ -74,7 +74,11 @@ class CodexHooks(unittest.TestCase):
 
     def test_bash_and_mcp(self):
         self.assertIsNone(self.hook(inp={"command": "pwd"}))
-        self.assertIn("approval required", self.hook(inp={"command": "git push origin main"}))
+        for command in ("git push origin main", "git push --force origin feature"):
+            reason = self.hook(inp={"command": command})
+            self.assertIn("approval required only for Ask-tier actions", reason)
+            self.assertIn("Never-tier actions remain forbidden", reason)
+            self.assertNotIn(command, reason)
         self.assertIn("guard-git", self.hook(tool="mcp__github__merge_pull_request"))
         self.assertIn("prod-guard", self.hook(inp={"command": "cat ~/.env # private-text"}))
         self.assertIn("effort-guard", self.hook(tool=DELEGATE, inp={
@@ -89,6 +93,26 @@ class CodexHooks(unittest.TestCase):
         for name in ("app2.py", ".codex/hooks.json", str(self.home / ".claude/hooks/guard-git.py")):
             reason = self.hook(tool="apply_patch", inp={"command": patch.format(name)})
             self.assertEqual(bool(reason), name != "app2.py")
+
+    def test_patch_settings_relative_and_symlink_paths(self):
+        project = self.home / "project"
+        for folder, name in ((".claude", "settings.json"), (".codex", "hooks.json")):
+            directory = project / folder
+            directory.mkdir(parents=True)
+            target = directory / name
+            target.write_text("{}")
+            alias = project / name
+            alias.symlink_to(target)
+            command = f"*** Begin Patch\n*** Update File: {name}\n@@\n-{{}}\n+{{ }}\n*** End Patch"
+            for cwd in (directory, project):
+                with self.subTest(cwd=cwd, name=name):
+                    reason = self.hook(tool="apply_patch", cwd=cwd, inp={"command": command})
+                    self.assertEqual(reason, "Cannot verify hook settings from a patch.")
+            target.unlink()
+            target.symlink_to(project / "ordinary.json")
+            with self.subTest(cwd=directory, name=name, outward=True):
+                reason = self.hook(tool="apply_patch", cwd=directory, inp={"command": command})
+                self.assertEqual(reason, "Cannot verify hook settings from a patch.")
 
     def test_prompt_and_success_only_reset(self):
         self.hook("UserPromptSubmit", prompt="/direct task", source="system")

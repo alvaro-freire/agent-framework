@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
 import tempfile
@@ -20,31 +21,62 @@ def unique(items):
     return result
 
 
-def registration(event):
-    command = shlex.join([sys.executable, "-I", str(BRIDGE), event])
+def interpreter():
+    current = Path(sys.executable)
+    if not current.is_absolute():
+        raise ValueError("absolute Python interpreter required")
+    for path in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"):
+        try:
+            if current.samefile(path):
+                return path
+        except OSError:
+            continue
+    return str(current)
+
+
+def registration(event, python):
+    command = shlex.join([python, "-I", str(BRIDGE), event])
     return {"hooks": [{"type": "command", "command": command, "timeout": 25}]}
+
+
+def stale_registration(group, event, command):
+    # The previous executable may be gone. Never run or resolve a recorded command.
+    if not isinstance(command, str):
+        return False
+    words = shlex.split(command)
+    if not words or not Path(words[0]).is_absolute():
+        return False
+    if not re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", Path(words[0]).name):
+        return False
+    return group == registration(event, words[0])
 
 
 def merge(data):
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError
+    python = interpreter()
     changed = False
     for event in EVENTS:
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list):
             raise ValueError
-        expected = registration(event)
+        expected = registration(event, python)
         found = False
-        for group in groups:
+        for index, group in enumerate(groups):
             if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
                 raise ValueError
             for handler in group["hooks"]:
                 if not isinstance(handler, dict):
                     raise ValueError
                 if BRIDGE.name in str(handler.get("command", "")):
-                    if found or group != expected:
-                        raise ValueError("conflicting registration")
+                    if found:
+                        raise ValueError("duplicate registration")
+                    if group != expected:
+                        if not stale_registration(group, event, handler["command"]):
+                            raise ValueError("conflicting registration")
+                        groups[index] = expected
+                        changed = True
                     found = True
         if not found:
             groups.append(expected)
@@ -106,5 +138,6 @@ if __name__ == "__main__":
     except (OSError, ValueError, RecursionError):
         print("codex-hooks: unsafe, invalid, conflicting or inaccessible configuration", file=sys.stderr)
         sys.exit(2)
-    print("Registered only. Review and trust in /hooks." if not result else "Registration missing.")
+    print("Registered only. Review and trust changed commands again in /hooks."
+          if not result else "Registration missing or stale. Run --install and review trust in /hooks.")
     sys.exit(result)

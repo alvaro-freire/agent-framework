@@ -45,9 +45,11 @@ def guard(name, data):
                 "ts", "hook", "session", "event", "kind", "enforced", "effort") if k in row})
     if result.stdout.strip():
         decision = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"]
-        if decision in ("deny", "ask"):
-            return name + (": approval required. Use the inbox." if decision == "ask"
-                           else ": blocked by framework policy.")
+        if decision == "ask":
+            return (name + ": approval required only for Ask-tier actions. "
+                    "Never-tier actions remain forbidden.")
+        if decision == "deny":
+            return name + ": blocked by framework policy."
         raise ValueError
     return None
 
@@ -84,13 +86,18 @@ def pre(data):
                 raise TimeoutError
             # A diff is not the final contents needed by project_settings_file.
             home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-            absolute = (Path(data["cwd"]) / Path(path).expanduser()).resolve()
-            if (re.search(r"(^|/)(?:\.claude/settings[^/]*|\.codex/hooks)\.json$",
-                          os.path.normpath(path), re.I) or absolute == (home / "hooks.json").resolve()):
+            joined = Path(data["cwd"]) / Path(path).expanduser()
+            absolute = os.path.abspath(joined)
+            resolved = joined.resolve()
+            settings = r"(^|/)(?:\.claude/settings[^/]*|\.codex/hooks)\.json$"
+            if (any(re.search(settings, p, re.I) for p in (os.path.normpath(path), absolute, str(resolved)))
+                    or resolved == (home / "hooks.json").resolve()):
                 return "Cannot verify hook settings from a patch."
-            reason = guard("prod-guard", dict(data, tool_name="Write", tool_input={"file_path": path}))
-            if reason:
-                return reason
+            for destination in dict.fromkeys((absolute, str(resolved))):
+                reason = guard("prod-guard", dict(data, tool_name="Write",
+                                                  tool_input={"file_path": destination}))
+                if reason:
+                    return reason
         data = dict(data, tool_input={})
     elif tool == "Bash" or tool.startswith("mcp__") or "command" in inp:
         for name in ("guard-git", "prod-guard"):
