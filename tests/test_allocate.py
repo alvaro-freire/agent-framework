@@ -206,7 +206,40 @@ class Allocate(unittest.TestCase):
         self.assertEqual(db.execute("SELECT * FROM launch_choices WHERE id=?",
                                     (digest(route["request_id"]),)).fetchone(),
                          (digest(route["request_id"]), digest("codex_private"),
-                          digest("live-choice"), "top", "medium", "codex", 0, 0, "pool_balance"))
+                          digest("live-choice"), "top", "medium", "codex", 0, 0, "pool_balance", None))
+
+    def test_bounded_escalation(self):
+        catalog = {"codex_private": {"top": "T", "normal": "N"}}
+
+        def choose(role, *flags):
+            return self.sampled(role, "case", "--risk", "small", *flags, "--catalog", catalog=catalog)
+
+        high = ["--escalate", "concurrency"]
+        for role in ("implement", "pm", "director", "extract", "review", "release"):
+            self.assertEqual(choose(role, *high)["action"], "manual")
+        self.assertEqual(choose("debug", *high, "--effort-pin", "medium")["reason"], "pin-conflict")
+        self.assertEqual(choose("design", "--effort-pin", "high")["reason"], "pin-conflict")
+        self.assertEqual(choose("debug", *high, "--warm")["action"], "manual")
+        self.assertEqual(choose("design", "--escalate", "private")["action"], "manual")
+        self.assertEqual(self.cli("debug", "case", "--risk", "small", *high)["action"], "manual")
+        for role in ("debug", "design"):
+            route = choose(role, *high, "--effort-pin", "high")
+            self.assertEqual(route["launch"]["target"]["options"], {"reasoningEffort": "high"})
+            self.assertEqual(route["constraints"]["required_brief_prefix"], "Effort: high because ")
+            self.assertTrue(route["constraints"]["fresh_context"])
+            self.assertEqual(choose(role, *high)["action"], "join")
+            self.assertEqual(choose(role)["reason"], "existing-lease")
+            self.assertEqual(choose(role, "--escalate", "architecture")["reason"], "existing-lease")
+            self.cli("release", route["lease"])
+        flags = ["--author", "claude", "--fresh", "--slot", "primary", "--head", "a" * 40]
+        self.assertEqual(choose("review", *flags, *high)["action"], "manual")
+        self.assertEqual(choose("debug", *high, "--security-review")["action"], "manual")
+        route = choose("review", *flags, *high, "--security-review")
+        self.assertEqual(route["target"]["options"], {"reasoningEffort": "high"})
+        db = sqlite3.connect(self.state.with_name("decisions.sqlite3"))
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT DISTINCT effort,escalation FROM launch_choices").fetchall(),
+                         [("high", "concurrency")])
 
     def test_duplicate_constraints_never_claim(self):
         for flag, first, last in [

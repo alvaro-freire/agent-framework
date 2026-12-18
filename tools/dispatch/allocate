@@ -23,6 +23,8 @@ WORK_MODES = {"coordination": ("pm",), "isolated": ("implement",),
 T3_ROLES = {"pm": "general", "director": "general", "implement": "implementation",
             "review": "review", "extract": "research", "debug": "research", "design": "design"}
 VENDORS = ("claude", "codex")
+ESCALATIONS = ("previous-failure", "repeated-defect", "architecture", "concurrency",
+               "reliability", "cross-service")
 CATALOG_HELP = ('Pass a verified tier map on stdin, e.g. '
                 '{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}. '
                 'Omit unavailable tiers. Never pass raw provider arrays.')
@@ -218,6 +220,16 @@ def throttle_model(db, args):
 
 def allocate(db, args):
     db.execute("BEGIN IMMEDIATE")
+    effort = "high" if args.escalate else "medium"
+    if args.effort_pin and (args.effort_pin != effort or args.role not in TIERS):
+        return PIN_CONFLICT
+    if args.security_review and (args.role != "review" or not args.escalate):
+        return manual("security-review-only")
+    if args.escalate:
+        if args.role not in ("debug", "design") and not args.security_review:
+            return manual("ineligible-escalation")
+        if args.warm or not args.catalog:
+            return manual("escalation-requires-new-launch-and-catalog")
     if args.work_mode and args.role not in WORK_MODES[args.work_mode]:
         return manual("incompatible-work-mode")
     if args.role == "model-throttle":
@@ -282,7 +294,9 @@ def allocate(db, args):
     if not args.key.strip():
         return manual("invalid-key")
     work = dispatch._id(json.dumps([args.key, args.role, (args.head or "").lower(), args.slot]))
-    scope = json.dumps([args.risk, args.work_mode, args.author])
+    # Keep existing medium leases compatible. High leases never match them.
+    scope = json.dumps([args.risk, args.work_mode, args.author] +
+                       ([effort, args.escalate] if args.escalate else []))
     existing = db.execute("SELECT instance,model_hash,scope FROM leases WHERE work=?", (work,)).fetchone()
     pending = list(db.execute("SELECT instance,vendor FROM leases"))
     reserved = Counter(instance for instance, _ in pending)
@@ -388,7 +402,7 @@ def allocate(db, args):
     db.execute("INSERT INTO leases(work,token,instance,vendor,expires,model_hash,scope) VALUES(?,?,?,?,?,?,?)",
                (work, dispatch._id(token), dispatch._id(name), kind, expires, fingerprint, scope))
     option = "effort" if kind == "claude" else "reasoningEffort"
-    target = dict(providerInstanceId=name, options={option: "medium"})
+    target = dict(providerInstanceId=name, options={option: effort})
     if catalog is not None:
         target["model"] = catalog[name][tier]
     result = dict(action="spawn", lease=token, request_id=secrets.token_hex(16), expires=expires, vendor=kind,
@@ -403,7 +417,11 @@ def allocate(db, args):
                                      required_reviews=2 if args.risk == "risky" else 1,
                                      read_only=mode == "read-only" or review,
                                      coordination_only=mode == "coordination",
-                                     fresh_context=bool(mode or review))
+                                     fresh_context=bool(mode or review or args.escalate))
+        if args.escalate:
+            result["constraints"].update(escalation=args.escalate,
+                                         required_brief_prefix="Effort: high because ",
+                                         minimum_reason_length=15)
     return result
 
 
@@ -433,12 +451,14 @@ def observe(args, result):
                 db.execute("""CREATE TABLE IF NOT EXISTS launch_choices(
                     id TEXT PRIMARY KEY, instance_hash TEXT, model_hash TEXT,
                     tier TEXT, effort TEXT, vendor TEXT, vendor_pin INTEGER,
-                    instance_pin INTEGER, routing_reason TEXT)""")
-                db.execute("INSERT INTO launch_choices VALUES(?,?,?,?,?,?,?,?,?)",
+                    instance_pin INTEGER, routing_reason TEXT, escalation TEXT)""")
+                if "escalation" not in {r[1] for r in db.execute("PRAGMA table_info(launch_choices)")}:
+                    db.execute("ALTER TABLE launch_choices ADD COLUMN escalation TEXT")
+                db.execute("INSERT INTO launch_choices VALUES(?,?,?,?,?,?,?,?,?,?)",
                            (dispatch._id(request_id), dispatch._id(target["providerInstanceId"]),
                             dispatch._id(target["model"]) if "model" in target else None,
                             result["tier"], next(iter(target["options"].values())),
-                            result["vendor"], bool(args.vendor), bool(args.instance), args.routing_reason))
+                            result["vendor"], bool(args.vendor), bool(args.instance), args.routing_reason, args.escalate))
 
 
 if __name__ == "__main__":
@@ -463,7 +483,10 @@ allocate release LEASE""")
     parser.add_argument("--head", action=Singleton)
     parser.add_argument("--author", action=Singleton, choices=(*VENDORS, "cursor"))
     parser.add_argument("--slot", action=Singleton, choices=["primary", "adversarial"])
-    for flag in ["warm", "fresh", "catalog"]:
+    parser.add_argument("--effort-pin", action=Singleton, choices=("medium", "high"))
+    parser.add_argument("--escalate", action=Singleton, choices=ESCALATIONS,
+                        help="verified high-capable catalog and justified high effort brief required")
+    for flag in ["warm", "fresh", "catalog", "security-review"]:
         parser.add_argument("--" + flag, action=Singleton, nargs=0)
     args = argparse.Namespace()
     try:

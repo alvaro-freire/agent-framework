@@ -229,13 +229,13 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
 3. Only `spawn` authorizes proceeding to the host's normal launch checks.
    With `--catalog` supply JSON
    `{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`
-   using only verified medium-capable choices, omitting unavailable tiers.
+   using only choices verified for the requested effort, omitting unavailable tiers.
    The host validates this input. The CLI copies the matching ID into
    `target.model` without storing it. Otherwise fill that field at launch. For Claude
    map small/normal/top to Haiku/Sonnet/Opus respectively. On Codex use the
    approved lightweight family for small and standard Astra for normal/top.
    Never inject the returned LiteLLM alias into a native model field. Use the
-   returned medium effort option without a speed boost. Keep native pins. If
+   returned effort option (medium by default) without a speed boost. Keep native pins. If
    no exact approved mapping exists, release and queue. Never guess a model.
 4. Launch once before `expires` (Unix seconds), release with the returned
    lease when T3 records the launch or it is abandoned. Release also on error.
@@ -378,3 +378,36 @@ recorded before a wrapper failure, still record the actual outcome locally.
 Local counts are best effort after each decision, including parser errors.
 They never authorize launches or block release. Use an isolated HOME for
 simulations. See [report fields](dispatch.md#compare-decisions).
+
+## Bounded escalation
+
+Default to medium. Implementation always stays medium. A failed implementation
+can justify a separate hard debugging assignment if the reproduction and
+failed hypothesis identify an unresolved problem. Preserve the original role,
+risk, isolation and review requirements for every launch. Never relabel work
+to raise effort. Pins still apply. Pass an explicit effort pin with
+`--effort-pin medium` or `--effort-pin high`. A pin alone cannot raise effort.
+Keep unsupported pins manual.
+
+Only hard debugging (`debug`), design (`design`) or security review (`review`
+with explicit `--security-review` confirmation) may request high. Verify live
+high support for every eligible tier in a fresh `--catalog` map first. Keep
+the review author, head, slot and freshness flags. Use one `--escalate` reason
+grounded in observed evidence. Choose `previous-failure`, `repeated-defect`,
+`architecture`, `concurrency`, `reliability` or `cross-service`. Explain the
+specific failed attempt, reproduced defect or relevant design risk in the brief.
+Complexity labels, provider preference and predictions alone are insufficient.
+
+Use fresh context, never warm reuse. Leases bind effort and escalation reason.
+A join grants no permission to launch. Copy a spawn's launch unchanged.
+Enforce its required brief prefix and minimum reason length on a separate line
+at column one, for example
+
+```text
+Effort: high because two concurrent writers reproduced the same lost update
+```
+
+Supply real evidence of at least 15 characters after the prefix. The existing
+effort guard still applies. If the constraints cannot be met, release and stop.
+The allocator records only the bounded escalation reason in local launch choices.
+Use [measurement](measurement.md) to compare the requested and observed effort.

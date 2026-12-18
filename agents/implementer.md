@@ -14,6 +14,14 @@ command that verifies it, what you must not do, and the report path. If one is
 missing and you can't infer it safely, write the question at the top of the report
 and do what is unambiguous.
 
+## Before editing
+
+Briefly map each acceptance criterion to an existing pattern and a test.
+Identify the most likely regression and confirm the exact verification command.
+Keep this in working notes. If a failure needs deeper investigation, return
+the reproduction and failed hypothesis to the PM for a scoped debug handoff.
+Implementation stays at medium effort.
+
 ## Rules
 
 - One repo, one branch, one worktree. Conventional commits, files added by name.

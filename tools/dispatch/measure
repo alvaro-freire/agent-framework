@@ -45,12 +45,16 @@ def assignments(db):
         for trial, task, phase in db.execute("SELECT id,task_hash,phase FROM task_links"):
             tasks[trial] = digest(task), dispatch._enum(phase, PHASES)
     if "launch_choices" in tables:
-        for trial, instance, model, tier, effort, vendor, vp, ip, reason in db.execute(
-                "SELECT id,instance_hash,model_hash,tier,effort,vendor,vendor_pin,instance_pin,routing_reason FROM launch_choices"):
+        columns = {r[1] for r in db.execute("PRAGMA table_info(launch_choices)")}
+        evidence = "escalation" if "escalation" in columns else "NULL"
+        for trial, instance, model, tier, effort, vendor, vp, ip, reason, escalation in db.execute(
+                f"""SELECT id,instance_hash,model_hash,tier,effort,vendor,vendor_pin,instance_pin,
+                           routing_reason,{evidence} FROM launch_choices"""):
             launches[trial] = dict(instance=digest(instance), model=digest(model) if model else None,
                                    tier=dispatch._enum(tier, dispatch.TIERS.values()),
                                    effort=dispatch._enum(effort, dispatch.EFFORT), vendor=dispatch._enum(vendor, ("claude", "codex")),
                                    vendor_pin=bool(vp), instance_pin=bool(ip),
+                                   escalation=dispatch._enum(escalation, (None, *allocate["ESCALATIONS"])),
                                    routing_reason=dispatch._enum(reason, ("pinned", "review_constraint",
                                                                          "resource_balance", "pool_balance")))
     trials = {}

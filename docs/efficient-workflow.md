@@ -7,6 +7,11 @@
   [allocation](allocation.md) before each managed launch. Respect user and host pins.
 - Read the layout, locate symbols and callers, then inspect narrow ranges. Start with
   `git diff --stat`, then relevant hunks. Expand for cross-cutting changes or uncertainty.
+- Before editing, identify acceptance criteria, the nearby implementation pattern,
+  test coverage, the likeliest regression and the exact verification command.
+  Keep this short. When stuck, record the reproduction and failed hypothesis.
+  Use [bounded escalation](allocation.md#bounded-escalation) only for eligible
+  investigation, design or security review. Keep implementation at medium.
 - Query status directly. Where the host permits, select only needed `gh --json` fields
   and filter with `--jq`. Group passing checks and show details for failures.
 - For noisy, non-sensitive checks in Bash or Zsh, preserve failure with
