@@ -58,8 +58,13 @@ or unavailable measurements. Keep an aborted study incomplete.
 
 Submit `study` and `results` keyed by run ID. Each result contains actual
 `inputs` and `action` matching the plan, `artifact` (digest of the sanitized
-first submission), positive integer `tokens` and `elapsed_ms` through fixes,
-and nonnegative integer `fix_rounds`. Include all attempts. Freeze first
+first submission), positive integer `tokens` and `elapsed_ms` from start through fixes to acceptance or terminal failure,
+and nonnegative integer `fix_rounds`. Include all attempts. Supply nonnegative
+integer token components following [T3 conventions](t3-token-report.md).
+Fresh input (`uncached`), `cache_read` and `known_cache_write` sum to total
+input (`context`). Include writes only when separately measured, otherwise
+count them within uncached input and set known writes to zero. Input plus
+`output` must equal `tokens`. Freeze first
 submissions before any corrections. Use a sanitized failure artifact for a
 measured unsuccessful run. Never substitute zero for unknown usage.
 
@@ -71,7 +76,9 @@ checks through a separate trusted test runner. Never grant graders access to
 the directory, run plan, cost records, policy mapping or siblings.
 
 Submit a map keyed by packet ID with `artifact` copied from the packet,
-`tests` and `review` each pass or fail on first submission, and integer
+`tests` and `review` each pass or fail on first submission, a nonnegative integer
+`material_findings` count from independent review, boolean `regression`
+(true if a regression was reproduced against the frozen baseline) and integer
 `quality` from 1 (unusable) through 2 (major gaps), 3 (needs changes),
 4 (acceptable) to 5 (excellent). Include a complete independent verdict for
 every submission. A missing verdict leaves the study incomplete.
@@ -86,10 +93,11 @@ representativeness, identity, test execution or grader independence.
 
 `summary` emits JSON schema `replay-v1`. Until complete it withholds scores
 and sets `ready` false. Invalid data exits nonzero. Totals count one outcome
-per policy per case, including shared runs. First pass requires both checks
-and zero fixes. Each challenger independently needs at least 20 distinct
+per policy per case, including shared runs. First pass requires both checks,
+no reproduced regression and zero fixes. Each challenger independently needs at least 20 distinct
 disagreements with local, all tests and reviews passing, all quality scores
-at least 4, zero paired drops in tests, review, first pass or quality, no
+at least 4, no reproduced regressions, no per-case increase in material
+findings, zero paired drops in tests, review, first pass or quality, no
 increase in total tokens, time or fixes, and a strict saving in tokens or
 time. `eligible_actions` lists only disagreement actions for qualifying
 policies. Overall readiness means at least one challenger passed. Inspect

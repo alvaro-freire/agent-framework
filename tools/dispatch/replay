@@ -14,8 +14,9 @@ import tempfile
 POLICIES = ("local", "jev", "clef")
 INPUTS = ("base", "brief", "hidden_tests", "environment", "budget")
 COSTS = ("tokens", "elapsed_ms", "fix_rounds")
+TOKENS = ("uncached", "cache_read", "known_cache_write", "output")
 THRESHOLDS = dict(min_disagreements=20, min_quality=4, max_regressions=0,
-                  max_cost_growth_pct=0, require_saving=True)
+                  max_extra_findings=0, max_cost_growth_pct=0, require_saving=True)
 
 
 def require(ok):
@@ -132,11 +133,12 @@ def records(study, batch):
     fields(rows, *(job["run"] for job in study["runs"]))
     for job in study["runs"]:
         row = rows[job["run"]]
-        fields(row, "inputs", "action", "artifact", *COSTS)
+        fields(row, "inputs", "action", "artifact", *COSTS, *TOKENS)
         require(row["inputs"] == job["inputs"] and row["action"] == job["action"])
         hex_id(row["artifact"])
-        for key in COSTS:
-            require(type(row[key]) is int and int(key != "fix_rounds") <= row[key] < 2**63)
+        for key in COSTS + TOKENS:
+            require(type(row[key]) is int and 0 <= row[key] < 2**63)
+        require(row["tokens"] and row["elapsed_ms"] and row["tokens"] == sum(row[k] for k in TOKENS))
     return rows
 
 
@@ -151,9 +153,11 @@ def grades(study, rows, batch):
     fields(batch, *expected)
     for key, packet in expected.items():
         row = batch[key]
-        fields(row, "artifact", "tests", "review", "quality")
+        fields(row, "artifact", "tests", "review", "quality", "material_findings", "regression")
         require(row["artifact"] == packet["artifact"])
         require(row["tests"] in ("pass", "fail") and row["review"] in ("pass", "fail"))
+        require(type(row["regression"]) is bool)
+        require(type(row["material_findings"]) is int and 0 <= row["material_findings"] < 2**63)
         require(type(row["quality"]) is int and 1 <= row["quality"] <= 5)
     return batch
 
@@ -183,20 +187,25 @@ def summary(root):
     for job in study["runs"]:
         grade = scores[job["packet"]]
         result = rows[job["run"]]
-        passed = grade["tests"] == grade["review"] == "pass"
+        passed = grade["tests"] == grade["review"] == "pass" and not grade["regression"]
         metrics = dict(tests=int(grade["tests"] == "pass"), review=int(grade["review"] == "pass"),
                        quality=grade["quality"], first_pass=int(passed and not result["fix_rounds"]),
-                       **{k: result[k] for k in COSTS})
+                       material_findings=grade["material_findings"], regression=int(grade["regression"]),
+                       context=result["tokens"] - result["output"],
+                       **{k: result[k] for k in COSTS + TOKENS})
         for policy in job["policies"]:
             pairs[job["inputs"]["brief"]][policy] = metrics
     totals = {p: {k: sum(pair[p][k] for pair in pairs.values()) for k in metrics}
               for p in POLICIES}
     for policy, comparison in challengers.items():
         n = comparison["disagreements"]
-        regressions = sum(any(pair[policy][k] < pair["local"][k]
-                              for k in ("tests", "review", "quality", "first_pass"))
-                          for pair in pairs.values())
-        clean = all(pair[policy]["quality"] >= THRESHOLDS["min_quality"]
+        regressions = sum(
+            pair[policy]["material_findings"] > pair["local"]["material_findings"]
+            or pair[policy]["regression"] > pair["local"]["regression"]
+            or any(pair[policy][k] < pair["local"][k] for k in ("tests", "review", "quality", "first_pass"))
+            for pair in pairs.values()
+        )
+        clean = all(not pair[policy]["regression"] and pair[policy]["quality"] >= THRESHOLDS["min_quality"]
                     and pair[policy]["tests"] and pair[policy]["review"] for pair in pairs.values())
         ready = (n >= THRESHOLDS["min_disagreements"] and clean and not regressions
                  and all(totals[policy][k] <= totals["local"][k] for k in COSTS)

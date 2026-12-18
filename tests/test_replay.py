@@ -49,6 +49,8 @@ class Replay(unittest.TestCase):
             self.assertEqual(set(job), {"inputs", "action", "run"})
             key = job.pop("run")
             rows[key] = dict(job, artifact=sha(key), tokens=10 if job["action"]["tier"] == "small" else 20,
+                             uncached=3, cache_read=4, known_cache_write=1,
+                             output=2 if job["action"]["tier"] == "small" else 12,
                              elapsed_ms=2, fix_rounds=0)
         return dict(study=receipt["study"], results=rows)
 
@@ -58,7 +60,8 @@ class Replay(unittest.TestCase):
         for key, row in packets.items():
             self.assertNotIn(key, data["results"])
             self.assertEqual(set(row), {"brief", "base", "artifact"})
-        return {k: dict(artifact=v["artifact"], tests="pass", review="pass", quality=5)
+        return {k: dict(artifact=v["artifact"], tests="pass", review="pass", quality=5,
+                        regression=False, material_findings=0)
                 for k, v in packets.items()}
 
     def test_blind_complete_unique(self):
@@ -80,6 +83,10 @@ class Replay(unittest.TestCase):
         self.assertEqual(report["challengers"]["clef"]["disagreements"], 19)
         self.assertAlmostEqual(report["challengers"]["jev"]["zero_event_upper_95"], .1391, places=4)
         self.assertEqual(report["totals"]["jev"]["tokens"], 200)
+        self.assertEqual(report["totals"]["jev"]["context"], 160)
+        self.assertEqual(report["totals"]["jev"]["cache_read"], 80)
+        self.assertEqual(report["totals"]["jev"]["known_cache_write"], 20)
+        self.assertEqual(report["totals"]["jev"]["output"], 40)
         (self.root / "study").chmod(0o644)
         self.cli("summary", fail=True)
 
@@ -93,6 +100,22 @@ class Replay(unittest.TestCase):
         self.assertFalse(report["ready"])
         self.assertEqual(report["challengers"]["jev"]["regressions"], 1)
 
+    def test_findings_and_regression_independently_block(self):
+        data = manifest(20)
+        for case in data["cases"]:
+            case["clef"] = dict(tier="small", effort="low")
+        batch = self.plan(data)
+        grades = self.score(batch)
+        for policy, field, value in (("jev", "material_findings", 1), ("clef", "regression", True)):
+            bad = next(r["artifact"] for r in batch["results"].values()
+                       if r["action"] == data["cases"][0][policy])
+            next(g for g in grades.values() if g["artifact"] == bad)[field] = value
+        self.cli("grade", grades)
+        report = self.cli("summary")
+        self.assertEqual(report["eligible_actions"], {})
+        self.assertEqual(report["totals"]["jev"]["material_findings"], 1)
+        self.assertEqual(report["totals"]["clef"]["regression"], 1)
+
     def test_reject_mismatch(self):
         self.cli("freeze", '{"secret":1,"secret":2}', fail=True)
         data = manifest(2)
@@ -100,13 +123,15 @@ class Replay(unittest.TestCase):
         self.cli("freeze", data, fail=True)
         batch = self.plan(manifest(1))
         row = next(iter(batch["results"].values()))
-        for key, bad in (("tokens", True), ("elapsed_ms", 0), ("action", {}), ("inputs", {})):
+        for key, bad in (("tokens", True), ("cache_read", 6), ("output", -1), ("elapsed_ms", 0), ("action", {}), ("inputs", {})):
             old = row[key]
             row[key] = bad
             self.cli("record", batch, fail=True)
             row[key] = old
         grades = self.score(batch)
         grade = next(iter(grades.values()))
+        self.cli("grade", {**grades, next(iter(grades)): dict(grade, regression=1)}, fail=True)
+        self.cli("grade", {**grades, next(iter(grades)): dict(grade, material_findings=True)}, fail=True)
         grade["artifact"] = sha("other")
         self.cli("grade", grades, fail=True)
         self.assertFalse(self.cli("summary")["complete"])
