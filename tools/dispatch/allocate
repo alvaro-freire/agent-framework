@@ -218,8 +218,29 @@ def throttle_model(db, args):
     return dict(action="recorded", retry_after_s=60)
 
 
+def pilot_choice(key):
+    try:
+        from pilot import select
+        choice = select(Path.home() / ".claude/dispatch/pilot", key)
+        if (not isinstance(choice, dict) or set(choice) != {"tier", "effort", "study"}
+                or choice["tier"] not in ("normal", "small")
+                or choice["effort"] not in ("medium", "low")
+                or not re.fullmatch("[0-9a-f]{64}", choice["study"])):
+            raise ValueError
+        return choice
+    except (ImportError, ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+        raise InvalidInput("pilot-unavailable") from None
+
+
 def allocate(db, args):
     db.execute("BEGIN IMMEDIATE")
+    assignment = None
+    if args.pilot:
+        if (args.role != "implement" or args.risk != "small" or not args.catalog or
+                any(value is not None for key, value in vars(args).items()
+                    if key not in ("role", "risk", "catalog", "key", "pilot"))):
+            return manual("pilot-ineligible")
+        assignment = pilot_choice(args.key)
     effort = "high" if args.escalate else "medium"
     if args.effort_pin and (args.effort_pin != effort or args.role not in TIERS):
         return PIN_CONFLICT
@@ -282,6 +303,8 @@ def allocate(db, args):
 
     catalog = args.catalog
     tier = TIERS[args.role]
+    if assignment:
+        tier, effort = assignment["tier"], assignment["effort"]
     pool, pm_advisory, resources = load_pool()
     if catalog and catalog.keys() - pool.keys():
         raise InvalidInput("unknown-catalog-instance")
@@ -296,7 +319,16 @@ def allocate(db, args):
     work = dispatch._id(json.dumps([args.key, args.role, (args.head or "").lower(), args.slot]))
     # Keep existing medium leases compatible. High leases never match them.
     scope = json.dumps([args.risk, args.work_mode, args.author] +
-                       ([effort, args.escalate] if args.escalate else []))
+                       ([effort, args.escalate] if args.escalate else []) +
+                       (["pilot", assignment["study"], tier, effort] if assignment else []))
+    previous = None
+    if assignment:
+        db.execute("""CREATE TABLE IF NOT EXISTS pilot_routes(
+            study TEXT, work TEXT, instance TEXT, scope TEXT, PRIMARY KEY(study,work))""")
+        previous = db.execute("SELECT instance,scope FROM pilot_routes WHERE study=? AND work=?",
+                              (assignment["study"], work)).fetchone()
+        if previous and previous[1] != scope:
+            return manual("pilot-changed")
     existing = db.execute("SELECT instance,model_hash,scope FROM leases WHERE work=?", (work,)).fetchone()
     pending = list(db.execute("SELECT instance,vendor FROM leases"))
     reserved = Counter(instance for instance, _ in pending)
@@ -312,9 +344,13 @@ def allocate(db, args):
                 or (args.available and name not in args.available)):
             continue
         model = (catalog or {}).get(name, {}).get(tier)
+        if assignment and "normal" not in catalog.get(name, {}):
+            continue
         if catalog is not None and model is None:
             continue
         key = dispatch._id(name)
+        if previous and previous[0] != key:
+            continue
         if existing:
             if existing == (key, dispatch._id(model) if model else None, scope):
                 return {"action": "join"}
@@ -336,8 +372,9 @@ def allocate(db, args):
             # Unknown model cannot establish eligibility while a pair is blocked.
             fingerprint = dispatch._id(model) if model else None
             until = db.execute("""SELECT MAX(expires) FROM model_limits
-                                  WHERE instance=? AND (? IS NULL OR model=?)""",
-                               (key, fingerprint, fingerprint)).fetchone()[0]
+                                  WHERE instance=? AND (? IS NULL OR model IN (?,?))""",
+                               (key, fingerprint, fingerprint,
+                                dispatch._id(catalog[name]["normal"]) if assignment else None)).fetchone()[0]
             if until is not None:
                 retries.append(until - now)
                 continue
@@ -387,7 +424,7 @@ def allocate(db, args):
         name = min(best.values())[-1]
     else:
         name = min(options)[-1]
-    args.routing_reason = ("pinned" if args.instance or args.vendor else
+    args.routing_reason = ("pilot" if assignment else "pinned" if args.instance or args.vendor else
                            "review_constraint" if review else
                            "resource_balance" if resources and args.role == "implement" and claude >= 5
                            else "pool_balance")
@@ -399,6 +436,12 @@ def allocate(db, args):
         refusal = resource_gate.admit(db, args.role, dispatch._id(token), expires, now)
         if refusal is not None:
             return refusal
+    if assignment and pilot_choice(args.key) != assignment:
+        # Roll back admission as well as the lease if consent or assignment changed.
+        raise InvalidInput("pilot-changed")
+    if assignment and not previous:
+        db.execute("INSERT INTO pilot_routes VALUES(?,?,?,?)",
+                   (assignment["study"], work, dispatch._id(name), scope))
     db.execute("INSERT INTO leases(work,token,instance,vendor,expires,model_hash,scope) VALUES(?,?,?,?,?,?,?)",
                (work, dispatch._id(token), dispatch._id(name), kind, expires, fingerprint, scope))
     option = "effort" if kind == "claude" else "reasoningEffort"
@@ -406,7 +449,7 @@ def allocate(db, args):
     if catalog is not None:
         target["model"] = catalog[name][tier]
     result = dict(action="spawn", lease=token, request_id=secrets.token_hex(16), expires=expires, vendor=kind,
-                  tier=tier, alias=dispatch.ROLES[args.role], target=target)
+                  tier=tier, alias="fast" if tier == "small" else dispatch.ROLES[args.role], target=target)
     if catalog:
         # T3 role and isolation are launch settings, not a permission boundary.
         mode = args.work_mode
@@ -417,7 +460,9 @@ def allocate(db, args):
                                      required_reviews=2 if args.risk == "risky" else 1,
                                      read_only=mode == "read-only" or review,
                                      coordination_only=mode == "coordination",
-                                     fresh_context=bool(mode or review or args.escalate))
+                                     fresh_context=bool(mode or review or args.escalate or assignment))
+        if assignment:
+            result["constraints"]["pilot_study"] = assignment["study"]
         if args.escalate:
             result["constraints"].update(escalation=args.escalate,
                                          required_brief_prefix="Effort: high because ",
@@ -451,14 +496,17 @@ def observe(args, result):
                 db.execute("""CREATE TABLE IF NOT EXISTS launch_choices(
                     id TEXT PRIMARY KEY, instance_hash TEXT, model_hash TEXT,
                     tier TEXT, effort TEXT, vendor TEXT, vendor_pin INTEGER,
-                    instance_pin INTEGER, routing_reason TEXT, escalation TEXT)""")
+                    instance_pin INTEGER, routing_reason TEXT, escalation TEXT, study TEXT)""")
                 if "escalation" not in {r[1] for r in db.execute("PRAGMA table_info(launch_choices)")}:
                     db.execute("ALTER TABLE launch_choices ADD COLUMN escalation TEXT")
-                db.execute("INSERT INTO launch_choices VALUES(?,?,?,?,?,?,?,?,?,?)",
+                if "study" not in {r[1] for r in db.execute("PRAGMA table_info(launch_choices)")}:
+                    db.execute("ALTER TABLE launch_choices ADD COLUMN study TEXT")
+                db.execute("INSERT INTO launch_choices VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                            (dispatch._id(request_id), dispatch._id(target["providerInstanceId"]),
                             dispatch._id(target["model"]) if "model" in target else None,
                             result["tier"], next(iter(target["options"].values())),
-                            result["vendor"], bool(args.vendor), bool(args.instance), args.routing_reason, args.escalate))
+                            result["vendor"], bool(args.vendor), bool(args.instance), args.routing_reason, args.escalate,
+                            result.get("constraints", {}).get("pilot_study")))
 
 
 if __name__ == "__main__":
@@ -486,7 +534,7 @@ allocate release LEASE""")
     parser.add_argument("--effort-pin", action=Singleton, choices=("medium", "high"))
     parser.add_argument("--escalate", action=Singleton, choices=ESCALATIONS,
                         help="verified high-capable catalog and justified high effort brief required")
-    for flag in ["warm", "fresh", "catalog", "security-review"]:
+    for flag in ["warm", "fresh", "catalog", "security-review", "pilot"]:
         parser.add_argument("--" + flag, action=Singleton, nargs=0)
     args = argparse.Namespace()
     try:
@@ -516,6 +564,17 @@ allocate release LEASE""")
         if sys.argv[1:2] != ["resources"]:
             observe(args, result)
     except (OSError, sqlite3.Error, ValueError):
+        if result.get("constraints", {}).get("pilot_study"):
+            # Never grant a pilot without a recorded request.
+            try:
+                with closing(open_store()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    key = dispatch._id(result["lease"])
+                    resource_gate.release(db, key, int(time.time()))
+                    db.execute("DELETE FROM leases WHERE token=?", (key,))
+            except (OSError, sqlite3.Error, ValueError):
+                pass  # The bounded lease still expires if storage is unavailable.
+            result = manual("pilot-evidence-unavailable")
         result.pop("request_id", None)  # No unbound samples after a failed candidate insert.
         print("allocate: local counts unavailable", file=sys.stderr)
     print(json.dumps(result))

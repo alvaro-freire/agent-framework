@@ -47,16 +47,19 @@ def assignments(db):
     if "launch_choices" in tables:
         columns = {r[1] for r in db.execute("PRAGMA table_info(launch_choices)")}
         evidence = "escalation" if "escalation" in columns else "NULL"
-        for trial, instance, model, tier, effort, vendor, vp, ip, reason, escalation in db.execute(
+        study_field = "study" if "study" in columns else "NULL"
+        for trial, instance, model, tier, effort, vendor, vp, ip, reason, escalation, study in db.execute(
                 f"""SELECT id,instance_hash,model_hash,tier,effort,vendor,vendor_pin,instance_pin,
-                           routing_reason,{evidence} FROM launch_choices"""):
+                           routing_reason,{evidence},{study_field} FROM launch_choices"""):
+            if study is not None and not re.fullmatch("[a-f0-9]{64}", study):
+                raise ValueError
             launches[trial] = dict(instance=digest(instance), model=digest(model) if model else None,
                                    tier=dispatch._enum(tier, dispatch.TIERS.values()),
                                    effort=dispatch._enum(effort, dispatch.EFFORT), vendor=dispatch._enum(vendor, ("claude", "codex")),
-                                   vendor_pin=bool(vp), instance_pin=bool(ip),
+                                   vendor_pin=bool(vp), instance_pin=bool(ip), study=study,
                                    escalation=dispatch._enum(escalation, (None, *allocate["ESCALATIONS"])),
                                    routing_reason=dispatch._enum(reason, ("pinned", "review_constraint",
-                                                                         "resource_balance", "pool_balance")))
+                                                                         "resource_balance", "pool_balance", "pilot")))
     trials = {}
     for trial, state, result, synthetic in db.execute("SELECT id,state,result,synthetic FROM trials"):
         if synthetic != 0:

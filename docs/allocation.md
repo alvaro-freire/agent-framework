@@ -411,3 +411,28 @@ Supply real evidence of at least 15 characters after the prefix. The existing
 effort guard still applies. If the constraints cannot be met, release and stop.
 The allocator records only the bounded escalation reason in local launch choices.
 Use [measurement](measurement.md) to compare the requested and observed effort.
+
+## Explicit pilot allocation
+
+Only after a separately authorized pilot has enrolled a task, use
+`allocate implement KEY --risk small --pilot --catalog` with that exact
+opaque key and the verified tier map on stdin. The pilot requires fresh
+unpinned work in isolation. No warm reuse, availability filter, escalation,
+effort pin, vendor pin, instance pin or role-specific overrides are accepted.
+Keep other work on the ordinary path. The default remains normal at medium.
+
+Verify the baseline normal tier at medium and the assigned tier and effort
+on each candidate instance. Omit unsupported choices. The fixed local
+pilot directory under ~/.claude/dispatch supplies a frozen assignment
+restricted to small or normal at low or medium. The allocator checks it
+again before granting a lease. Existing provider, model cooldown, capacity,
+risk, isolation and review rules hold for the assignment and its baseline.
+A missing assignment or changed study never authorizes a fallback launch.
+
+Lease scope binds study, tier and effort. Reconcile and release as usual.
+For enrolled retries retain the original key and pilot flag. Instead of the
+ordinary explicit retry pin, the allocator binds the original instance hash
+in the local store for that study and work key even after release. Stop if
+that record is lost. Never switch instances or drop the pilot flag to force
+a launch. Record the actual attempt and outcome separately. Local launch
+choices retain the study digest for [measurement](measurement.md).
