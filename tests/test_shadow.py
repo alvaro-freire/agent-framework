@@ -1,4 +1,6 @@
 """Offline typed decision experiments. Mock both spend and HTTPS."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -21,7 +24,7 @@ class Shadow(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict(os.environ, HOME=tmp.name, SHADOW_LIVE="1", SHADOW_TYPED_RATES="0", SHADOW_JEV_MODEL="private",
+        env = patch.dict(os.environ, HOME=tmp.name, SHADOW_LIVE="1", SHADOW_BORROW="0", SHADOW_TYPED_RATES="0", SHADOW_JEV_MODEL="private",
                          TYPESAFE_API_KEY="secret", CLOUDFLARE_API_TOKEN="secret",
                          CLOUDFLARE_ACCOUNT_ID="a"*32, SHADOW_CF_MODEL="@cf/cloudflare/private")
         env.start()
@@ -212,6 +215,61 @@ class Shadow(unittest.TestCase):
         self.assertEqual(self.call("report")["budget"]["shared"]["remaining_microusd"], 3000000)
         self.response.read.return_value = json.dumps(self.body).encode()
         self.call("predict", source="jev")
+
+    def test_borrowing_requires_typed_rates_and_respects_legacy_usage(self):
+        os.environ["SHADOW_BORROW"] = "1"
+        with self.db:
+            self.db.executemany("INSERT INTO suggestions VALUES(?,'jev',NULL,9999999999)",
+                                [(i,) for i in range(225)])
+        legacy = self.call("report")
+        self.assertFalse(legacy["budget_policy"]["borrowing"])
+        self.assertEqual(legacy["budget"]["jev"]["limit_microusd"], 3000000)
+        os.environ["SHADOW_TYPED_RATES"] = "1"
+        self.assertEqual(self.call("report")["budget_policy"], dict(
+            borrowing=True, protected_per_source_microusd=750000,
+            above_half_microusd=dict(jev=750000, clef=0),
+            spendable_microusd=dict(jev=0, clef=750000)))
+        with self.assertRaises(ValueError):
+            self.call("predict", source="jev")
+        self.check.assert_not_called()
+        self.web.assert_not_called()
+        self.response.read.return_value = json.dumps(dict(success=True, result=self.body)).encode()
+        self.call("predict", source="clef")
+        self.assertEqual(self.check.call_args.args[0][3:5], ["0.000156", "--record"])
+        os.environ["SHADOW_BORROW"] = "0"
+        report = self.call("report")
+        self.assertFalse(report["budget_policy"]["borrowing"])
+        self.assertEqual(report["budget"]["jev"]["limit_microusd"], 1500000)
+        self.assertEqual(report["budget_policy"]["spendable_microusd"], dict(jev=0, clef=749844))
+
+    def test_concurrent_borrowers_serialize_last_reservation(self):
+        os.environ.update(SHADOW_TYPED_RATES="1", SHADOW_BORROW="1")
+        self.response.read.return_value = json.dumps(self.body).encode()
+        self.call("request", "other", **SAMPLE)
+        path = Path.home() / "claims.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            self.db.backup(db)
+            with db:
+                db.execute("INSERT INTO suggestions VALUES('old','jev',NULL,9999999999)")
+                db.execute("INSERT INTO reservation_costs VALUES('old','jev',?)", (2250000 - 173,))
+            start = Barrier(2)
+
+            def claim(key):
+                with closing(sqlite3.connect(path)) as peer:
+                    start.wait(timeout=5)
+                    try:
+                        shadow["process"](peer, "predict", dict(request_id=key, source="jev"))
+                    except ValueError:
+                        return False
+                    return True
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertCountEqual(pool.map(claim, ("sensitive", "other")), [True, False])
+            report = shadow["process"](db, "report", {})
+            self.assertEqual(report["budget"]["jev"]["used_microusd"], 2250000)
+            self.assertEqual(report["failures"], [dict(reason="weekly-cap", source="jev", count=1)])
+            self.check.assert_called_once()
+            self.web.assert_called_once()
 
     def test_typed_denial_consumes_reservation(self):
         os.environ["SHADOW_TYPED_RATES"] = "1"
