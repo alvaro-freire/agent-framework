@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Local PM checkpoint and PR wake outbox. See docs/pm-state.md."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import sys
+import uuid
+
+FIELDS = {"objective", "ownership", "decisions", "evidence", "next"}
+LIMIT = 120000
+
+
+def require(condition):
+    if not condition:
+        raise ValueError
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, fields in {
+        "save": "key director pm", "show": "key",
+        "watch": "key pm url head", "pending": "director",
+        "armed": "key director id", "event": "key director id live_head",
+        "ack": "key pm id", "context": "key pm active_tokens",
+        "rotate": "key director pm new_pm",
+    }.items():
+        sub = commands.add_parser(name)
+        for field in fields.split():
+            sub.add_argument(field)
+        if name == "save":
+            sub.add_argument("--active-tokens")
+        if name == "context":
+            sub.add_argument("--defer")
+    args = parser.parse_args()
+    for field, value in vars(args).items():
+        if field == "active_tokens":
+            require(value is None or re.fullmatch("[0-9]{1,10}", value))
+        elif field == "id":
+            require(re.fullmatch("[0-9a-f]{32}", value))
+        elif field in ("head", "live_head"):
+            require(re.fullmatch("[0-9a-f]{40}", value))
+        elif field == "url":
+            require(re.fullmatch(r"https://github\.com/[\w-]+/[\w.-]+/pull/[1-9][0-9]*", value, re.ASCII))
+        elif field == "defer":
+            require(value is None or (value.strip() and len(value) <= 256))
+        else:
+            require(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:%-]{0,255}", value))
+    if args.command == "save":
+        raw = sys.stdin.read(16385)
+        require(len(raw) <= 16384)
+        data = json.loads(raw)
+        require(isinstance(data, dict) and data.keys() == FIELDS)
+        require(all(isinstance(v, str) and v.strip() and len(v) <= 3000 for v in data.values()))
+        args.checkpoint = data
+    return args
+
+
+def route(task, item):
+    return dict(item, key=task["key"], pm=task["pm"])
+
+
+def invalidate(task):
+    task["checkpoint"]["evidence"] = "Invalidated by head change. Recheck all evidence and reviews."
+
+
+def recommendation(active):
+    return {"active_tokens": active, "action": "continue" if active < LIMIT else "rotate"}
+
+
+def update(task, args):
+    command = args.command
+    if hasattr(args, "director"):
+        require(task["director"] == args.director)
+    if hasattr(args, "pm"):
+        require(task["pm"] == args.pm)
+    if command == "save":
+        task["checkpoint"] = args.checkpoint
+        if args.active_tokens is None:
+            return {"saved": True, **task.get("context", {})}
+        task["context"] = recommendation(int(args.active_tokens))
+        return {"saved": True, **task["context"]}
+    if command == "show":
+        return task
+    if command == "context":
+        task["context"] = recommendation(int(args.active_tokens))
+        if task["context"]["action"] == "rotate" and args.defer and "defer" not in task:
+            task["defer"] = args.defer
+            task["context"]["action"] = "defer"
+        return task["context"]
+    if command == "rotate":
+        require(args.new_pm not in [args.pm, args.director, *task["retired"]])
+        task["retired"].append(args.pm)
+        task["pm"] = args.new_pm
+        task.pop("defer", None)
+        task.pop("context", None)
+        return task
+
+    watches = task["watches"]
+    if command == "watch":
+        previous = watches.get(args.url)
+        if previous:
+            if previous["head"] == args.head and previous["action"] != "done":
+                return route(task, previous)
+            if previous["head"] != args.head:
+                invalidate(task)
+        item = {"id": uuid.uuid4().hex, "url": args.url, "head": args.head, "action": "watch"}
+        watches[args.url] = item
+        return route(task, item)
+
+    item = next((w for w in watches.values() if w["id"] == args.id
+                 or (command == "event" and w.get("watch_id") == args.id)), None)
+    if not item or item["action"] == "done":
+        return {"action": "ignore"}
+    if command == "armed":
+        require(item["action"] in ("watch", "waiting"))
+        item["action"] = "waiting"
+    elif command == "ack":
+        require(item["action"] == "deliver")
+        item["action"] = "done"
+    elif command == "event":
+        if item["action"] == "deliver":
+            if args.live_head == item["live_head"]:
+                return {"action": "ignore"}
+            item.setdefault("watch_id", item["id"])
+            item["id"] = uuid.uuid4().hex
+        stale = item["head"] != args.live_head or item.get("stale", False)
+        if stale:
+            invalidate(task)
+        item.update(action="deliver", live_head=args.live_head,
+                    stale=stale)
+    return route(task, item)
+
+
+def run(args):
+    os.umask(0o077)
+    root = Path.home() / ".claude" / "pm-state"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    require(not root.is_symlink() and root.stat().st_uid == os.getuid()
+            and not root.stat().st_mode & 0o077)
+    path = root / "state.sqlite3"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600)
+    finally:
+        os.close(fd)
+    with sqlite3.connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS tasks (key TEXT PRIMARY KEY, director TEXT, data TEXT)")
+        if args.command == "pending":
+            rows = db.execute("SELECT data FROM tasks WHERE director=?", (args.director,))
+            return [route(task, item) for (raw,) in rows for task in [json.loads(raw)]
+                    for item in task["watches"].values() if item["action"] in ("watch", "deliver")]
+        row = db.execute("SELECT data FROM tasks WHERE key=?", (args.key,)).fetchone()
+        if row:
+            task = json.loads(row[0])
+        else:
+            require(args.command == "save" and args.director != args.pm)
+            task = dict(key=args.key, director=args.director, pm=args.pm, retired=[], watches={})
+        result = update(task, args)
+        if args.command != "show":
+            db.execute("INSERT OR REPLACE INTO tasks VALUES (?, ?, ?)",
+                       (args.key, task["director"], json.dumps(task)))
+        return result
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(run(arguments())))
+    except (ValueError, OSError, sqlite3.Error, KeyError, TypeError):
+        sys.exit("Invalid input, stale owner, invalid transition or unavailable private PM state.")

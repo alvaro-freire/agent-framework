@@ -15,7 +15,7 @@ cross-repository coordination. Once in director mode the PM-only rule applies.
 | Role | Lifetime | Model tier | Does |
 |---|---|---|---|
 | Director | one day | top | Reads PM status lines and the inbox. Owns the person's inbox. Its only children are PMs (via `delegate_task`); it never starts workers, merges, runs gh writes, git commit/push, kubectl or curl, and never reads diffs or writes code. |
-| PM (one per workstream) | until its workstream is done; compacts itself when needed | top | Brief starts "Act as the PM". Decomposes the work, writes briefs, dispatches workers (scouts for independent discovery, one implementer for clear work, investigator for ambiguity, `review-panel` reviewers), synthesises reviews, merges when the tiers allow, runs CI and cleanup. |
+| PM (one per workstream) | until its workstream is done; rotates at 120000 active context tokens | top | Brief starts "Act as the PM". Decomposes the work, writes briefs, dispatches workers (scouts for independent discovery, one implementer for clear work, investigator for ambiguity, `review-panel` reviewers), synthesises reviews, merges when the tiers allow, runs CI and cleanup. |
 | Worker | one unit of work | chosen by the PM per unit: top for ill-defined work, normal for well-defined work, small for search | One issue, one branch, one worktree, one report file. |
 | Reviewer | one PR at one head SHA | see `review-panel` | Returns the JSON verdict. Read-only. |
 
@@ -95,15 +95,17 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 - Workers: one `t3_background_wait` on all in-flight ids, or report files. A
   notification that changes nothing gets no reply.
 - PRs waiting on a person's merge: a `MERGE-ASK` line (see Escalation); `merge-watch` wakes
-  you. Checks and reviews: T3 `watch_pull_request` in a top-level thread; elsewhere a
+  you. Checks and reviews: in T3 only the top-level director calls `watch_pull_request`. Children return the PR and full SHA without polling. Elsewhere use a
   background `gh` loop that exits on a change.
 
 ## Handoff rules
 
 - Director: restart daily (end of day), not for token count.
-- PM: write the handoff block (≤15 lines: date, facts with SHA
-  or link, next steps, open threads) at the `limits` note, then keep working;
-  auto-compaction handles the context and the PM re-reads the block after it.
+- Follow [PM state](pm-state.md) to save checkpoints before waiting or
+  handing off. At 120000 active context tokens arrange a fresh PM via
+  allocation. A documented atomic step can defer once. On compaction reread
+  the saved checkpoint. Carry active keys and original director queue IDs
+  across sessions, recover pending events and reconcile waiting watches.
 - Handoffs stay short: keep the newest block on top; move old blocks to an archive.
 - `/clear` between unrelated asks in any thread a person types in.
 
