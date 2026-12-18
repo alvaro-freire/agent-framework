@@ -32,3 +32,28 @@ On queue use one capacity or completion wake, or one bounded host wake if
 supported. Retry preflight once on wake, otherwise hand off. Never poll or
 run sleep loops for allocation. This supersedes older local instructions
 allowing a direct launch after waiting. Time alone never authorizes launch.
+
+Use `~/.claude/agent-framework/tools/compact-log --save` after a literal
+noisy non-sensitive check with pipefail. Use `--checks` for JSON name,state
+summaries per `~/.claude/agent-framework/docs/efficient-workflow.md`.
+PMs use `~/.claude/agent-framework/tools/pm-state` per
+`~/.claude/agent-framework/docs/pm-state.md` to save checkpoints and queue
+PR watches by URL and full SHA. In T3 only the top-level director calls
+`watch_pull_request`. Children hand off and exit without polling. Recover
+pending work by original director ID and route wakes by current PM and head.
+At 120000 active context tokens checkpoint for fresh PM rotation through
+normal allocation. Defer only for one recorded atomic step. State grants
+no authority.
+
+For scoped risky work keep `--risk risky` and use `--work-mode coordination`
+for PMs, `isolated` for implementers or `read-only` for debug, design and
+extract. Use a fresh context and verified catalog. Copy a spawn's `launch`
+unchanged, add `task` and enforce `constraints`. Release and stop if unable.
+Reuse explicit approval only for the matching action and scope. Approval
+cannot replace spawn and spawn grants no permissions. Keep both risky reviews.
+
+On every host use the standalone `~/.claude/agent-framework/tools/dispatch/sample`
+commands in `docs/sampling.md` for managed requests. After confirmed handoff
+and release run `handoff` once for opted-in non-sensitive work. Use `skip`
+for exclusions and `outcome` for actual results. On recovery run `reconcile`
+and check pending evidence. Never handwrite sample JSON or retry paid attempts.

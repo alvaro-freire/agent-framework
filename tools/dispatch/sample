@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Sample a confirmed managed handoff or record its local disposition."""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dispatch
+
+
+class Problem(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, "Invalid sampling arguments. Check --help for allowed values.\n")
+
+
+def arguments():
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    handoff, skip, outcome, reconcile = [
+        commands.add_parser(name, allow_abbrev=False)
+        for name in ("handoff", "skip", "outcome", "reconcile")]
+    for command in (handoff, skip, outcome):
+        command.add_argument("request_id")
+        command.add_argument("--pm-only", action="store_true", help="require a stored PM candidate")
+    handoff.add_argument("--released", action="store_true", required=True)
+    handoff.add_argument("--non-sensitive", action="store_true", required=True)
+    handoff.add_argument("--scope", required=True, choices=["single", "multi", "cross_repo"])
+    handoff.add_argument("--complexity", required=True,
+                         choices=["routine", "moderate", "novel", "simple", "complex"])
+    handoff.add_argument("--parent-tier", required=True, choices=["small", "normal", "top"])
+    handoff.add_argument("--parent-effort", required=True, choices=["low", "medium", "high"])
+    handoff.add_argument("--child-thread-id")
+    skip.add_argument("reason", choices=["sensitive", "abandoned", "unavailable"])
+    outcome.add_argument("result", choices=["first_pass", "rework", "failed"])
+    outcome.add_argument("--tokens", type=int)
+    reconcile.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    if args.command != "reconcile" and not re.fullmatch("[0-9a-f]{32}", args.request_id):
+        raise Problem("Use the original 32-character lowercase hex spawn request ID.")
+    if args.command == "handoff" and args.child_thread_id is not None and not re.fullmatch(
+            r"(?=.{1,512}$)[A-Za-z0-9](?:[A-Za-z0-9_.:-]|%[0-9a-fA-F]{2})*", args.child_thread_id):
+        raise Problem("Supply only an opaque child thread ID.")
+    if args.command == "outcome" and args.tokens is not None and not 0 <= args.tokens < 2**63:
+        raise Problem("Use a nonnegative token count or omit --tokens.")
+    return args
+
+
+def invoke(argv, payload):
+    try:
+        return subprocess.run(argv, input=json.dumps(payload).encode() + b"\n",
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=60, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def local(mode, **payload):
+    if not invoke([sys.executable, "-I", "-B", Path(__file__).resolve().with_name("shadow"), mode], payload):
+        raise Problem("Local shadow write failed. Check the candidate, prior disposition and database.")
+    return {"recorded": True}
+
+
+def has_trials(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trials'").fetchone()
+
+
+def sampled(db, key):
+    return has_trials(db) and db.execute("SELECT 1 FROM trials WHERE id=?", (key,)).fetchone()
+
+
+def record(db, args):
+    key = dispatch._id(args.request_id)
+    if args.command == "handoff":
+        db.execute("BEGIN IMMEDIATE")
+    row = db.execute("SELECT role,risk,skip FROM candidates WHERE id=?", (key,)).fetchone()
+    if not row:
+        raise Problem("Unknown spawn. Check the original request ID on the allocation host.")
+    if args.pm_only and row[0] != "pm":
+        raise Problem("Director sampling requires a PM spawn request ID.")
+    if args.command == "skip":
+        return local("skip", request_id=args.request_id, reason=args.reason)
+    if args.command == "outcome":
+        return local("outcome", request_id=args.request_id, result=args.result, tokens=args.tokens)
+    role, risk, skipped = row
+    if skipped or sampled(db, key):
+        raise Problem("Already skipped or sampled. Record any missing outcome locally.")
+    payload = dict(request_id=args.request_id, role=dispatch._enum(role, dispatch.TIERS),
+                   risk=dispatch._enum(risk, ("small", "risky")), scope=args.scope,
+                   complexity={"simple": "routine", "complex": "novel"}.get(args.complexity, args.complexity),
+                   parent=dict(tier=args.parent_tier, effort=args.parent_effort))
+    if args.child_thread_id:
+        payload["child_thread_id"] = args.child_thread_id
+    wrapper = dispatch.private_path("clef-shadow")
+    # Persist before side effects, including crashes before shadow records a trial.
+    db.execute("CREATE TABLE IF NOT EXISTS sample_attempts(id TEXT PRIMARY KEY)")
+    if not db.execute("INSERT OR IGNORE INTO sample_attempts VALUES(?)", (key,)).rowcount:
+        raise Problem("Already attempted. Check local coverage and skip unavailable if unsampled.")
+    db.commit()
+    ok = (wrapper.is_file() and os.access(wrapper, os.X_OK)
+          and wrapper.stat().st_uid == os.getuid() and not wrapper.stat().st_mode & 0o022
+          and invoke([wrapper], payload))
+    if not sampled(db, key):
+        local("skip", request_id=args.request_id, reason="unavailable")
+        return {"skipped": "unavailable"}
+    return {"sampled": True, "wrapper_completed": ok, "outcome_required": True}
+
+
+def failures():
+    path = Path.home() / ".t3/userdata/statev2.sqlite"
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as t3:
+        # Count all rows before testing terminal status. Reused threads are ambiguous.
+        return {dispatch._id(child) for child, in t3.execute("""
+            WITH children AS (
+                SELECT child_thread_id AS child FROM orchestration_v2_projection_subagents
+                WHERE child_thread_id IS NOT NULL GROUP BY child_thread_id
+                HAVING count(*)=1 AND status='failed' AND completed_at IS NOT NULL
+                       AND thread_id<>child_thread_id
+            )
+            SELECT child FROM children JOIN orchestration_v2_projection_runs ON thread_id=child
+            GROUP BY child HAVING count(*)=1 AND ordinal=1 AND status='failed'
+                                 AND completed_at IS NOT NULL
+        """) if isinstance(child, str) and child.strip()}
+
+
+def reconcile(db, apply):
+    result = dict(unsampled=[], pending=[], confirmed_failed=[], recorded=0)
+    if not has_trials(db):
+        rows = db.execute("SELECT id,NULL,NULL FROM candidates WHERE skip IS NULL")
+    else:
+        rows = db.execute("""
+            SELECT c.id,t.id,l.child_hash FROM candidates c LEFT JOIN trials t USING(id)
+            LEFT JOIN (SELECT id,child_hash FROM child_links GROUP BY child_hash HAVING count(*)=1) l
+                ON c.id=l.id
+            WHERE c.skip IS NULL AND (t.id IS NULL OR (t.synthetic=0 AND t.result IS NULL))
+            ORDER BY c.id""")
+    failed = None
+    for key, trial, child in rows:
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+            raise Problem("Invalid candidate hash. Check the local coverage database.")
+        if child and failed is None:
+            try:
+                failed = failures()
+            except (OSError, sqlite3.Error):
+                failed = set()
+                result["warning"] = "T3 evidence unavailable. Check the local projection."
+        if trial and child and child in failed:
+            result["confirmed_failed"].append(key)
+            if apply:
+                # The raw request ID is deliberately unavailable for shadow outcome.
+                result["recorded"] += db.execute("""
+                    UPDATE trials SET result='failed' WHERE id=? AND result IS NULL AND synthetic=0
+                """, (key,)).rowcount
+        else:
+            result["pending" if trial else "unsampled"].append(key)
+    return result
+
+
+def main():
+    args = arguments()
+    mode = "ro" if args.command == "reconcile" and not args.apply else "rw"
+    path = dispatch.private_path("decisions.sqlite3")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=1)) as db:
+        if args.command == "reconcile":
+            with db:
+                db.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
+                return reconcile(db, args.apply)
+        return record(db, args)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main()))
+    except Problem as error:
+        sys.exit(str(error))
+    except (OSError, ValueError, sqlite3.Error):
+        sys.exit("Check private dispatch storage and allocator schema. Continue work without paid retries.")

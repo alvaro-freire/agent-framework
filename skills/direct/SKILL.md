@@ -43,16 +43,20 @@ three own-work calls without `/hands-on`. Only successful delegation resets the 
 Use literal values, no aliases, environment settings, variables, files or chained commands.
 
 Classify risk first. Replace KEY with an opaque work key and include only verified live
-`top` choices for PMs (`{}` if none). Never pass raw providers. Use `--risk risky` when
-required. Insert required pins before `--catalog` in order, `--vendor claude` or
+`top` choices for PMs (`{}` if none). Never pass raw providers. Choose one command. Use `--risk risky --work-mode coordination` for risky PM work. Insert required pins before `--catalog` in order, `--vendor claude` or
 `--vendor codex`, then `--instance ID` if applicable. Either pin can stand alone. For revision-specific
 work add `--head FULL_SHA` after any pins, before `--catalog`.
 
 ```bash
 echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog
+echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk risky --work-mode coordination --catalog
 ```
 
-Only `spawn` permits launch. Use its exact target once. Join existing work on `join`,
+Use `~/.claude/agent-framework/tools/pm-state` per
+`~/.claude/agent-framework/docs/pm-state.md` for PR events and PM rotation.
+Only `spawn` permits launch. Use its exact `launch` fields once, add the brief as
+`task` and honor `constraints`. Never insert a local project ID. Risky PMs coordinate
+only. Operation permissions and the two independent reviews still apply. Join existing work on `join`,
 save a wake condition on `queue` and reconcile `manual`. Verify actual GitHub and
 cluster access where needed regardless of vendor. Include the operation-specific
 checks from model-routing § Action eligibility in the PM brief. The executor checks
@@ -86,10 +90,12 @@ thread ID (omit if unknown) and classifications. Record the actual outcome later
 for `sensitive`, `abandoned` or `unavailable`. Without a request ID omit all three.
 Predictions never change routing.
 
+Keep `--pm-only` last for director bookkeeping. The sampler checks the stored PM role.
+
 ```bash
-echo '{"request_id":"REQUEST_ID","child_thread_id":"CHILD_THREAD","role":"pm","risk":"small","scope":"single","complexity":"moderate","parent":{"tier":"top","effort":"medium"}}' | ~/.claude/dispatch/clef-shadow
-echo '{"request_id":"REQUEST_ID","result":"first_pass","tokens":8200}' | ~/.claude/dispatch/clef-shadow outcome
-echo '{"request_id":"REQUEST_ID","reason":"unavailable"}' | ~/.claude/agent-framework/tools/dispatch/shadow skip
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --pm-only
+~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200 --pm-only
+~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID unavailable --pm-only
 ```
 
 ## Coordination
@@ -125,7 +131,11 @@ that line as direct work). Put these lines in it:
   with a verified tier map on stdin
   `{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`.
   Omit unavailable tiers. Never pass raw providers. Use implement, extract, design, debug
-  or review as appropriate. For risky work use `--risk risky`. Follow review slot
+  or review as appropriate. For risky work use `--risk risky`. Add
+  `--work-mode isolated` for implementation in a separate worktree or
+  `--work-mode read-only` for investigations with extract, debug or design.
+  Keep all other risky non-review work manual. Copy the exact `launch` fields,
+  enforce `constraints` and verify operation permissions separately. Follow review slot
   and pin requirements. Only `spawn` permits launch. Never bypass `manual` or
   `queue`. With `resource_admission` enabled, local counts are advisory for
   every role. Follow the single-wake queue protocol in allocation.md.

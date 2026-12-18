@@ -14,15 +14,18 @@ and a brief that opens with "Act as the PM" (see `direct`).
 For each managed T3 choice with a configured pool, apply
 `~/.claude/agent-framework/docs/allocation.md`. Use the [direct PM launch
 instructions](../direct/SKILL.md#pm-launch) for pins, the Claude check, release
-and `clef-shadow` requests, outcomes and skips. These standalone calls remain
+and `tools/dispatch/sample` requests, outcomes and skips. These standalone calls remain
 available after three own-work calls. Substitute verified live top choices and
-an opaque key. Never pass raw providers. Use `--risk risky` for risky work.
+an opaque key. Never pass raw providers. Choose one command according to risk.
 
 ```bash
 echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog
+echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk risky --work-mode coordination --catalog
 ```
 
-Only `spawn` permits launch with its exact target. With `resource_admission` or `pm_advisory_concurrency`
+Use `~/.claude/agent-framework/tools/pm-state` per
+`~/.claude/agent-framework/docs/pm-state.md` for PR events and PM rotation.
+Only `spawn` permits launch with its exact `launch` fields and `constraints`. With `resource_admission` or `pm_advisory_concurrency`
 enabled, high local counts alone never block a PM. Verify actual host capabilities
 regardless of vendor. Include the direct skill's PM brief preflight instructions.
 

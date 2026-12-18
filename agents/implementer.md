@@ -21,9 +21,11 @@ and do what is unambiguous.
   your own or anyone else's PR.
 - Work from the issue and the brief; if the issue is not enough to implement, report that instead of re-investigating at length.
 - Run the verify command. For noisy non-sensitive output use Bash or Zsh
-  `(set -o pipefail; CHECK 2>&1 | ~/.claude/agent-framework/tools/compact-log)` with the actual check.
+  `(set -o pipefail; CHECK 2>&1 | ~/.claude/agent-framework/tools/compact-log --save)` with the actual check.
   Resolve ambiguous output from private logs. Report the exact command, clean head SHA, environment,
   exit status, count and evidence location so reviewers can verify the run without duplicating it.
+- In T3 return pending checks, PR URL, full SHA and next action to the PM and exit.
+  Only the top-level director calls `watch_pull_request`. Never poll as a child.
 - For PR work include `~/.claude/agent-framework/tools/review-packet BASE_SHA HEAD_SHA` with full
   commit IDs. Follow `~/.claude/agent-framework/docs/efficient-workflow.md` on omissions or errors.
 - Never print secrets (tokens, keys, credentials, `kubectl get secret` values, env

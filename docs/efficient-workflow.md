@@ -10,7 +10,7 @@
 - Query status directly. Where the host permits, select only needed `gh --json` fields
   and filter with `--jq`. Group passing checks and show details for failures.
 - For noisy, non-sensitive checks in Bash or Zsh, preserve failure with
-  `(set -o pipefail; python3 -m unittest discover -s tests 2>&1 | ~/.claude/agent-framework/tools/compact-log)`.
+  `(set -o pipefail; python3 -m unittest discover -s tests 2>&1 | ~/.claude/agent-framework/tools/compact-log --save)`.
   Substitute the actual check. Investigate missing context before claiming success.
 - For reviews, run `~/.claude/agent-framework/tools/review-packet BASE_SHA HEAD_SHA`
   with full commit IDs. Add `--previous OLD_HEAD_SHA` for the revision delta. Share
@@ -19,7 +19,7 @@
   Share the SHA, environment, exact command, exit status, test count and evidence location.
   Reviewers independently inspect source and run targeted tests. Rerun the suite if required
   by policy, risk, changed inputs, ambiguity or missing evidence. Always retain required CI.
-- In T3 the top-level thread alone registers pending PR checks with `watch_pull_request`.
+- In T3 the top-level director alone registers pending PR checks with `watch_pull_request`.
   Delegates return the PR, head, pending checks, evidence and next action, then exit.
 - Aim for five lines per handoff, one diagnostic per failure and a path to more detail.
   Include material risks and all required structured evidence even when longer.
@@ -27,12 +27,26 @@
 ## Log summary
 
 Use Python 3.9+ from this checkout if the installed path above is unavailable. The filter
-reads stdin, writes no files and runs no commands. It samples the first two lines, the
+reads stdin and runs no commands. By default it writes no files. It samples the first two lines, the
 first recognized failure with nearby context and the last ten lines. It marks omissions
 and clips long lines to at most 300 UTF-8 bytes. Diagnostics in the middle of a huge
 line may be missed. ANSI filtering is not secret redaction. Never pipe sensitive logs
 to the model. For ambiguous failures, use the original private CI log or rerun narrowly.
 A successful filter alone says nothing about the check. Keep `pipefail` in the subshell.
+
+Use `--save` to keep a unique mode 0600 temporary file for diagnosis.
+Its path goes to stderr. Only the first 8 MiB are retained with a truncation
+notice for larger logs. The summary still scans to EOF. Remove the file
+after evidence is no longer needed. Temporary logs may expire. Keep the
+actual check visible to shell guards. Use only non-sensitive output.
+
+For a one-time CI summary use
+`(set -o pipefail; gh pr checks PR --json name,state | ~/.claude/agent-framework/tools/compact-log --checks)`.
+The filter reports counts and up to five examples each for failed, unknown
+and pending states. Exit 2 flags unknown states or empty, invalid or oversized
+JSON including duplicate keys. Otherwise failure exits 1, pending exits 8,
+then skipped or neutral exits 3 in that priority order. Only all-success exits 0. Verify live required checks independently before any decision.
+Use [PM state](pm-state.md) to hand off T3 watches without child polling.
 
 ## Review packet
 

@@ -24,8 +24,14 @@ verdicts before batching related fixes. A changed head invalidates every earlier
 When the host offers a managed T3 choice and a pool is configured, follow
 `~/.claude/agent-framework/docs/allocation.md` per required reviewer slot.
 Use a verified tier map on stdin, e.g. `{"INSTANCE_ID":{"top":"LIVE_ID"}}`.
-After handoff and release, follow the opt-in `clef-shadow` protocol per
-non-sensitive slot and record each actual outcome at completion.
+Only on `spawn`, copy `launch` unchanged, add the review task and enforce
+read-only constraints. Keep both risky slots independent. Existing approval
+applies only to its exact action and scope and cannot replace preflight.
+On all hosts use the standalone `~/.claude/agent-framework/tools/dispatch/sample`
+CLI per `docs/sampling.md`. After confirmed handoff and release use `handoff`
+once per opted-in non-sensitive slot, or `skip` for exclusions. Record actual
+review completion with `outcome` regardless of verdict. Run `reconcile` on
+recovery. Never handwrite sample JSON or retry paid attempts.
 Require a fresh context and pin the head. Never turn a blocked slot into a pass.
 
 ## Depth

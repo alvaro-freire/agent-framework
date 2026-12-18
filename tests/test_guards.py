@@ -336,6 +336,10 @@ class DirectorGuard(HookCase):
         token = "abcdef01" * 4
         catalog = '{"claudeAgent_2":{"top":"LIVE"},"claudeAgent":{"top":"LIVE"}}'
         pm = f"echo '{catalog}' | {dispatch}allocate pm agentes-2026-12-17-steps-v1 --risk small --vendor claude --catalog"
+        scoped = pm.replace("--risk small", "--risk risky --work-mode coordination")
+        handoff = (dispatch + "sample handoff " + token + " --released --non-sensitive --scope single"
+                   " --complexity moderate --parent-tier top --parent-effort medium")
+        state = "~/.claude/agent-framework/tools/pm-state "
         release = dispatch + "allocate release " + token
         sample = dict(request_id=token, role="pm", risk="small", scope="single",
                       complexity="moderate", parent=dict(tier="top", effort="medium"))
@@ -344,13 +348,14 @@ class DirectorGuard(HookCase):
             return f"echo '{json.dumps(payload)}' | {target}"
 
         for cmd in [
+            scoped, handoff + " --pm-only", handoff + " --child-thread-id thread:123%3A --pm-only",
+            dispatch + "sample skip " + token + " sensitive --pm-only",
+            dispatch + "sample outcome " + token + " rework --tokens 20 --pm-only",
+            state + "show key", state + "pending director", state + "armed key director " + token,
+            state + "event key director " + token + " " + "a"*40, state + "rotate key director old new",
             pm, r"printf '%s\n' '{}' | " + dispatch + "allocate pm x --risk risky --catalog",
             pm.replace("--vendor claude", "--instance claudeAgent_2 --head " + "a" * 40),
-            "~/.claude/bin/claude-inflight", release, pipe(sample),
-            pipe(dict(sample, child_thread_id="thread:delegated-task:command%3Amcp%3A1")),
-            pipe(dict(request_id=token, result="first_pass", tokens=8200), wrapper + " outcome"),
-            pipe(dict(request_id=token, result="failed"), wrapper + " outcome"),
-            pipe(dict(request_id=token, reason="unavailable"), dispatch + "shadow skip"),
+            "~/.claude/bin/claude-inflight", release,
         ]:
             with self.subTest(cmd=cmd):
                 inp = dict(command=cmd, description="PM handoff", timeout=1000, run_in_background=False)
@@ -359,6 +364,18 @@ class DirectorGuard(HookCase):
         self.assertIsNotNone(self.own())
 
         for cmd in [
+            scoped.replace("coordination", "isolated"), scoped.replace(" pm ", " debug "),
+            scoped + " && true", handoff + " --child-thread-id $(id) --pm-only",
+            handoff.replace("--released ", "") + " --pm-only", handoff, handoff + " --pm-on",
+            dispatch + "sample skip " + token + " sensitive",
+            dispatch + "sample outcome " + token + " rework --tokens 20",
+            pipe(sample),
+            pipe(dict(sample, child_thread_id="thread:delegated-task:command%3Amcp%3A1")),
+            pipe(dict(request_id=token, result="first_pass", tokens=8200), wrapper + " outcome"),
+            pipe(dict(request_id=token, result="failed"), wrapper + " outcome"),
+            pipe(dict(request_id=token, reason="unavailable"), dispatch + "shadow skip"),
+            dispatch + "sample reconcile --apply", state + "save key director pm",
+            state + "show key && true", state + "event key director " + token + " HEAD",
             pm.replace(" pm ", " implement "), pm.replace("--risk small ", ""),
             pm.replace("--vendor claude", "--warm"), pm.replace("--catalog", ""),
             pm.replace("--catalog", "--catalog --catalog"), pm.replace("small", "small --risk small"),

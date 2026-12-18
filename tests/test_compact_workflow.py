@@ -1,5 +1,6 @@
 """Integration tests with no real project data."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -49,6 +50,43 @@ class CompactLog(unittest.TestCase):
                                 capture_output=True)
         self.assertEqual(result.returncode, 23)
         self.assertIn(b"failed", result.stdout)
+
+
+    def test_private_bounded_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"abc" * 3000000 + b"finished\n"
+            paths = set()
+            for payload in (data, b"example"):
+                result = subprocess.run([TOOLS / "compact-log", "--save"], input=payload,
+                                        capture_output=True, check=True, env=dict(os.environ, TMPDIR=tmp))
+                path = Path(result.stderr.decode().split("private log ")[1].split(" [")[0].strip())
+                self.assertNotIn(path, paths)
+                paths.add(path)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertFalse(path.is_symlink())
+                self.assertEqual(path.read_bytes(), payload[:8388608])
+                self.assertEqual(b"truncated" in result.stderr, len(payload) > 8388608)
+                self.assertLess(len(result.stdout), 8192)
+
+    def test_check_summary(self):
+        rows = [{"name": "build", "state": "SUCCESS"}] * 1000
+        for state, code in [("PENDING", 8), ("FAILURE", 1), ("NEW", 2)]:
+            rows.append({"name": "test", "state": state})
+            result = subprocess.run([TOOLS / "compact-log", "--checks"],
+                                    input=json.dumps(rows).encode(), capture_output=True)
+            self.assertEqual(result.returncode, code)
+            self.assertIn(b"pass=1000", result.stdout)
+            self.assertIn(state.encode(), result.stdout)
+            self.assertLess(len(result.stdout), 8192)
+        for state, code in [("SUCCESS", 0), ("SKIPPED", 3), ("NEUTRAL", 3)]:
+            payload = json.dumps([{"name": "build", "state": state}]).encode()
+            result = subprocess.run([TOOLS / "compact-log", "--checks"], input=payload, capture_output=True)
+            self.assertEqual(result.returncode, code)
+        for payload in (b"[]", b"error", b"[null]",
+                        b'[{"name":"a","state":"FAILURE","state":"SUCCESS"}]'):
+            result = subprocess.run([TOOLS / "compact-log", "--checks"], input=payload, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"unknown", result.stdout)
 
 
 class ReviewPacket(unittest.TestCase):
