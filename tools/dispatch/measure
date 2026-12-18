@@ -119,7 +119,8 @@ def intervals(db, children, args):
             except ValueError:
                 row["gaps"].append("invalid_interval")
                 continue
-            if not right or begin < args.since or end > args.until:
+            # Run endpoints include usage at end, but the report excludes until.
+            if not right or begin < args.since or end >= args.until:
                 row["gaps"].append("open_or_clipped")
             if not delegation:
                 selected = action(dispatch._id(instance) if instance else None, json.loads(raw) if raw else {}, args.catalog,

@@ -174,3 +174,44 @@ class Pilot(unittest.TestCase):
         self.run_pilot("stop", data="manual")
         self.assertEqual(allocate()["action"], "manual")
         self.assertEqual(self.run_pilot("report")["stop"], "manual")
+
+    def enroll_pair(self):
+        self.prepare()
+        for key in ("first", "second"):
+            self.run_pilot("enroll", key, dict(self.proposal, clef=pilot.LOCAL))
+        return dict(actual=pilot.LOCAL, fallback=None, request="a"*32)
+
+    def rejected(self, command, data):
+        with self.assertRaises(ValueError):
+            self.run_pilot(command, "second", data)
+        self.assertEqual(self.run_pilot("report")["stop"], "integrity")
+
+    def test_request_cannot_be_reused(self):
+        attempt = self.enroll_pair()
+        self.run_pilot("attempt", "first", attempt)
+        self.rejected("attempt", attempt)
+
+    def test_failure_alone_stops_selection(self):
+        self.run_pilot("attempt", "first", self.enroll_pair())
+        result = dict(result="failed", incident=None, tokens=None, elapsed_ms=None)
+        self.assertEqual(self.run_pilot("outcome", "first", result)["stop"], "quality")
+        with self.assertRaises(ValueError):
+            pilot.select(self.root, "second")
+
+    def test_invalid_attempt_is_rejected(self):
+        unsafe = dict(tier="top", effort="high")
+        self.assertFalse(pilot.safe(unsafe))
+        self.rejected("attempt", dict(self.enroll_pair(), actual=unsafe))
+
+    def test_unassigned_challenger_is_rejected(self):
+        self.rejected("attempt", dict(self.enroll_pair(), actual=ACTION))
+
+    def test_launched_task_cannot_be_blocked(self):
+        self.run_pilot("attempt", "second", self.enroll_pair())
+        self.rejected("outcome", dict(result="blocked", incident=None, tokens=None, elapsed_ms=None))
+
+    def test_interrupted_receipt_blocks_selection(self):
+        self.enroll_pair()
+        (self.root / "next").touch()
+        with self.assertRaises(ValueError):
+            pilot.select(self.root, "second")

@@ -120,3 +120,12 @@ class Delivery(unittest.TestCase):
         for fields in (dict(until=DAY+"T20:00:00Z"), dict(instances=[instance, instance])):
             self.write(self.dispatch, dict(data, **fields))
             self.cli("--dispatch", self.dispatch, error=True)
+
+    def test_cutoff_excludes_partial_costs(self):
+        self.write(self.records, dict(ROW, closed_at=test_measure.END, merged_at=test_measure.END))
+        data = self.fixture.report("--closed-tasks", self.fixture.closed, "--until", test_measure.END)
+        self.write(self.export, data)
+        result = self.cli()
+        for field in ("implementation_tokens", "delivery_tokens"):
+            self.assertEqual(result[field]["missing"], 1)
+            self.assertIsNone(result[field]["total"])

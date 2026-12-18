@@ -130,3 +130,27 @@ class Measure(unittest.TestCase):
         self.db.execute("UPDATE trials SET result='failed' WHERE id=?", (digest("private-child1-trial"),))
         task, = self.report()["tasks"]
         self.assertEqual(task["outcome"], "failed")
+
+    def test_inclusive_run_end_at_exclusive_cutoff(self):
+        for path in (self.home / ".codex").rglob("*.jsonl"):
+            with path.open("a") as output:
+                print(json.dumps(fixture.event(END, 46)), file=output)
+        args = ("--closed-tasks", self.closed)
+        full, = self.report(*args)["tasks"]
+        self.assertTrue(full["complete"])
+        self.assertEqual(full["delivery"]["total"], 46)
+        clipped, = self.report(*args, "--until", END)["tasks"]
+        self.assertEqual(clipped["delivery"]["total"], 23)
+        self.assertIn("open_or_clipped", clipped["trials"][0]["gaps"])
+        self.assertFalse(clipped["complete"])
+
+    def test_unmeasured_and_overlapping_runs(self):
+        db = self.fixture.db
+        db.execute(f"UPDATE {PREFIX}runs SET completed_at='2026-12-16T19:00:00Z'")
+        db.execute(f"INSERT INTO {PREFIX}runs VALUES(?,?,?,2,?,?)",
+                   ("private-child0", "2026-12-16T20:00:00Z", END, "private-seat", "{}"))
+        for gap in ("unmeasured_run", "overlap"):
+            task, = self.report("--closed-tasks", self.closed)["tasks"]
+            self.assertIn(gap, task["trials"][0]["gaps"])
+            self.assertFalse(task["complete"])
+            db.execute(f"UPDATE {PREFIX}runs SET completed_at=?", (END,))
