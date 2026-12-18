@@ -44,3 +44,16 @@ pending work by original director ID and route wakes by current PM and head.
 At 120000 active context tokens checkpoint for fresh PM rotation through
 normal allocation. Defer only for one recorded atomic step. State grants
 no authority.
+
+For scoped risky work keep `--risk risky` and use `--work-mode coordination`
+for PMs, `isolated` for implementers or `read-only` for debug, design and
+extract. Use a fresh context and verified catalog. Copy a spawn's `launch`
+unchanged, add `task` and enforce `constraints`. Release and stop if unable.
+Reuse explicit approval only for the matching action and scope. Approval
+cannot replace spawn and spawn grants no permissions. Keep both risky reviews.
+
+On every host use the standalone `~/.claude/agent-framework/tools/dispatch/sample`
+commands in `docs/sampling.md` for managed requests. After confirmed handoff
+and release run `handoff` once for opted-in non-sensitive work. Use `skip`
+for exclusions and `outcome` for actual results. On recovery run `reconcile`
+and check pending evidence. Never handwrite sample JSON or retry paid attempts.
