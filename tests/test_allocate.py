@@ -549,6 +549,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(db.execute("SELECT tier,effort,routing_reason,study FROM launch_choices").fetchall(),
                          [("small", "low", "pilot", choice["study"])])
         self.assertEqual(choose(catalog={"claudeAgent_2": full["codex_private"]})["action"], "queue")
+        self.assertEqual(choose(catalog={"codex_private": dict(normal="N", small="S2")})["reason"],
+                         "pilot-model-changed")
         retry = choose()
         self.assertEqual(retry["target"], route["target"])
         self.cli("release", retry["lease"])

@@ -324,8 +324,8 @@ def allocate(db, args):
     previous = None
     if assignment:
         db.execute("""CREATE TABLE IF NOT EXISTS pilot_routes(
-            study TEXT, work TEXT, instance TEXT, scope TEXT, PRIMARY KEY(study,work))""")
-        previous = db.execute("SELECT instance,scope FROM pilot_routes WHERE study=? AND work=?",
+            study TEXT, work TEXT, instance TEXT, scope TEXT, model_hash TEXT, PRIMARY KEY(study,work))""")
+        previous = db.execute("SELECT instance,scope,model_hash FROM pilot_routes WHERE study=? AND work=?",
                               (assignment["study"], work)).fetchone()
         if previous and previous[1] != scope:
             return manual("pilot-changed")
@@ -349,8 +349,11 @@ def allocate(db, args):
         if catalog is not None and model is None:
             continue
         key = dispatch._id(name)
-        if previous and previous[0] != key:
-            continue
+        if previous:
+            if previous[0] != key:
+                continue
+            if previous[2] != dispatch._id(model):
+                return manual("pilot-model-changed")
         if existing:
             if existing == (key, dispatch._id(model) if model else None, scope):
                 return {"action": "join"}
@@ -440,8 +443,8 @@ def allocate(db, args):
         # Roll back admission as well as the lease if consent or assignment changed.
         raise InvalidInput("pilot-changed")
     if assignment and not previous:
-        db.execute("INSERT INTO pilot_routes VALUES(?,?,?,?)",
-                   (assignment["study"], work, dispatch._id(name), scope))
+        db.execute("INSERT INTO pilot_routes VALUES(?,?,?,?,?)",
+                   (assignment["study"], work, dispatch._id(name), scope, fingerprint))
     db.execute("INSERT INTO leases(work,token,instance,vendor,expires,model_hash,scope) VALUES(?,?,?,?,?,?,?)",
                (work, dispatch._id(token), dispatch._id(name), kind, expires, fingerprint, scope))
     option = "effort" if kind == "claude" else "reasoningEffort"

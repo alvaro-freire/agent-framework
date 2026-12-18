@@ -431,7 +431,7 @@ A missing assignment or changed study never authorizes a fallback launch.
 
 Lease scope binds study, tier and effort. Reconcile and release as usual.
 For enrolled retries retain the original key and pilot flag. Instead of the
-ordinary explicit retry pin, the allocator binds the original instance hash
+ordinary explicit retry pin, the allocator binds the original instance and model hashes
 in the local store for that study and work key even after release. Stop if
 that record is lost. Never switch instances or drop the pilot flag to force
 a launch. Record the actual attempt and outcome separately. Local launch
