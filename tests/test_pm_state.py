@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -93,3 +94,16 @@ class PMState(unittest.TestCase):
         db.rename(db.with_suffix(".original"))
         db.symlink_to(db.with_suffix(".original"))
         self.call("show", "k", fails=True)
+
+    def test_isolated_automatic_context(self):
+        reader = Path(self.home) / "pm_context.py"
+        tool = Path(self.home) / "pm-state"
+        tool.write_bytes(TOOL.read_bytes())
+        for value, action in [(120000, "rotate"), (None, "unknown")]:
+            reader.write_text(f"def active_tokens(thread): return {value} if thread == 'p' else 0")
+            result = subprocess.check_output(
+                [sys.executable, "-I", tool, "save", "k", "d", "p"],
+                env=dict(os.environ, HOME=self.home), text=True, input=DATA)
+            self.assertEqual(json.loads(result)["action"], action)
+            self.assertEqual(self.call("show", "k")["context"]["active_tokens"], value)
+        self.assertFalse((Path(self.home) / "__pycache__").exists())

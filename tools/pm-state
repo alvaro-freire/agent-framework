@@ -57,6 +57,13 @@ def arguments():
         require(isinstance(data, dict) and data.keys() == FIELDS)
         require(all(isinstance(v, str) and v.strip() and len(v) <= 3000 for v in data.values()))
         args.checkpoint = data
+        if args.active_tokens is None:
+            sys.dont_write_bytecode = True
+            tools = Path(__file__).resolve().parent
+            if (tools / "pm_context.py").is_file():
+                sys.path.insert(0, str(tools))
+                from pm_context import active_tokens
+                args.active_tokens = active_tokens(args.pm)
     return args
 
 
@@ -81,7 +88,8 @@ def update(task, args):
     if command == "save":
         task["checkpoint"] = args.checkpoint
         if args.active_tokens is None:
-            return {"saved": True, **task.get("context", {})}
+            task["context"] = {"active_tokens": None, "action": "unknown"}
+            return {"saved": True, **task["context"]}
         task["context"] = recommendation(int(args.active_tokens))
         return {"saved": True, **task["context"]}
     if command == "show":

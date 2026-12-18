@@ -21,8 +21,9 @@ and blockers and the next concrete action in next.
 JSON
 ```
 
-Use the current active context from host telemetry. Omit the option when
-unknown. Save then returns the last recorded recommendation if available.
+Use the current active context from host telemetry. If omitted, save
+tries the local host context reader for that PM before locking state.
+Unavailable telemetry yields action unknown and clears the old reading.
 Never substitute cumulative tokens. At checkpoints run
 `context KEY PM ACTIVE_TOKENS` for a fresh recommendation. Below 120000
 the action is continue. At or above it the action is rotate. One
