@@ -51,7 +51,7 @@ class PMState(unittest.TestCase):
         self.assertEqual(self.call(*wake)["action"], "ignore")
         task = self.call("rotate", "k", "d", "p", "new")
         self.assertIn("Invalidated", task["checkpoint"]["evidence"])
-        self.assertEqual(task["checkpoint"]["next"], "check")
+        self.assertIn("Verify the live head", task["checkpoint"]["next"])
         self.assertEqual(self.call("pending", "d")[0]["pm"], "new")
         self.call("save", "k", "d", "p", data=DATA, fails=True)
         self.call("ack", "k", "p", watch["id"], fails=True)
@@ -100,10 +100,35 @@ class PMState(unittest.TestCase):
         tool = Path(self.home) / "pm-state"
         tool.write_bytes(TOOL.read_bytes())
         for value, action in [(120000, "rotate"), (None, "unknown")]:
+            revision = self.call("show", "k")["revision"]
             reader.write_text(f"def active_tokens(thread): return {value} if thread == 'p' else 0")
             result = subprocess.check_output(
-                [sys.executable, "-I", tool, "save", "k", "d", "p"],
+                [sys.executable, "-I", tool, "save", "k", "d", "p", "--revision", str(revision)],
                 env=dict(os.environ, HOME=self.home), text=True, input=DATA)
             self.assertEqual(json.loads(result)["action"], action)
             self.assertEqual(self.call("show", "k")["context"]["active_tokens"], value)
         self.assertFalse((Path(self.home) / "__pycache__").exists())
+
+    def test_delayed_save_cannot_restore_invalidated_merge_on_rotation(self):
+        save = ("save", "k", "d", "p")
+        first = self.call("show", "k")["revision"]
+        merge = json.dumps(dict(json.loads(DATA), evidence="approved " + HEAD, next="merge"))
+        saved = self.call(*save, "--revision", str(first), data=merge)
+        self.assertGreater(saved["revision"], first)
+        self.call(*save, data=merge, fails=True)
+        self.call(*save, "--revision", str(first), data=merge, fails=True)
+        watch = self.call("watch", "k", "p", PR, HEAD)
+        snapshot = self.call("show", "k")
+        self.call("event", "k", "d", watch["id"], "b" * 40)
+        self.call(*save, "--revision", str(snapshot["revision"]), data=merge, fails=True)
+        rotated = self.call("rotate", "k", "d", "p", "new")
+        self.assertGreater(rotated["revision"], snapshot["revision"])
+        self.assertIn("Invalidated", rotated["checkpoint"]["evidence"])
+        self.assertIn("Verify the live head", rotated["checkpoint"]["next"])
+        self.assertTrue(rotated["watches"][PR]["stale"])
+
+    def test_watch_replacement_rejects_stale_checkpoint(self):
+        self.call("watch", "k", "p", PR, HEAD)
+        old = self.call("show", "k")["revision"]
+        self.call("watch", "k", "p", PR, "c" * 40)
+        self.call("save", "k", "d", "p", "--revision", str(old), data=DATA, fails=True)

@@ -21,6 +21,15 @@ and blockers and the next concrete action in next.
 JSON
 ```
 
+The first save creates the assignment and returns its revision. For every
+later save, read `show KEY` before preparing the update. Pass that snapshot's
+revision with `save KEY DIRECTOR PM --revision N` and the complete JSON on
+stdin. Existing unversioned checkpoints start at revision zero. Every save
+and every head invalidation advances the revision. Invalidation replaces
+both evidence and the next action. On mismatch, read the current checkpoint
+and watches, verify the live head and reconcile the content before retrying.
+Never attach a newer revision to an unchanged stale snapshot.
+
 Use the current active context from host telemetry. If omitted, save
 tries the local host context reader for that PM before locking state.
 Unavailable telemetry yields action unknown and clears the old reading.

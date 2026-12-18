@@ -34,11 +34,12 @@ def arguments():
             sub.add_argument(field)
         if name == "save":
             sub.add_argument("--active-tokens")
+            sub.add_argument("--revision")
         if name == "context":
             sub.add_argument("--defer")
     args = parser.parse_args()
     for field, value in vars(args).items():
-        if field == "active_tokens":
+        if field in ("active_tokens", "revision"):
             require(value is None or re.fullmatch("[0-9]{1,10}", value))
         elif field == "id":
             require(re.fullmatch("[0-9a-f]{32}", value))
@@ -72,6 +73,8 @@ def route(task, item):
 
 
 def invalidate(task):
+    task["revision"] += 1
+    task["checkpoint"]["next"] = "Verify the live head and obtain fresh checks and independent reviews."
     task["checkpoint"]["evidence"] = "Invalidated by head change. Recheck all evidence and reviews."
 
 
@@ -86,12 +89,14 @@ def update(task, args):
     if hasattr(args, "pm"):
         require(task["pm"] == args.pm)
     if command == "save":
+        expected = str(task["revision"]) if "checkpoint" in task else None
+        if args.revision != expected:
+            sys.exit("Checkpoint revision mismatch. Read show KEY and reconcile before saving.")
+        task["revision"] += 1
         task["checkpoint"] = args.checkpoint
-        if args.active_tokens is None:
-            task["context"] = {"active_tokens": None, "action": "unknown"}
-            return {"saved": True, **task["context"]}
-        task["context"] = recommendation(int(args.active_tokens))
-        return {"saved": True, **task["context"]}
+        task["context"] = (recommendation(int(args.active_tokens)) if args.active_tokens is not None
+                           else {"active_tokens": None, "action": "unknown"})
+        return {"saved": True, "revision": task["revision"], **task["context"]}
     if command == "show":
         return task
     if command == "context":
@@ -171,6 +176,7 @@ def run(args):
         else:
             require(args.command == "save" and args.director != args.pm)
             task = dict(key=args.key, director=args.director, pm=args.pm, retired=[], watches={})
+        task.setdefault("revision", 0)  # Existing checkpoints predate revision tracking.
         result = update(task, args)
         if args.command != "show":
             db.execute("INSERT OR REPLACE INTO tasks VALUES (?, ?, ?)",
