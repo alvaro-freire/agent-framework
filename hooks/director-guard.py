@@ -489,9 +489,25 @@ DISPATCH = "~/.claude/agent-framework/tools/dispatch/"
 CLEF = "~/.claude/dispatch/clef-shadow"
 INSTANCE = r"(?:claudeAgent|codex)(?:_[a-zA-Z0-9_-]+)?"
 PM_ALLOCATE = re.compile(
-    re.escape(DISPATCH) + r"allocate pm [a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127} --risk (?:small|risky)"
+    re.escape(DISPATCH) + r"allocate pm [a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127} --risk (?:small|risky)(?: --work-mode coordination)?"
     r"(?: --vendor (?:claude|codex))?(?: --instance " + INSTANCE + r")?"
     r"(?: --head [a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?)? --catalog"
+)
+PM_ID = r"[a-zA-Z0-9_][a-zA-Z0-9_.:%-]{0,255}"
+PM_STATE = re.compile(
+    re.escape("~/.claude/agent-framework/tools/pm-state ") +
+    rf"(?:(?:show|pending) {PM_ID}|armed {PM_ID} {PM_ID} [a-f0-9]{{32}}"
+    rf"|event {PM_ID} {PM_ID} [a-f0-9]{{32}} [a-f0-9]{{40}}"
+    rf"|rotate {PM_ID} {PM_ID} {PM_ID} {PM_ID})"
+)
+PM_SAMPLE = re.compile(
+    re.escape(DISPATCH) + r"sample (?:"
+    r"handoff [a-f0-9]{32} --released --non-sensitive --scope (?:single|multi|cross_repo)"
+    r" --complexity (?:routine|moderate|novel|simple|complex)"
+    r" --parent-tier (?:small|normal|top) --parent-effort (?:low|medium|high)"
+    r"(?: --child-thread-id [a-zA-Z0-9][a-zA-Z0-9_.:%-]{0,511})?"
+    r"|skip [a-f0-9]{32} (?:sensitive|abandoned|unavailable)"
+    r"|outcome [a-f0-9]{32} (?:first_pass|rework|failed)(?: --tokens [0-9]{1,19})?)"
 )
 JSON_PIPE = re.compile(r"(?:echo|printf '%s\\n') '([^'\\\r\n]+)' \| (.+)")
 
@@ -542,6 +558,8 @@ def pm_bookkeeping(command):
     if command == "~/.claude/bin/claude-inflight":
         return True
     if re.fullmatch(re.escape(DISPATCH) + r"allocate release [a-f0-9]{32}", command):
+        return True
+    if PM_SAMPLE.fullmatch(command) or PM_STATE.fullmatch(command):
         return True
     match = JSON_PIPE.fullmatch(command)
     if not match:

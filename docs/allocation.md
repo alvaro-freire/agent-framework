@@ -164,9 +164,31 @@ save the blocker and wake condition. Never bypass it by launching directly.
 | implement (also implementer) | `{"INSTANCE_ID":{"normal":"LIVE_ID"}}` |
 | design, debug, pm, director, review | `{"INSTANCE_ID":{"top":"LIVE_ID"}}` |
 
+### Scoped risky work
+
+Keep `--risk risky` throughout. Without an applicable mode risky non-review
+work stays manual. Use a verified catalog and a new context for scoped work.
+
+| Work mode | Eligible roles | Required boundary |
+| --- | --- | --- |
+| `--work-mode coordination` | pm | Coordinate only. Delegate implementation separately. |
+| `--work-mode isolated` | implement, implementer | Use a separate worktree. |
+| `--work-mode read-only` | debug, design, extract | Investigate without writes. |
+
+For a catalog-backed spawn, copy `launch` directly into the T3 delegate arguments
+and add the brief as `task`. It includes the exact `target`, native `role` and
+`isolation`. Never add a local `projectId`. Even small implementations use a
+worktree. Apply `constraints` in the host and brief. Release and stop if a
+required boundary cannot be maintained. T3 roles alone do not enforce it.
+A spawn admits a task and grants no operation permissions. Check each action
+under [host policy](model-routing.md#action-eligibility). Keep production
+read-only on approved paths, client merge approval, secrets rules and all
+guards. Risky PRs still need both independent reviews on the current head.
+A conflicting risk or mode on a live lease returns `manual`.
+
 ### Director coordination
 
-Run each applicable line as a separate Bash call with literal substitutions.
+Choose one PM preflight according to risk. Run each step as a separate Bash call with literal substitutions.
 These forms stay available after three own-work calls without `/hands-on`.
 Only successful delegation resets the count. Avoid aliases, environment
 settings, variables, files and chained commands. Use top only. Before
@@ -175,6 +197,7 @@ settings, variables, files and chained commands. Use top only. Before
 
 ```bash
 echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk small --catalog
+echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispatch/allocate pm KEY --risk risky --work-mode coordination --catalog
 ```
 
 Only after `spawn`, check local concurrency before launching a Claude PM.
@@ -245,7 +268,7 @@ target, even on the same thread. Always start fresh for review and rechecks.
 Extract uses small, implement normal,
 debug/design/pm/director top. Both coordination roles use architect at
 medium effort. `implementer` is accepted as `implement` with the same lease
-identity. Use `extract` for scoped scout work and `review` for reviewers. Risky non-review and unknown work stay manual. Review
+identity. Use `extract` for scoped scout work and `review` for reviewers. Unknown work stays manual. Review
 requires a full head, known author, fresh context and a named slot. Primary
 always crosses vendors. Adversarial requires risky and uses the other vendor
 from primary. Run both required slots independently. Quota exceptions need
@@ -303,11 +326,10 @@ When upgrading, re-pin the wrapper's `dispatch.py` digest to the reviewed
 version before sampling. Before preflight note your own proposed
 tier and effort. For **every non-sensitive managed launch** including routine
 tasks, pins, retries with a new launch, PMs, directors and each review slot,
-after confirmed handoff and lease release send the wrapper one JSON line.
+after confirmed handoff and lease release use [sample handoff](sampling.md) once.
 If local tracking fails the spawn has no `request_id`. Skip sampling in
 that case, never invent a replacement, and release the lease as usual.
-Use the random `request_id` from that spawn, canonical role (`implement` for
-`implementer`) and exact classified risk. Keep the ID with the private handoff
+Use the random `request_id` from that spawn. The helper loads its canonical role and risk locally. Keep the ID with the private handoff
 until completion. Include the optional child thread ID locally when known.
 For every sampled handoff include the known child ID and record the actual outcome at completion.
 The local tool hashes it and excludes it from both predictions. Never pass
@@ -318,10 +340,9 @@ Keep observed checks, fixes, totals and later PR follow-up in the separate
 Never send this evidence to prediction providers.
 
 ```sh
-# Substitute the spawn request ID and actual values. Omit child_thread_id if unknown.
-echo '{"request_id":"REQUEST_ID","child_thread_id":"CHILD_THREAD","role":"pm","risk":"small","scope":"single","complexity":"moderate","parent":{"tier":"top","effort":"medium"}}' | ~/.claude/dispatch/clef-shadow
-# At final disposition record the actual result even if a prediction failed.
-echo '{"request_id":"REQUEST_ID","result":"first_pass","tokens":8200}' | ~/.claude/dispatch/clef-shadow outcome
+# Substitute the spawn request ID and actual values. Omit --child-thread-id if unknown.
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD
+~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200
 ```
 
 Record first_pass, rework or failed as defined in the guide, omitting
@@ -329,7 +350,7 @@ unknown token totals. A reviewer's completion is independent of the PR
 verdict. Never use a prediction to change a target, authorize work, retry,
 alter effort or revise a verdict. Do not sample joins, queues or inline work.
 
-Risky non-review allocations stay manual. A manual result **never** permits
+A manual result **never** permits
 a launch. For an independently authorized, already handed-off external task
 without an allocator ID, generate a fresh random ID locally
 (`python3 -c 'import secrets; print(secrets.token_hex(16))'`) and use the same
@@ -344,7 +365,7 @@ unsampled spawn record one local skip using `sensitive`, `abandoned` or
 recorded before a wrapper failure, still record the actual outcome locally.
 
 ```sh
-echo '{"request_id":"REQUEST_ID","reason":"unavailable"}' | ~/.claude/agent-framework/tools/dispatch/shadow skip
+~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID unavailable
 ~/.claude/agent-framework/tools/dispatch/shadow report
 ```
 

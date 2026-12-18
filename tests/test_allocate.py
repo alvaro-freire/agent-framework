@@ -61,6 +61,48 @@ class Allocate(unittest.TestCase):
             self.cli("release", response["lease"])
         self.assertCountEqual([c["role"] for c in self.shadow()["coverage"]], ["pm","director","implement"])
 
+    def test_scoped_risky_launch(self):
+        for role, mode, native, isolation in [
+                ("pm", "coordination", "general", "shared"),
+                ("implementer", "isolated", "implementation", "worktree"),
+                ("debug", "read-only", "research", "shared"),
+                ("design", "read-only", "research", "shared"),
+                ("extract", "read-only", "research", "shared")]:
+            args = [role, role, "--risk", "risky", "--work-mode", mode]
+            self.assertEqual(self.cli(*args)["action"], "manual")
+            def launch(*extra):
+                return self.sampled(*args, *extra, "--catalog", catalog={
+                    "codex_private": dict(top="T", normal="N", small="S")})
+            row = launch("--instance", "codex_private")
+            self.assertEqual(row["action"], "spawn")
+            self.assertEqual(row["launch"], dict(role=native, isolation=isolation, target=row["target"]))
+            self.assertEqual(set(row["target"]), {"providerInstanceId", "model", "options"})
+            self.assertEqual(row["constraints"], dict(
+                work_mode=mode, risk="risky", grants_permissions=False, required_reviews=2,
+                fresh_context=True, read_only=mode=="read-only", coordination_only=mode=="coordination"))
+            self.assertEqual(launch()["action"], "join")
+            args[3] = "small"
+            self.assertEqual(launch()["reason"], "existing-lease")
+            del args[-2:]
+            self.assertEqual(launch()["reason"], "existing-lease")
+            args[3:] = ["risky", "--work-mode", mode]
+            self.assertEqual(launch("--vendor", "claude")["action"], "manual")
+            self.assertEqual(launch("--warm", "--instance", "codex_private")["action"], "manual")
+            self.cli("release", row["lease"])
+
+    def test_scope_cannot_override_role_or_capacity(self):
+        self.resources()
+        catalog = {"codex_private": {"top": "T", "normal": "N"}}
+        for role, mode in [("director", "coordination"), ("pm", "isolated"),
+                           ("implement", "read-only"), ("review", "read-only")]:
+            result = self.sampled(role, "job", "--risk", "risky", "--work-mode", mode,
+                                  "--catalog", catalog=catalog)
+            self.assertEqual(result["reason"], "incompatible-work-mode")
+        result = self.sampled("implement", "job", "--risk", "risky", "--work-mode", "isolated",
+                              "--catalog", cpu=98, catalog=catalog)
+        self.assertEqual(result["action"], "queue")
+        self.assertNotIn("launch", result)
+
     def test_coverage_counts_and_redaction(self):
         self.cli("private-role", "private", "--risk", "small")
         self.cli("pm", "private")
@@ -151,6 +193,9 @@ class Allocate(unittest.TestCase):
         self.assertEqual(choose({"codex_private":{"small":"other"}})["action"], "queue")
         route = choose({"codex_private":{"top":"live-choice"}})
         self.assertEqual(route["target"]["model"], "live-choice")
+        implementation = self.sampled("implement", "small", "--risk", "small", "--catalog",
+                                      catalog={"codex_private": {"normal": "N"}})
+        self.assertEqual(implementation["launch"]["isolation"], "worktree")
         self.assertNotIn(b"live-choice", self.state.read_bytes())
 
     def test_duplicate_constraints_never_claim(self):
@@ -400,7 +445,7 @@ class Allocate(unittest.TestCase):
         config["resource_admission"] = enabled
         self.pool.write_text(json.dumps(config))
 
-    def sampled(self, *args, cpu=15):
+    def sampled(self, *args, cpu=15, catalog=None):
         # Exercise the actual CLI and SQLite transaction in independent processes.
         script = """
 import runpy, sys
@@ -413,7 +458,8 @@ resource_gate._sample = lambda: (cpu, 40.0, 'normal')
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
         cmd = [sys.executable, "-IB", "-c", script, str(cpu), TOOL, *args]
-        return json.loads(subprocess.check_output(cmd, env=self.env))
+        payload = json.dumps(catalog).encode() if catalog is not None else None
+        return json.loads(subprocess.check_output(cmd, env=self.env, input=payload))
 
     def test_resources_snapshot_is_read_only(self):
         before = list(self.pool.parent.iterdir())
