@@ -143,6 +143,10 @@ that line as direct work). Put these lines in it:
   every role. Follow the single-wake queue protocol in allocation.md.
   Release on handoff, abandonment or failure. Follow the same opt-in
   sampling, skip and outcome protocol for every child, including reviews.
+  Save a random opaque task key per scoped task in private local notes.
+  Reuse it across implementation, fixes, retries, reviews and verification.
+  Record known categories before preflight and include them with the key
+  and phase per docs/sampling.md. Keep the key out of briefs and paid calls.
 - Pick worker models by the work, not by price: well-defined, mechanical work on the normal tier; ill-defined
   work, design or hard debugging on the top tier, or a worker that spawns researchers first. Keep every chunk
   under about 200k tokens.

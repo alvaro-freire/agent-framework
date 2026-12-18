@@ -28,7 +28,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 |---|---|
 | [`tools/compact-log` and `tools/review-packet`](docs/efficient-workflow.md) | Bounded test diagnostics and commit-pinned review summaries |
 | [`tools/pm-state`](docs/pm-state.md) | PR events and PM rotation |
-| [`tools/dispatch/sample`](docs/sampling.md) | Record handoffs, skips and outcomes after [allocation](docs/allocation.md) |
+| [`tools/dispatch/sample`](docs/sampling.md) | Record handoffs, skips and outcomes after [allocation](docs/allocation.md). Link related launches locally and compare [optional categories](docs/sampling.md#optional-handoff-fields) in [shadow mode](docs/dispatch.md#compare-decisions) |
 | [`tools/dispatch`](docs/dispatch.md) | [Subscription allocation](docs/allocation.md), shadow proposals, capacity signals [T3 activity reports](docs/t3-dispatch-report.md) and [child token usage](docs/t3-token-report.md) |
 | `skills/direct` | `/direct <goal>`: this session directs, it doesn't do |
 | `skills/resume-project` | `/resume-project <name>`: resume a long-running project as its director |

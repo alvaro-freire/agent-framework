@@ -29,6 +29,13 @@ Only `spawn` permits launch with its exact `launch` fields and `constraints`. Wi
 enabled, high local counts alone never block a PM. Verify actual host capabilities
 regardless of vendor. Include the direct skill's PM brief preflight instructions.
 
+For opted-in non-sensitive sampling, recover the original random task key
+from private local notes on resume. Reuse it for related launches across PM
+rotation. Leave prior work unlinked if the key is lost. For new tasks save a
+fresh key locally. Record known categories before preflight and follow
+[handoff order](../../docs/sampling.md#optional-handoff-fields) for the phase
+and fields. Keep keys out of briefs, shared handoffs and paid requests.
+
 ## Where things are
 
 `~/.claude/projects.local.md` (private, not in the framework repo) holds the

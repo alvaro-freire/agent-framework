@@ -21,6 +21,12 @@
   by policy, risk, changed inputs, ambiguity or missing evidence. Always retain required CI.
 - In T3 the top-level director alone registers pending PR checks with `watch_pull_request`.
   Delegates return the PR, head, pending checks, evidence and next action, then exit.
+- For [eligible sampling](sampling.md#optional-handoff-fields), record the
+  proposed tier, effort and known categories before preflight. Generate a
+  random opaque key per scoped task and keep it in private local notes.
+  Use the same `--task-key` with `--phase` set to implement, fix, retry,
+  review, verify or other on each related `sample handoff`. Each spawn
+  keeps its own request ID. Keep task keys out of briefs, PRs and paid calls.
 - Aim for five lines per handoff, one diagnostic per failure and a path to more detail.
   Include material risks and all required structured evidence even when longer.
 

@@ -32,6 +32,12 @@ CLI per `docs/sampling.md`. After confirmed handoff and release use `handoff`
 once per opted-in non-sensitive slot, or `skip` for exclusions. Record actual
 review completion with `outcome` regardless of verdict. Run `reconcile` on
 recovery. Never handwrite sample JSON or retry paid attempts.
+Before preflight note known [categories](../../docs/sampling.md#optional-handoff-fields)
+for each eligible slot. On `sample handoff` reuse the implementation's private
+random `--task-key` with `--phase review --task-kind review` for both slots
+and rechecks. Keep separate request IDs. Use `--phase fix` and `--phase verify`
+for related fixes and verification launches. Never include the key in the
+review packet, reviewer prompts or paid requests.
 Require a fresh context and pin the head. Never turn a blocked slot into a pass.
 
 ## Depth

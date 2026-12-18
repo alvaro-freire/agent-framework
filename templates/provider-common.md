@@ -53,7 +53,12 @@ Reuse explicit approval only for the matching action and scope. Approval
 cannot replace spawn and spawn grants no permissions. Keep both risky reviews.
 
 On every host use the standalone `~/.claude/agent-framework/tools/dispatch/sample`
-commands in `docs/sampling.md` for managed requests. After confirmed handoff
+commands in `docs/sampling.md` for managed requests. For eligible samples
+record known categories before preflight. Keep one random opaque task key
+in private local notes per scoped task. Pass it only to `sample handoff`
+with `--task-key` and the matching `--phase` across implementation, fixes,
+retries, reviews and verification. Keep it out of briefs and paid requests.
+After confirmed handoff
 and release run `handoff` once for opted-in non-sensitive work. Use `skip`
 for exclusions and `outcome` for actual results. On recovery run `reconcile`
 and check pending evidence. Never handwrite sample JSON or retry paid attempts.
