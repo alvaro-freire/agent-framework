@@ -197,6 +197,16 @@ class Allocate(unittest.TestCase):
                                       catalog={"codex_private": {"normal": "N"}})
         self.assertEqual(implementation["launch"]["isolation"], "worktree")
         self.assertNotIn(b"live-choice", self.state.read_bytes())
+        decisions = self.state.with_name("decisions.sqlite3")
+        self.assertNotIn(b"live-choice", decisions.read_bytes())
+        db = sqlite3.connect(decisions)
+        self.addCleanup(db.close)
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()[:32]
+        self.assertEqual(db.execute("SELECT * FROM launch_choices WHERE id=?",
+                                    (digest(route["request_id"]),)).fetchone(),
+                         (digest(route["request_id"]), digest("codex_private"),
+                          digest("live-choice"), "top", "medium", "codex", 0, 0, "pool_balance"))
 
     def test_duplicate_constraints_never_claim(self):
         for flag, first, last in [

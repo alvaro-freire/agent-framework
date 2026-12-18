@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Read-only local accounting of managed child work. Keep reports private."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import runpy
+import sqlite3
+import sys
+from types import SimpleNamespace
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+token = SimpleNamespace(**runpy.run_path(str(HERE / "t3-token-report")))
+allocate = runpy.run_path(str(HERE / "allocate"))
+import dispatch
+
+PREFIX = token.PREFIX
+IMPLEMENT = {"implement", "fix", "retry"}
+PHASES = IMPLEMENT | {"review", "verify", "other"}
+OUTCOMES = ("first_pass", "rework", "failed", "unknown")
+
+
+def digest(value):
+    if not isinstance(value, str) or not re.fullmatch("[a-f0-9]{32}", value):
+        raise ValueError
+    return value
+
+
+def readonly(path):
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    db.execute("BEGIN")
+    return closing(db)
+
+
+def assignments(db):
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    links = dict(db.execute("SELECT id,child_hash FROM child_links"))
+    counts = Counter(links.values())
+    tasks, launches = {}, {}
+    if "task_links" in tables:
+        for trial, task, phase in db.execute("SELECT id,task_hash,phase FROM task_links"):
+            tasks[trial] = digest(task), dispatch._enum(phase, PHASES)
+    if "launch_choices" in tables:
+        for trial, instance, model, tier, effort, vendor, vp, ip, reason in db.execute(
+                "SELECT id,instance_hash,model_hash,tier,effort,vendor,vendor_pin,instance_pin,routing_reason FROM launch_choices"):
+            launches[trial] = dict(instance=digest(instance), model=digest(model) if model else None,
+                                   tier=dispatch._enum(tier, dispatch.TIERS.values()),
+                                   effort=dispatch._enum(effort, dispatch.EFFORT), vendor=dispatch._enum(vendor, ("claude", "codex")),
+                                   vendor_pin=bool(vp), instance_pin=bool(ip),
+                                   routing_reason=dispatch._enum(reason, ("pinned", "review_constraint",
+                                                                         "resource_balance", "pool_balance")))
+    trials = {}
+    for trial, state, result, synthetic in db.execute("SELECT id,state,result,synthetic FROM trials"):
+        if synthetic != 0:
+            tasks.pop(trial, None)
+            continue
+        role = dispatch._enum(json.loads(state)["role"], dispatch.TIERS)
+        trials[trial] = role, result if result in OUTCOMES else "unknown"
+    # Preserve attempted handoffs without a successful shadow observation as gaps.
+    for trial in sorted(tasks.keys() | trials.keys()):
+        role, outcome = trials.get(trial, ("unknown", "unknown"))
+        task, phase = tasks.get(trial, (None, role if role in PHASES else "other"))
+        child = links.get(trial)
+        yield dict(trial=digest(trial), task=task, phase=phase, role=role, outcome=outcome,
+                   requested=launches.get(trial), usage=None, runs=[], gaps=[]), child, counts[child]
+
+
+def action(provider, selection, catalog, requested, started, source):
+    if not isinstance(selection, dict):
+        selection = {}
+    if not started or not provider or ("instanceId" in selection and provider != dispatch._id(selection["instanceId"])):
+        return None
+    model = selection.get("model")
+    options = selection.get("options", [])
+    efforts = [item.get("value") for item in options if isinstance(item, dict)
+               and item.get("id") in ("effort", "reasoningEffort", "reasoning_effort")]
+    effort = efforts[0] if len(efforts) == 1 and efforts[0] in dispatch.EFFORT else "unknown"
+    tiers = [tier for tier, value in catalog.get(provider, {}).items() if value == model]
+    actual = dict(instance=provider, model=dispatch._id(model) if model else None,
+                  tier=tiers[0] if len(tiers) == 1 else "unknown", effort=effort)
+    fields = ("instance", "model", "tier", "effort")
+    known = [k for k in fields if requested and requested[k] and actual[k] not in (None, "unknown")]
+    mismatch = [k for k in known if requested[k] != actual[k]]
+    actual["adherence"] = "different" if mismatch else "match" if len(known) == len(fields) else "unknown"
+    actual["differences"] = mismatch
+    actual["source"] = source
+    return actual
+
+
+def intervals(db, children, args):
+    intervals = defaultdict(list)
+    for table, start in (("subagents", "started_at"), ("runs", "requested_at")):
+        delegation = table == "subagents"
+        field = "child_thread_id" if delegation else "thread_id"
+        cols = {r[1] for r in db.execute(f"PRAGMA table_info({PREFIX}{table})")}
+        provider = "provider_instance_id" if "provider_instance_id" in cols else "NULL"
+        selection = ("json_extract(payload_json,'$.modelSelection'),json_extract(payload_json,'$.startedAt')"
+                     if not delegation and "payload_json" in cols else "NULL,NULL")
+        for thread, left, right, instance, raw, started in db.execute(
+                f"SELECT {field},{start},completed_at,{provider},{selection} FROM {PREFIX}{table}"):
+            if thread not in children:
+                continue
+            row = children[thread]
+            try:
+                begin, end = token.utc(left), token.utc(right) if right else args.until
+                if end < begin:
+                    raise ValueError
+            except ValueError:
+                row["gaps"].append("invalid_interval")
+                continue
+            if not right or begin < args.since or end > args.until:
+                row["gaps"].append("open_or_clipped")
+            if not delegation:
+                selected = action(dispatch._id(instance) if instance else None, json.loads(raw) if raw else {}, args.catalog,
+                                  row["requested"], started, "t3_selection")
+                row["runs"].append(dict(selected=selected, executed=None, fallback_reason="unknown"))
+            intervals[thread].append((begin, end, delegation))
+    return intervals
+
+
+def observe(db, entries, args, diagnostics):
+    parents, owners, counts, roles, _ = token.index(db, args.since, args.until, diagnostics)
+    threads = {dispatch._id(t): t for t in parents}
+    children = {}
+    for row, child, count in entries:
+        thread = threads.get(child)
+        if thread is None:
+            row["gaps"].append("missing_child")
+        elif count != 1 or sum(roles[thread].values()) != 1:
+            row["gaps"].append("ambiguous_assignment")
+        else:
+            children[thread] = row
+            row["repeat_attempts"] = counts[thread]["repeat_attempts"]
+            row["followup_runs"] = counts[thread]["followup_runs"]
+    spans = intervals(db, children, args)
+    refs = defaultdict(list)
+    for ref, threads in owners.items():
+        for thread in threads & children.keys():
+            refs[thread].append(ref)
+    files = token.session_files(Path.home(), owners, args.claude_dir, args.codex_dir)
+    owners_by_file = Counter(path for paths in files.values() for path in paths)
+    for thread, row in children.items():
+        gaps = row["gaps"]
+        runs = [(a, b) for a, b, delegation in spans[thread] if not delegation]
+        if not runs:
+            gaps.append("missing_runs")
+        if not refs[thread]:
+            gaps.append("missing_session")
+        covered = set()
+        usage = Counter()
+        evidence = defaultdict(set)
+
+        def record(vendor, event):
+            if vendor == "claudeAgent":
+                model = event["message"].get("model")
+                source, effort = "assistant_message", "unknown"
+            elif event.get("type") == "turn_context":
+                payload = event["payload"]
+                source, model, effort = "turn_context", payload.get("model"), payload.get("effort")
+            else:
+                return
+            stamp = token.utc(event["timestamp"])
+            if args.since <= stamp < args.until and isinstance(model, str) and model.strip():
+                for i, (a, b) in enumerate(runs):
+                    if a <= stamp <= b:
+                        evidence[i].add((source, model, effort if effort in dispatch.EFFORT else "unknown"))
+
+        for ref in refs[thread]:
+            if len(owners[ref]) != 1 or any(owners_by_file[path] > 1 for path in files[ref]):
+                gaps.append("shared_session")
+                continue
+            errors = Counter()
+            events = token.events(files[ref], ref[0], errors, record)
+            diagnostics.update(errors)
+            if errors:
+                gaps.append("transcript_error")
+            seen = False
+            for stamp, value in events.values():
+                if not args.since <= stamp < args.until:
+                    continue
+                matches = [i for i, (a, b) in enumerate(runs) if a <= stamp <= b]
+                if not matches and (runs or not any(a <= stamp <= b for a, b, _ in spans[thread])):
+                    gaps.append("outside_span")
+                    continue
+                covered.update(matches)
+                usage.update(value)
+                seen = True
+            if not seen:
+                gaps.append("missing_usage")
+        if len(covered) != len(runs):
+            gaps.append("unmeasured_run")
+        if any(b >= c for (_, b), (c, _) in zip(sorted(runs), sorted(runs)[1:])):
+            gaps.append("overlap")
+        for i, run in enumerate(row["runs"]):
+            if i not in covered or len(evidence[i]) != 1 or "overlap" in gaps:
+                continue
+            source, model, effort = next(iter(evidence[i]))
+            # Instance evidence comes from T3, never from a transcript filename.
+            provider = run["selected"]["instance"] if run["selected"] else None
+            run["executed"] = action(provider, dict(model=model, options=[dict(id="effort", value=effort)]),
+                                     args.catalog, row["requested"], True, source)
+        row["usage"] = usage or None
+        row["gaps"] = sorted(set(gaps))
+
+
+def total(rows):
+    result = Counter()
+    for row in rows:
+        result.update(row["usage"] or {})
+    return result or None
+
+
+def summarize(entries, closed):
+    groups = defaultdict(list)
+    for row, _, _ in entries:
+        groups[row["task"], None if row["task"] else row["trial"]].append(row)
+    tasks = []
+    for (task, _), rows in groups.items():
+        impl = [r for r in rows if r["phase"] in IMPLEMENT]
+        primary = [r for r in impl if r["phase"] == "implement"]
+        outcome = primary[0]["outcome"] if len(primary) == 1 else "unknown"
+        complete = (task in closed and len(primary) == 1 and
+                    all(not r["gaps"] and r["outcome"] != "unknown" for r in rows))
+        tasks.append(dict(task=task, closed=task in closed, complete=complete, outcome=outcome,
+                          implementation=total(impl), delivery=total(rows), trials=rows))
+    buckets = {}
+    for outcome in OUTCOMES:
+        subset = [t for t in tasks if t["outcome"] == outcome]
+        buckets[outcome] = dict(tasks=len(subset), measured=sum(bool(t["delivery"]) for t in subset),
+                                complete=sum(t["complete"] for t in subset))
+        for scope in ("implementation", "delivery"):
+            observed = [t[scope]["total"] for t in subset if t[scope]]
+            full = [t[scope]["total"] for t in subset if t["complete"]]
+            buckets[outcome][scope] = dict(observed=sum(observed) if observed else None,
+                                           complete=sum(full) if full else None)
+    return tasks, buckets
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    home = Path.home()
+    parser.add_argument("--db", type=Path, default=home / ".claude/dispatch/decisions.sqlite3")
+    parser.add_argument("--t3-db", type=Path, default=home / ".t3/userdata/statev2.sqlite")
+    parser.add_argument("--catalog", type=Path)
+    parser.add_argument("--closed-tasks", type=Path)
+    parser.add_argument("--since", type=token.utc, default=datetime(1970, 1, 1, tzinfo=timezone.utc))
+    parser.add_argument("--until", type=token.utc, default=datetime.now(timezone.utc))
+    for vendor in ("claude", "codex"):
+        parser.add_argument(f"--{vendor}-dir", type=Path, action="append", default=[])
+    args = parser.parse_args()
+    if args.until <= args.since:
+        raise ValueError
+    if args.catalog:
+        with args.catalog.open() as stream:
+            args.catalog = {dispatch._id(k): v for k, v in allocate["read_catalog"](stream).items()}
+    else:
+        args.catalog = {}
+    closed = json.loads(args.closed_tasks.read_text()) if args.closed_tasks else []
+    if not isinstance(closed, list) or len(set(map(digest, closed))) != len(closed):
+        raise ValueError
+    diagnostics = Counter()
+    with readonly(args.db) as db:
+        entries = list(assignments(db))
+    if set(closed) - {row["task"] for row, _, _ in entries}:
+        raise ValueError
+    with readonly(args.t3_db) as db:
+        observe(db, entries, args, diagnostics)
+    tasks, buckets = summarize(entries, set(closed))
+    print(json.dumps(dict(tasks=tasks, by_outcome=buckets, diagnostics=diagnostics,
+                          since=args.since.isoformat(), until=args.until.isoformat()), sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, RecursionError, AttributeError):
+        sys.exit("Unable to measure. Check private inputs, timestamps and local schemas.")

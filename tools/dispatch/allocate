@@ -58,9 +58,9 @@ def unique_object(pairs):
     return result
 
 
-def read_catalog():
+def read_catalog(stream=sys.stdin):
     try:
-        raw = sys.stdin.read()
+        raw = stream.read()
         catalog = json.loads(raw, object_pairs_hook=unique_object) if raw.strip() else None
     except (ValueError, RecursionError, OSError):
         raise InvalidInput("invalid-catalog-json")
@@ -373,6 +373,10 @@ def allocate(db, args):
         name = min(best.values())[-1]
     else:
         name = min(options)[-1]
+    args.routing_reason = ("pinned" if args.instance or args.vendor else
+                           "review_constraint" if review else
+                           "resource_balance" if resources and args.role == "implement" and claude >= 5
+                           else "pool_balance")
     kind = pool[name][0]
     token = secrets.token_hex(16)
     expires = now + 120
@@ -425,6 +429,16 @@ def observe(args, result):
                 head_hash = dispatch._id(args.head.lower()) if role == "review" else None
                 db.execute("INSERT INTO candidates(id,day,role,risk,head_hash,slot) VALUES(?,?,?,?,?,?)",
                            (dispatch._id(request_id), day, role, args.risk, head_hash, args.slot))
+                target = result["target"]
+                db.execute("""CREATE TABLE IF NOT EXISTS launch_choices(
+                    id TEXT PRIMARY KEY, instance_hash TEXT, model_hash TEXT,
+                    tier TEXT, effort TEXT, vendor TEXT, vendor_pin INTEGER,
+                    instance_pin INTEGER, routing_reason TEXT)""")
+                db.execute("INSERT INTO launch_choices VALUES(?,?,?,?,?,?,?,?,?)",
+                           (dispatch._id(request_id), dispatch._id(target["providerInstanceId"]),
+                            dispatch._id(target["model"]) if "model" in target else None,
+                            result["tier"], next(iter(target["options"].values())),
+                            result["vendor"], bool(args.vendor), bool(args.instance), args.routing_reason))
 
 
 if __name__ == "__main__":
