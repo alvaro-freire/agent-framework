@@ -21,7 +21,7 @@ class Shadow(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict(os.environ, HOME=tmp.name, SHADOW_LIVE="1", SHADOW_JEV_MODEL="private",
+        env = patch.dict(os.environ, HOME=tmp.name, SHADOW_LIVE="1", SHADOW_TYPED_RATES="0", SHADOW_JEV_MODEL="private",
                          TYPESAFE_API_KEY="secret", CLOUDFLARE_API_TOKEN="secret",
                          CLOUDFLARE_ACCOUNT_ID="a"*32, SHADOW_CF_MODEL="@cf/cloudflare/private")
         env.start()
@@ -148,6 +148,62 @@ class Shadow(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call("predict", source="clef")
         self.assertEqual(self.call("report")["failures"], [dict(reason="weekly-cap", source="clef", count=1)])
+        self.check.assert_not_called()
+        self.web.assert_not_called()
+
+    def test_typed_reservations_and_replays(self):
+        os.environ["SHADOW_TYPED_RATES"] = "1"
+        for source, cost in (("clef", 156), ("jev", 173)):
+            body = self.body if source == "jev" else dict(success=True, result=self.body)
+            self.response.read.return_value = json.dumps(body).encode()
+            for _ in range(2):
+                self.call("predict", source=source)
+            self.assertEqual(self.check.call_args.args[0][3:5], [f"0.{cost:06d}", "--record"])
+            self.assertEqual(self.call("report")["budget"][source], dict(
+                limit_microusd=1500000, used_microusd=cost, remaining_microusd=1500000-cost))
+        self.assertEqual(self.call("report")["budget"]["shared"]["used_microusd"], 329)
+        self.assertEqual(self.web.call_count, 2)
+        self.assertEqual(self.check.call_count, 2)
+
+    @patch("time.time", return_value=1000000)
+    def test_legacy_migration_limits_and_rolloff(self, clock):
+        os.environ["SHADOW_TYPED_RATES"] = "1"
+        with self.db:
+            self.db.execute("DROP TABLE reservation_costs")
+            self.db.executemany("INSERT INTO suggestions VALUES(?,'jev',NULL,395200)",
+                                [(i,) for i in range(150)])
+        with self.assertRaises(ValueError):
+            self.call("predict", source="jev")
+        self.assertEqual(self.call("report")["budget"]["jev"]["remaining_microusd"], 0)
+        with self.db:
+            self.db.executemany("INSERT INTO suggestions VALUES(?,'jev',NULL,395200)",
+                                [(i,) for i in range(150, 300)])
+        with self.assertRaises(ValueError):
+            self.call("predict", source="clef")
+        self.check.assert_not_called()
+        self.web.assert_not_called()
+        clock.return_value += 1
+        self.assertEqual(self.call("report")["budget"]["shared"]["remaining_microusd"], 3000000)
+        self.response.read.return_value = json.dumps(self.body).encode()
+        self.call("predict", source="jev")
+
+    def test_typed_denial_consumes_reservation(self):
+        os.environ["SHADOW_TYPED_RATES"] = "1"
+        self.check.side_effect = subprocess.CalledProcessError(1, "check")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.call("predict", source="clef")
+        with self.assertRaises(ValueError):
+            self.call("predict", source="clef")
+        self.assertEqual(self.call("report")["budget"]["shared"]["used_microusd"], 156)
+        self.check.assert_called_once()
+        self.web.assert_not_called()
+
+    def test_oversize_payload(self):
+        os.environ["SHADOW_TYPED_RATES"] = "1"
+        with patch.dict(shadow["QUESTIONS"]["tier"], instructions="x"*2048):
+            with self.assertRaises(ValueError):
+                self.call("predict", source="jev")
+        self.assertEqual(self.call("report")["budget"]["shared"]["used_microusd"], 0)
         self.check.assert_not_called()
         self.web.assert_not_called()
 

@@ -190,8 +190,22 @@ Both use fixed HTTPS destinations with no redirects. A private operator
 wrapper can run `request` and then `predict` for the same ID after handoff,
 with `outcome` passed through unchanged. No wrapper is installed by default.
 
-Each live attempt reserves $0.01 against $3 per rolling seven days across
-both providers on this host, then runs the engineering-platform daily
-spend check with `--record`. Any failure stops the call. A failed check,
+Use [managed sampling](sampling.md) to derive role and risk from a spawn.
+Re-pin the private wrapper to reviewed tool digests after upgrades.
+
+The shared host limit is $3 per rolling seven days. The default reservation
+is $0.01 per live attempt. Only a private wrapper with a verified mapping
+and current input-only prices should set `SHADOW_TYPED_RATES=1` for
+`predict` and `report`. This adds a $1.50 rolling limit per provider.
+Clef at $0.038 and Jev at $0.042 per million input tokens reserve $0.000156
+and $0.000173 respectively, rounding 4,096 tokens up to whole microdollars.
+The serialized request is limited to 2,048 bytes. Revert to the default
+if the mapping, rates or free output terms change.
+
+The report's `budget` gives used, limit and remaining microdollars for
+each source and the shared pool. Both limits must cover the attempt.
+Old reservations without a stored cost still count at the full cent.
+After reserving locally the tool runs the engineering-platform daily
+spend check with `--record` for that same amount. Any failure stops the call. A failed check,
 timeout or crash can consume a reservation. Never retry a missing prediction
 under another ID. Keep the same HOME and database throughout the experiment.
