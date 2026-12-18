@@ -38,7 +38,10 @@ noisy non-sensitive check with pipefail. Use `--checks` for JSON name,state
 summaries per `~/.claude/agent-framework/docs/efficient-workflow.md`.
 PMs use `~/.claude/agent-framework/tools/pm-state` per
 `~/.claude/agent-framework/docs/pm-state.md` to save checkpoints and queue
-PR watches by URL and full SHA. In T3 only the top-level director calls
+PR watches by URL and full SHA. On recovery the director runs
+`~/.claude/agent-framework/tools/pm-health` once as a standalone command.
+Unknown or possibly stale records need live verification. Only the current
+PM records completion per `docs/pm-state.md` once all watches are done. In T3 only the top-level director calls
 `watch_pull_request`. Children hand off and exit without polling. Recover
 pending work by original director ID and route wakes by current PM and head.
 At 120000 active context tokens checkpoint for fresh PM rotation through

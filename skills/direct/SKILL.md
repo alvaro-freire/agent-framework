@@ -54,6 +54,18 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
 
 Use `~/.claude/agent-framework/tools/pm-state` per
 `~/.claude/agent-framework/docs/pm-state.md` for PR events and PM rotation.
+Run this standalone read once per recovery. Skip it if already run on resume.
+
+```bash
+~/.claude/agent-framework/tools/pm-health
+```
+
+Treat unknown or unavailable data as missing evidence. Verify possibly stale
+ownership against live work before acting. A health finding never authorizes
+replacement or closure. Only the current PM records completion, once all
+watches are done and checkpoint evidence is current. Use the latest revision
+with [`pm-state finish KEY DIRECTOR PM REVISION`](../../docs/pm-state.md).
+
 Only `spawn` permits launch. Use its exact `launch` fields once, add the brief as
 `task` and honor `constraints`. Never insert a local project ID. Risky PMs coordinate
 only. Operation permissions and the two independent reviews still apply. Join existing work on `join`,

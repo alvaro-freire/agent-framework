@@ -29,7 +29,7 @@ Every tool call in a director session is one of three kinds:
               except preview/device; ToolSearch, Skill, TodoWrite,
               AskUserQuestion, waits. Every tool with a `command` (Bash,
               Monitor, PowerShell) gets the shell checks. Only Bash gets the
-              standalone forms in docs/allocation.md for claude-inflight,
+              standalone forms in docs/allocation.md for claude-inflight, pm-health,
               PM allocation, lease release and role-checked PM sampling.
               The only other free ~/.claude/bin script is slack-wait.sh.
               `python3 -I -` / `python3 -I -c`
@@ -541,7 +541,7 @@ def valid_pm_catalog(data):
 
 
 def pm_bookkeeping(command):
-    if command == "~/.claude/bin/claude-inflight":
+    if command in ("~/.claude/bin/claude-inflight", "~/.claude/agent-framework/tools/pm-health"):
         return True
     if re.fullmatch(re.escape(DISPATCH) + r"allocate release [a-f0-9]{32}", command):
         return True
