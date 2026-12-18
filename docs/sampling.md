@@ -7,8 +7,12 @@ launch on the allocation host. The flags attest to those two checks. The
 allocator tracks no per-candidate release receipt. Include the exact child
 thread ID when known, including any percent escapes. Otherwise omit that option.
 
+These PM examples use a final `--pm-only` for director bookkeeping. It verifies
+the stored candidate role. Omit it for all other roles. Reconciliation counts
+as own work, as do raw JSON sampling commands.
+
 ```sh
-~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --pm-only
 ```
 
 The helper looks up role and risk locally. Scope is single, multi or cross_repo.
@@ -28,8 +32,8 @@ a wrapper failure. Use first_pass, rework or failed per the [guide](dispatch.md)
 Omit unknown token counts.
 
 ```sh
-~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID sensitive
-~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID rework --tokens 8200
+~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID sensitive --pm-only
+~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID rework --tokens 8200 --pm-only
 ~/.claude/agent-framework/tools/dispatch/sample reconcile
 ~/.claude/agent-framework/tools/dispatch/sample reconcile --apply
 ```

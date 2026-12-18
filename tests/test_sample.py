@@ -63,6 +63,26 @@ print("private diagnostics", file=sys.stderr)
         self.cli("outcome", REQUEST, "failed", error=True)
         self.assertEqual(self.db.execute("SELECT result,tokens FROM trials").fetchone(), ("rework", 123))
 
+    def test_pm_only_rejects_review_before_side_effects(self):
+        self.cli(*HANDOFF, "--pm-only", error=True)
+        self.cli("skip", REQUEST, "sensitive", "--pm-only", error=True)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.db.execute("SELECT skip FROM candidates").fetchone(), (None,))
+        self.assertFalse(self.db.execute("SELECT 1 FROM sqlite_master WHERE name='sample_attempts'").fetchone())
+        self.cli(*HANDOFF)
+        self.cli("outcome", REQUEST, "failed", "--pm-only", error=True)
+        self.assertEqual(self.db.execute("SELECT result FROM trials").fetchone(), (None,))
+
+    def test_pm_only_lifecycle(self):
+        other = "b" * 32
+        with self.db:
+            self.db.execute("UPDATE candidates SET role='pm'")
+            self.db.execute("INSERT INTO candidates VALUES(?,'day','pm',NULL,'small')",
+                            (hashlib.sha256(other.encode()).hexdigest()[:32],))
+        self.assertTrue(self.cli(*HANDOFF, "--pm-only")["sampled"])
+        self.assertTrue(self.cli("outcome", REQUEST, "failed", "--pm-only")["recorded"])
+        self.assertTrue(self.cli("skip", other, "abandoned", "--pm-only")["recorded"])
+
     def test_invalid_and_skipped(self):
         for arg in ("--released", "--non-sensitive"):
             self.cli(*(v for v in HANDOFF if v != arg), error=True)

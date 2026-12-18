@@ -348,18 +348,14 @@ class DirectorGuard(HookCase):
             return f"echo '{json.dumps(payload)}' | {target}"
 
         for cmd in [
-            scoped, handoff, handoff + " --child-thread-id thread:123%3A",
-            dispatch + "sample skip " + token + " sensitive",
-            dispatch + "sample outcome " + token + " rework --tokens 20",
+            scoped, handoff + " --pm-only", handoff + " --child-thread-id thread:123%3A --pm-only",
+            dispatch + "sample skip " + token + " sensitive --pm-only",
+            dispatch + "sample outcome " + token + " rework --tokens 20 --pm-only",
             state + "show key", state + "pending director", state + "armed key director " + token,
             state + "event key director " + token + " " + "a"*40, state + "rotate key director old new",
             pm, r"printf '%s\n' '{}' | " + dispatch + "allocate pm x --risk risky --catalog",
             pm.replace("--vendor claude", "--instance claudeAgent_2 --head " + "a" * 40),
-            "~/.claude/bin/claude-inflight", release, pipe(sample),
-            pipe(dict(sample, child_thread_id="thread:delegated-task:command%3Amcp%3A1")),
-            pipe(dict(request_id=token, result="first_pass", tokens=8200), wrapper + " outcome"),
-            pipe(dict(request_id=token, result="failed"), wrapper + " outcome"),
-            pipe(dict(request_id=token, reason="unavailable"), dispatch + "shadow skip"),
+            "~/.claude/bin/claude-inflight", release,
         ]:
             with self.subTest(cmd=cmd):
                 inp = dict(command=cmd, description="PM handoff", timeout=1000, run_in_background=False)
@@ -369,7 +365,15 @@ class DirectorGuard(HookCase):
 
         for cmd in [
             scoped.replace("coordination", "isolated"), scoped.replace(" pm ", " debug "),
-            scoped + " && true", handoff + " --child-thread-id $(id)", handoff.replace("--released ", ""),
+            scoped + " && true", handoff + " --child-thread-id $(id) --pm-only",
+            handoff.replace("--released ", "") + " --pm-only", handoff, handoff + " --pm-on",
+            dispatch + "sample skip " + token + " sensitive",
+            dispatch + "sample outcome " + token + " rework --tokens 20",
+            pipe(sample),
+            pipe(dict(sample, child_thread_id="thread:delegated-task:command%3Amcp%3A1")),
+            pipe(dict(request_id=token, result="first_pass", tokens=8200), wrapper + " outcome"),
+            pipe(dict(request_id=token, result="failed"), wrapper + " outcome"),
+            pipe(dict(request_id=token, reason="unavailable"), dispatch + "shadow skip"),
             dispatch + "sample reconcile --apply", state + "save key director pm",
             state + "show key && true", state + "event key director " + token + " HEAD",
             pm.replace(" pm ", " implement "), pm.replace("--risk small ", ""),

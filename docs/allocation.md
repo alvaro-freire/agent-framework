@@ -339,10 +339,14 @@ Keep observed checks, fixes, totals and later PR follow-up in the separate
 [private evidence file](evaluation.md#optional-private-evidence) when known.
 Never send this evidence to prediction providers.
 
+These PM examples use a final `--pm-only` for director bookkeeping. It verifies
+the stored candidate role. Omit it for all other roles. Reconciliation counts
+as own work, as do raw JSON sampling commands.
+
 ```sh
 # Substitute the spawn request ID and actual values. Omit --child-thread-id if unknown.
-~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD
-~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --pm-only
+~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200 --pm-only
 ```
 
 Record first_pass, rework or failed as defined in the guide, omitting
@@ -365,7 +369,7 @@ unsampled spawn record one local skip using `sensitive`, `abandoned` or
 recorded before a wrapper failure, still record the actual outcome locally.
 
 ```sh
-~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID unavailable
+~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID unavailable --pm-only
 ~/.claude/agent-framework/tools/dispatch/shadow report
 ```
 

@@ -33,6 +33,7 @@ def arguments():
         for name in ("handoff", "skip", "outcome", "reconcile")]
     for command in (handoff, skip, outcome):
         command.add_argument("request_id")
+        command.add_argument("--pm-only", action="store_true", help="require a stored PM candidate")
     handoff.add_argument("--released", action="store_true", required=True)
     handoff.add_argument("--non-sensitive", action="store_true", required=True)
     handoff.add_argument("--scope", required=True, choices=["single", "multi", "cross_repo"])
@@ -86,6 +87,8 @@ def record(db, args):
     row = db.execute("SELECT role,risk,skip FROM candidates WHERE id=?", (key,)).fetchone()
     if not row:
         raise Problem("Unknown spawn. Check the original request ID on the allocation host.")
+    if args.pm_only and row[0] != "pm":
+        raise Problem("Director sampling requires a PM spawn request ID.")
     if args.command == "skip":
         return local("skip", request_id=args.request_id, reason=args.reason)
     if args.command == "outcome":

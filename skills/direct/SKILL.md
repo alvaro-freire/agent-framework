@@ -90,10 +90,12 @@ thread ID (omit if unknown) and classifications. Record the actual outcome later
 for `sensitive`, `abandoned` or `unavailable`. Without a request ID omit all three.
 Predictions never change routing.
 
+Keep `--pm-only` last for director bookkeeping. The sampler checks the stored PM role.
+
 ```bash
-~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD
-~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200
-~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID unavailable
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --pm-only
+~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200 --pm-only
+~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID unavailable --pm-only
 ```
 
 ## Coordination
