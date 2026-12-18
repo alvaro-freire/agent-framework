@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Aggregate one UTC closure day from private, local evidence only."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+WEEK = timedelta(days=7)
+FIELDS = set("task scope closed_at accepted fully_linked first_pass issue_at pr merged_at "
+             "review_rounds regression_7d checked_at human_interventions".split())
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def digest(value):
+    require(re.fullmatch("[a-f0-9]{32}", value))
+    return value
+
+
+def count(value):
+    require(type(value) is int and 0 <= value < 2**63)
+    return value
+
+
+def stamp(value):
+    time = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    require(time.utcoffset() == timedelta(0))
+    return time
+
+
+def unique(pairs):
+    require(len(pairs) == len(dict(pairs)))
+    return dict(pairs)
+
+
+def load(path, lines=False):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    with path.open() as stream:
+        if lines:
+            return [json.loads(line, object_pairs_hook=unique) for line in stream]
+        return json.load(stream, object_pairs_hook=unique)
+
+
+def closures(path, now):
+    tasks, prs = {}, set()
+    for row in load(path, lines=True):
+        require(row.keys() == FIELDS and row["scope"] == "implementation")
+        task = digest(row["task"])
+        closed = stamp(row["closed_at"])
+        require(closed <= now)
+        for key in ("accepted", "fully_linked"):
+            require(type(row[key]) is bool)
+        for key in ("first_pass", "regression_7d"):
+            require(row[key] is None or type(row[key]) is bool)
+        require(not row["first_pass"] or row["accepted"])
+        for key in ("human_interventions", "review_rounds"):
+            if row[key] is not None:
+                count(row[key])
+        if row["issue_at"] is not None:
+            require(stamp(row["issue_at"]) <= closed)
+        if row["pr"] is None:
+            require(row["review_rounds"] is None and row["merged_at"] is None)
+        else:
+            digest(row["pr"])
+        if row["merged_at"] is not None:
+            merged = stamp(row["merged_at"])
+            require(row["accepted"] and merged <= closed)
+            require(row["issue_at"] is None or stamp(row["issue_at"]) <= merged)
+        require((row["regression_7d"] is None) == (row["checked_at"] is None))
+        if row["checked_at"] is not None:
+            require(row["merged_at"] is not None and
+                    stamp(row["merged_at"]) + WEEK <= stamp(row["checked_at"]) <= now)
+        if task in tasks:
+            require(tasks[task] == row)
+            continue
+        if row["pr"] is not None:
+            require(row["pr"] not in prs)
+            prs.add(row["pr"])
+        tasks[task] = row
+    return tasks
+
+
+def measured(data, records, now):
+    until = stamp(data["until"])
+    require(stamp(data["since"]) < until <= now)
+    require(all(stamp(r["closed_at"]) <= until for r in records.values()))
+    require(type(data["tasks"]) is list)
+    groups, seen, unlinked = {}, set(), 0
+    for group in data["tasks"]:
+        rows = group["trials"]
+        require(type(rows) is list and rows)
+        for row in rows:
+            key = digest(row["trial"])
+            require(key not in seen and row["task"] == group["task"])
+            seen.add(key)
+        require(type(group["complete"]) is bool and type(group["closed"]) is bool)
+        if group["task"] is None:
+            require(not group["complete"] and not group["closed"])
+            unlinked += len(rows)
+            continue
+        task = digest(group["task"])
+        require(task not in groups)
+        groups[task] = None
+        record = records.get(task)
+        require(not group["closed"] or (record and record["fully_linked"]))
+        impl = [r for r in rows if r["phase"] in ("implement", "fix", "retry")]
+        if record and record["first_pass"]:
+            require(all(r["phase"] == "implement" and r["outcome"] in ("first_pass", "unknown")
+                        for r in impl))
+        if group["complete"]:
+            require(group["closed"] and sum(r["phase"] == "implement" for r in impl) == 1)
+            require(all(r["gaps"] == [] and r["outcome"] in ("first_pass", "rework", "failed")
+                        and r["phase"] in ("implement", "fix", "retry", "review", "verify", "other")
+                        for r in rows))
+            for field, subset in (("implementation", impl), ("delivery", rows)):
+                require(count(group[field]["total"]) == sum(count(r["usage"]["total"]) for r in subset))
+            groups[task] = {field: group[field]["total"] for field in ("implementation", "delivery")}
+    return groups, unlinked
+
+
+def exhausted(path, start):
+    if not path:
+        return None
+    data = load(path)
+    require(stamp(data["since"]) == start and stamp(data["until"]) == start + timedelta(days=1))
+    totals, seen = {}, set()
+    require(type(data["instances"]) is list)
+    for row in data["instances"]:
+        vendor, instance = row["vendor"], row["instance"]
+        require(vendor in ("claude", "codex") and (vendor, instance) not in seen)
+        if instance != "unknown":
+            digest(instance)
+        seen.add((vendor, instance))
+        totals[vendor] = totals.get(vendor, 0) + count(row["errors"].get("exhausted", 0))
+    return totals
+
+
+def metric(values, eligible):
+    return dict(eligible=eligible, known=len(values), missing=eligible-len(values),
+                total=sum(values) if values else None,
+                mean=sum(values)/len(values) if values else None)
+
+
+def daily(rows, groups, now):
+    accepted = [r for r in rows if r["accepted"]]
+    prs = [r for r in rows if r["pr"] is not None]
+    merged = [r for r in prs if r["merged_at"] is not None]
+    mature = [r for r in merged if stamp(r["merged_at"]) + WEEK <= now]
+
+    def known(key, cohort):
+        return metric([r[key] for r in cohort if r[key] is not None], len(cohort))
+
+    def tokens(scope):
+        return metric([groups[r["task"]][scope] for r in accepted
+                       if groups.get(r["task"]) is not None], len(accepted))
+
+    return dict(closed=len(rows), accepted=len(accepted), prs=len(prs), merged=len(merged),
+                accepted_without_measure=sum(r["task"] not in groups for r in accepted),
+                implementation_tokens=tokens("implementation"), delivery_tokens=tokens("delivery"),
+                issue_to_merge_hours=metric([(stamp(r["merged_at"]) - stamp(r["issue_at"])).total_seconds()/3600
+                                             for r in merged if r["issue_at"] is not None], len(merged)),
+                first_pass=known("first_pass", accepted), review_rounds=known("review_rounds", prs),
+                immature_merges=len(merged)-len(mature), regression_7d=known("regression_7d", mature),
+                human_interventions=known("human_interventions", rows))
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "Invalid arguments. See --help.\n")
+
+
+def main():
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--closures", type=Path, required=True)
+    parser.add_argument("--measure", type=Path, required=True)
+    parser.add_argument("--dispatch", type=Path)
+    parser.add_argument("--as-of", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--day")
+    mode.add_argument("--closed-tasks", action="store_true")
+    args = parser.parse_args()
+    now = stamp(args.as_of)
+    require(now <= datetime.now(timezone.utc))
+    records = closures(args.closures, now)
+    groups, unlinked = measured(load(args.measure), records, now)
+    if args.closed_tasks:
+        require(not args.dispatch)
+        return sorted(k for k in groups if k in records and records[k]["fully_linked"])
+    start = datetime.strptime(args.day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    require(start + timedelta(days=1) <= now)
+    rows = [r for r in records.values() if stamp(r["closed_at"]).date() == start.date()]
+    return dict(day=start.date().isoformat(), as_of=now.isoformat(), scope="implementation",
+                **daily(rows, groups, now), exhausted_runs=exhausted(args.dispatch, start),
+                snapshot_unlinked_trials=unlinked, snapshot_without_closure=len(groups.keys()-records.keys()))
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(), sort_keys=True))
+    except (OSError, ValueError, OverflowError, TypeError, KeyError, AttributeError, RecursionError):
+        sys.exit("Invalid private inputs. Check permissions, scope, UTC dates and evidence consistency.")
