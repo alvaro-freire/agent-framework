@@ -76,6 +76,13 @@ class Capture:
         return chunk
 
 
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
 def checks(stream):
     data = bytearray()
     while True:
@@ -87,7 +94,7 @@ def checks(stream):
     try:
         if len(data) > LIMIT:
             raise ValueError
-        rows = json.loads(data)
+        rows = json.loads(data, object_pairs_hook=unique_fields)
         if not isinstance(rows, list) or not rows:
             raise ValueError
     except (ValueError, RecursionError):
@@ -115,7 +122,10 @@ def checks(stream):
     for group, entries in samples.items():
         for entry in entries:
             print(group, entry)
-    return 2 if counts["unknown"] else 1 if counts["fail"] else 0
+    for group, code in (("unknown", 2), ("fail", 1), ("pending", 8), ("skip", 3)):
+        if counts[group]:
+            return code
+    return 0
 
 
 def main():

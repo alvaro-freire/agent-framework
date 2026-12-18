@@ -70,7 +70,7 @@ class CompactLog(unittest.TestCase):
 
     def test_check_summary(self):
         rows = [{"name": "build", "state": "SUCCESS"}] * 1000
-        for state, code in [("PENDING", 0), ("FAILURE", 1), ("NEW", 2)]:
+        for state, code in [("PENDING", 8), ("FAILURE", 1), ("NEW", 2)]:
             rows.append({"name": "test", "state": state})
             result = subprocess.run([TOOLS / "compact-log", "--checks"],
                                     input=json.dumps(rows).encode(), capture_output=True)
@@ -78,7 +78,12 @@ class CompactLog(unittest.TestCase):
             self.assertIn(b"pass=1000", result.stdout)
             self.assertIn(state.encode(), result.stdout)
             self.assertLess(len(result.stdout), 8192)
-        for payload in (b"[]", b"error", b"[null]"):
+        for state, code in [("SUCCESS", 0), ("SKIPPED", 3), ("NEUTRAL", 3)]:
+            payload = json.dumps([{"name": "build", "state": state}]).encode()
+            result = subprocess.run([TOOLS / "compact-log", "--checks"], input=payload, capture_output=True)
+            self.assertEqual(result.returncode, code)
+        for payload in (b"[]", b"error", b"[null]",
+                        b'[{"name":"a","state":"FAILURE","state":"SUCCESS"}]'):
             result = subprocess.run([TOOLS / "compact-log", "--checks"], input=payload, capture_output=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn(b"unknown", result.stdout)

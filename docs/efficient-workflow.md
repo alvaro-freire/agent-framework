@@ -44,8 +44,8 @@ For a one-time CI summary use
 `(set -o pipefail; gh pr checks PR --json name,state | ~/.claude/agent-framework/tools/compact-log --checks)`.
 The filter reports counts and up to five examples each for failed, unknown
 and pending states. Exit 2 flags unknown states or empty, invalid or oversized
-JSON. Exit 1 flags failures without unknowns. Exit 0 can include pending
-checks. Verify live required checks independently before any decision.
+JSON including duplicate keys. Otherwise failure exits 1, pending exits 8,
+then skipped or neutral exits 3 in that priority order. Only all-success exits 0. Verify live required checks independently before any decision.
 Use [PM state](pm-state.md) to hand off T3 watches without child polling.
 
 ## Review packet
