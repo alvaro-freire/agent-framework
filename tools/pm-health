@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Read-only PM lifecycle diagnostics. See docs/pm-state.md."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+PREFIX = "orchestration_v2_projection_"
+
+
+def ref(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError
+    return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+def checked(value):
+    if not re.fullmatch("[0-9a-f]{32}", value):
+        raise ValueError
+    return value
+
+
+def snapshot(path, reader):
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            return reader(db)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+
+
+def children(db):
+    # Reject reuse, inconsistent terminal states and self-links.
+    statuses = {}
+    for child, parent, state, ended, count, ordinal, run_state, done, runs in db.execute(f"""
+        WITH sub AS (
+          SELECT child_thread_id AS child,thread_id,status,completed_at,count(*) AS n
+          FROM {PREFIX}subagents WHERE child_thread_id IS NOT NULL GROUP BY child_thread_id
+        ), turns AS (
+          SELECT thread_id,ordinal,status,completed_at,count(*) AS n
+          FROM {PREFIX}runs GROUP BY thread_id
+        )
+        SELECT child,sub.thread_id,sub.status,sub.completed_at,sub.n,
+               turns.ordinal,turns.status,turns.completed_at,turns.n
+        FROM sub LEFT JOIN turns ON turns.thread_id=child
+    """):
+        if count != 1 or runs != 1 or ordinal != 1 or not parent or parent == child:
+            continue
+        if state == run_state and state in ("completed", "failed") and ended and done:
+            statuses[ref(child)] = "terminal"
+        elif state == run_state == "running" and ended is None and done is None:
+            statuses[ref(child)] = "running"
+    return statuses
+
+
+def outcomes(db, statuses):
+    findings = defaultdict(list)
+    for trial, child in db.execute("""
+        SELECT t.id,l.child_hash FROM trials t LEFT JOIN (
+            SELECT id,child_hash FROM child_links GROUP BY child_hash HAVING count(*)=1
+        ) l USING(id) WHERE t.synthetic=0 AND t.result IS NULL
+    """):
+        state = statuses.get(checked(child)) if child is not None else None
+        issue = {"terminal": "missing_outcome", "running": "in_progress"}.get(state, "unknown")
+        findings[issue].append(checked(trial))
+    return groups(findings)
+
+
+def groups(findings):
+    return {name: dict(count=len(values), refs=sorted(values)) for name, values in findings.items()}
+
+
+def assignments(db, statuses):
+    findings, owners = defaultdict(list), defaultdict(set)
+    counts = Counter(active=0, finished=0)
+    for key, raw in db.execute("SELECT key,data FROM tasks"):
+        task = json.loads(raw)
+        if task["key"] != key or type(task.get("finished", False)) is not bool:
+            raise ValueError
+        if task.get("finished"):
+            counts["finished"] += 1
+            continue
+        counts["active"] += 1
+        token = ref(key)
+        if "task_hash" in task:
+            owners["task", checked(task["task_hash"])].add(token)
+        pending = False
+        for url, item in task["watches"].items():
+            owners["pr", ref(url.lower())].add(token)
+            action = item["action"]
+            if action != "done":
+                pending = True
+                name = {"watch": "unregistered", "waiting": "waiting", "deliver": "unacknowledged"}[action]
+                findings[name].append(token)
+        active = task.get("context", {}).get("active_tokens")
+        if type(active) is not int or active < 0:
+            findings["context_unknown"].append(token)
+        elif active >= 120000:
+            findings["rotation_due"].append(token)
+            if task["context"]["action"] == "defer":
+                findings["deferred"].append(token)
+        status = statuses.get(ref(task["pm"]))
+        if status is None:
+            findings["pm_unknown"].append(token)
+        elif status == "terminal" and not pending:
+            findings["possibly_stale"].append(token)
+    duplicates = [dict(kind=kind, ref=binding, assignments=sorted(keys))
+                  for (kind, binding), keys in sorted(owners.items()) if len(keys) > 1]
+    return dict(counts=counts, findings=groups(findings), duplicate_ownership=duplicates)
+
+
+def main():
+    home = Path.home()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, default=home / ".claude/pm-state/state.sqlite3")
+    parser.add_argument("--t3", type=Path, default=home / ".t3/userdata/statev2.sqlite")
+    parser.add_argument("--decisions", type=Path, default=home / ".claude/dispatch/decisions.sqlite3")
+    args = parser.parse_args()
+    statuses = snapshot(args.t3, children)
+    tasks = snapshot(args.state, lambda db: assignments(db, statuses or {}))
+    trials = snapshot(args.decisions, lambda db: outcomes(db, statuses or {}))
+    print(json.dumps(dict(t3_available=statuses is not None, assignments=tasks, pending_trials=trials),
+                     sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

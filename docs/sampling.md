@@ -19,10 +19,45 @@ The helper looks up role and risk locally. Scope is single, multi or cross_repo.
 Choose routine, moderate or novel for complexity. The aliases simple and
 complex map to routine and novel. Choose small, normal or top and low,
 medium or high for the parent proposal. Never supply briefs or credentials.
+
+### Optional handoff fields
+
+Use one random opaque `--task-key` across a task's original launch, fixes,
+retries, reviews and verification. Generate a fresh key for unrelated work.
+Use 1–256 ASCII letters, digits, underscores, dots, colons, percent signs
+or hyphens, starting with a letter, digit or underscore. With a key, supply
+`--phase implement|fix|retry|review|verify|other`. The default matches implement
+and review roles and is other otherwise. Without a key the launch stays
+unlinked. Only the key hash and phase are saved alongside the request hash,
+in local `task_links`. Both stay out of wrapper input and provider state.
+
+For director bookkeeping put the key and phase after any child ID, then
+the following optional flags in table order before the final `--pm-only`.
+Choose only what is known before handoff. These categories **are sent to
+providers** on paid predictions. Omit unknowns. Never classify sensitive
+work, even as elevated. Use the local sensitive skip below.
+
+| Flag | Allowed values | Meaning |
+| --- | --- | --- |
+| `--task-kind` | feature, bugfix, refactor, docs, test, review, research, design, coordination, other | Main activity |
+| `--file-band` | none, one, few, many | Expected files touched, few means 2–5 |
+| `--spec-clarity` | clear, partial, unclear | Acceptance criteria |
+| `--tests` | present, absent, unknown | Existing relevant coverage |
+| `--familiarity` | low, medium, high | Prior familiarity with this area |
+| `--dependencies` | none, few, many | External dependencies, few means 1–3 |
+| `--prior-attempts` | none, one, multiple | Earlier attempts on this task |
+| `--sensitivity` | ordinary, elevated | Consequences of errors for eligible work |
+| `--reasoning` | low, medium, high | Expected reasoning depth |
+| `--verification` | none, manual, automated, both | Planned checks |
+
+### Recording and recovery
+
 The private executable `~/.claude/dispatch/clef-shadow` opts into
 [paid comparisons](dispatch.md#paid-prediction-opt-in). The helper claims the
 hashed ID before invoking it, suppresses wrapper output and records unavailable
-when no trial was created. Wrapper completion does not guarantee a prediction.
+when no trial was created. Shadow rejects inputs above 4096 bytes and
+provider requests above 2048 bytes before spending. For a size rejection,
+check local coverage and missing predictions, then continue without retrying. Wrapper completion does not guarantee a prediction.
 Keep working regardless of the result. Never retry a paid attempt or use
 a prediction for routing. Never sample joins, queues or missing IDs.
 

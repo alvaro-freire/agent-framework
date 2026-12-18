@@ -25,9 +25,28 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
 
 Use `~/.claude/agent-framework/tools/pm-state` per
 `~/.claude/agent-framework/docs/pm-state.md` for PR events and PM rotation.
+Run this standalone read once per recovery. Skip it if already run on resume.
+
+```bash
+~/.claude/agent-framework/tools/pm-health
+```
+
+Treat unknown or unavailable data as missing evidence. Verify possibly stale
+ownership against live work before acting. A health finding never authorizes
+replacement or closure. Only the current PM records completion, once all
+watches are done and checkpoint evidence is current. Use the latest revision
+with [`pm-state finish KEY DIRECTOR PM REVISION`](../../docs/pm-state.md).
+
 Only `spawn` permits launch with its exact `launch` fields and `constraints`. With `resource_admission` or `pm_advisory_concurrency`
 enabled, high local counts alone never block a PM. Verify actual host capabilities
 regardless of vendor. Include the direct skill's PM brief preflight instructions.
+
+For opted-in non-sensitive sampling, recover the original random task key
+from private local notes on resume. Reuse it for related launches across PM
+rotation. Leave prior work unlinked if the key is lost. For new tasks save a
+fresh key locally. Record known categories before preflight and follow
+[handoff order](../../docs/sampling.md#optional-handoff-fields) for the phase
+and fields. Keep keys out of briefs, shared handoffs and paid requests.
 
 ## Where things are
 

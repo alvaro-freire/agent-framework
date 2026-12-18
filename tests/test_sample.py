@@ -63,6 +63,28 @@ print("private diagnostics", file=sys.stderr)
         self.cli("outcome", REQUEST, "failed", error=True)
         self.assertEqual(self.db.execute("SELECT result,tokens FROM trials").fetchone(), ("rework", 123))
 
+    def test_local_task_binding_and_features(self):
+        for args in (["--task-key", "private brief"], ["--task-key", "x"*257], ["--phase", "fix"],
+                     ["--tests", "private"], ["--task-key", "task", "--phase", "private"]):
+            self.cli(*HANDOFF, *args, error=True)
+        self.assertFalse(self.log.exists())
+        self.cli(*HANDOFF, "--task-key", "private-task", "--phase", "retry", "--task-kind", "bugfix",
+                 "--file-band", "few", "--verification", "both")
+        digest = hashlib.sha256(b"private-task").hexdigest()[:32]
+        self.assertEqual(self.db.execute("SELECT * FROM task_links").fetchall(), [(KEY, digest, "retry")])
+        self.assertNotIn("private-task", str(list(self.db.iterdump())))
+        raw = self.log.read_text()
+        for marker in ("private-task", digest, "retry"):
+            self.assertNotIn(marker, raw)
+        state = json.loads(self.db.execute("SELECT state FROM trials").fetchone()[0])
+        self.assertEqual(state, dict(role="review", risk="risky", scope="single", complexity="routine",
+                                     task_kind="bugfix", file_band="few", verification="both"))
+        self.cli(*HANDOFF, "--task-key", "new", error=True)
+
+    def test_default_phase(self):
+        self.cli(*HANDOFF, "--task-key", "task")
+        self.assertEqual(self.db.execute("SELECT phase FROM task_links").fetchone(), ("review",))
+
     def test_pm_only_rejects_review_before_side_effects(self):
         self.cli(*HANDOFF, "--pm-only", error=True)
         self.cli("skip", REQUEST, "sensitive", "--pm-only", error=True)

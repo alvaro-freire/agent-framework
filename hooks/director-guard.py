@@ -29,7 +29,7 @@ Every tool call in a director session is one of three kinds:
               except preview/device; ToolSearch, Skill, TodoWrite,
               AskUserQuestion, waits. Every tool with a `command` (Bash,
               Monitor, PowerShell) gets the shell checks. Only Bash gets the
-              standalone forms in docs/allocation.md for claude-inflight,
+              standalone forms in docs/allocation.md for claude-inflight, pm-health,
               PM allocation, lease release and role-checked PM sampling.
               The only other free ~/.claude/bin script is slack-wait.sh.
               `python3 -I -` / `python3 -I -c`
@@ -505,6 +505,17 @@ PM_SAMPLE = re.compile(
     r" --complexity (?:routine|moderate|novel|simple|complex)"
     r" --parent-tier (?:small|normal|top) --parent-effort (?:low|medium|high)"
     r"(?: --child-thread-id [a-zA-Z0-9][a-zA-Z0-9_.:%-]{0,511})?"
+    rf"(?: --task-key {PM_ID}(?: --phase (?:implement|fix|retry|review|verify|other))?)?"
+    r"(?: --task-kind (?:feature|bugfix|refactor|docs|test|review|research|design|coordination|other))?"
+    r"(?: --file-band (?:none|one|few|many))?"
+    r"(?: --spec-clarity (?:clear|partial|unclear))?"
+    r"(?: --tests (?:present|absent|unknown))?"
+    r"(?: --familiarity (?:low|medium|high))?"
+    r"(?: --dependencies (?:none|few|many))?"
+    r"(?: --prior-attempts (?:none|one|multiple))?"
+    r"(?: --sensitivity (?:ordinary|elevated))?"
+    r"(?: --reasoning (?:low|medium|high))?"
+    r"(?: --verification (?:none|manual|automated|both))?"
     r"|skip [a-f0-9]{32} (?:sensitive|abandoned|unavailable)"
     r"|outcome [a-f0-9]{32} (?:first_pass|rework|failed)(?: --tokens [0-9]{1,19})?) --pm-only"
 )
@@ -530,7 +541,7 @@ def valid_pm_catalog(data):
 
 
 def pm_bookkeeping(command):
-    if command == "~/.claude/bin/claude-inflight":
+    if command in ("~/.claude/bin/claude-inflight", "~/.claude/agent-framework/tools/pm-health"):
         return True
     if re.fullmatch(re.escape(DISPATCH) + r"allocate release [a-f0-9]{32}", command):
         return True

@@ -84,7 +84,7 @@ No free text, PR URLs, account data or credentials in annotations.
   tokens to confirmed totals or infer fix rounds from these counts. Check
   report diagnostics for missing sessions. Do not combine overlapping windows.
 
-## Proposed experiment — requires a separate launch change
+## Staged experiment — separate authorization required
 
 1. Freeze eligibility and metrics first. Start with homogeneous, unpinned,
    small-risk single-scope routine implementation tasks with comparable tests
@@ -97,9 +97,10 @@ No free text, PR URLs, account data or credentials in annotations.
    in isolated disposable checkouts. Randomize order, prevent shared context,
    blind independent graders to assignment, record paired outcomes and costs.
    No live writes or merges. Replay cannot establish production regression rates.
-3. For a future approved live pilot, obtain proposals **before** launch.
+3. For a separately approved [feasibility pilot](pilot.md), obtain proposals **before** launch.
    Randomize by stable opaque task key with a frozen seeded hash into 100
-   buckets, 0–69 local, 70–89 Jev and 90–99 constrained exploration among
+   buckets, 0–69 local, 70–89 the best qualifying [replay](replay.md) challenger
+   and 90–99 constrained exploration among
    predeclared safe alternatives. Persist assignment through retries and fixes.
    Before execution record eligibility, policy versions, proposals, candidate
    set, assignment, arm probability and action propensity (sum over arms that
@@ -116,4 +117,5 @@ No free text, PR URLs, account data or credentials in annotations.
    or incomplete follow-up. Defer adaptive bandits until stable labels,
    reliable propensities and adequate randomized coverage exist.
 
-None of these experimental stages changes allocation today.
+Default allocation remains local. Only explicitly enrolled, authorized tasks
+using the pilot flag can select a screened alternative.

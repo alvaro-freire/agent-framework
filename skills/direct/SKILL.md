@@ -54,6 +54,18 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
 
 Use `~/.claude/agent-framework/tools/pm-state` per
 `~/.claude/agent-framework/docs/pm-state.md` for PR events and PM rotation.
+Run this standalone read once per recovery. Skip it if already run on resume.
+
+```bash
+~/.claude/agent-framework/tools/pm-health
+```
+
+Treat unknown or unavailable data as missing evidence. Verify possibly stale
+ownership against live work before acting. A health finding never authorizes
+replacement or closure. Only the current PM records completion, once all
+watches are done and checkpoint evidence is current. Use the latest revision
+with [`pm-state finish KEY DIRECTOR PM REVISION`](../../docs/pm-state.md).
+
 Only `spawn` permits launch. Use its exact `launch` fields once, add the brief as
 `task` and honor `constraints`. Never insert a local project ID. Risky PMs coordinate
 only. Operation permissions and the two independent reviews still apply. Join existing work on `join`,
@@ -91,9 +103,11 @@ for `sensitive`, `abandoned` or `unavailable`. Without a request ID omit all thr
 Predictions never change routing.
 
 Keep `--pm-only` last for director bookkeeping. The sampler checks the stored PM role.
+Reuse the same opaque task key across related launches. See docs/sampling.md
+for optional categories and order. Omit unknown fields.
 
 ```bash
-~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --pm-only
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --task-key TASK_KEY --phase other --task-kind coordination --pm-only
 ~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200 --pm-only
 ~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID unavailable --pm-only
 ```
@@ -141,6 +155,10 @@ that line as direct work). Put these lines in it:
   every role. Follow the single-wake queue protocol in allocation.md.
   Release on handoff, abandonment or failure. Follow the same opt-in
   sampling, skip and outcome protocol for every child, including reviews.
+  Save a random opaque task key per scoped task in private local notes.
+  Reuse it across implementation, fixes, retries, reviews and verification.
+  Record known categories before preflight and include them with the key
+  and phase per docs/sampling.md. Keep the key out of briefs and paid calls.
 - Pick worker models by the work, not by price: well-defined, mechanical work on the normal tier; ill-defined
   work, design or hard debugging on the top tier, or a worker that spawns researchers first. Keep every chunk
   under about 200k tokens.

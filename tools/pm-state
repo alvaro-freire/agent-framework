@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local PM checkpoint and PR wake outbox. See docs/pm-state.md."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import uuid
 
 FIELDS = {"objective", "ownership", "decisions", "evidence", "next"}
 LIMIT = 120000
+INVALIDATED = "Invalidated by head change. Recheck all evidence and reviews."
 
 
 def require(condition):
@@ -27,7 +29,7 @@ def arguments():
         "watch": "key pm url head", "pending": "director",
         "armed": "key director id", "event": "key director id live_head",
         "ack": "key pm id", "context": "key pm active_tokens",
-        "rotate": "key director pm new_pm",
+        "rotate": "key director pm new_pm", "finish": "key director pm revision",
     }.items():
         sub = commands.add_parser(name)
         for field in fields.split():
@@ -35,12 +37,15 @@ def arguments():
         if name == "save":
             sub.add_argument("--active-tokens")
             sub.add_argument("--revision")
+            sub.add_argument("--task-key")
         if name == "context":
             sub.add_argument("--defer")
     args = parser.parse_args()
     for field, value in vars(args).items():
         if field in ("active_tokens", "revision"):
             require(value is None or re.fullmatch("[0-9]{1,10}", value))
+        elif field == "task_key" and value is None:
+            continue
         elif field == "id":
             require(re.fullmatch("[0-9a-f]{32}", value))
         elif field in ("head", "live_head"):
@@ -75,7 +80,7 @@ def route(task, item):
 def invalidate(task):
     task["revision"] += 1
     task["checkpoint"]["next"] = "Verify the live head and obtain fresh checks and independent reviews."
-    task["checkpoint"]["evidence"] = "Invalidated by head change. Recheck all evidence and reviews."
+    task["checkpoint"]["evidence"] = INVALIDATED
 
 
 def recommendation(active):
@@ -88,7 +93,23 @@ def update(task, args):
         require(task["director"] == args.director)
     if hasattr(args, "pm"):
         require(task["pm"] == args.pm)
+    if command == "show":
+        return task
+    if task.get("finished"):
+        if command == "event":
+            return {"action": "ignore"}
+        raise ValueError
+    if command == "finish":
+        require(str(task["revision"]) == args.revision)
+        require(all(item["action"] == "done" for item in task["watches"].values()))
+        require(task["checkpoint"]["evidence"] != INVALIDATED)
+        task["finished"] = True
+        task["revision"] += 1
+        return dict(finished=True, revision=task["revision"])
     if command == "save":
+        if args.task_key:
+            binding = hashlib.sha256(args.task_key.encode()).hexdigest()[:32]
+            require(task.setdefault("task_hash", binding) == binding)
         expected = str(task["revision"]) if "checkpoint" in task else None
         if args.revision != expected:
             sys.exit("Checkpoint revision mismatch. Read show KEY and reconcile before saving.")
@@ -97,8 +118,6 @@ def update(task, args):
         task["context"] = (recommendation(int(args.active_tokens)) if args.active_tokens is not None
                            else {"active_tokens": None, "action": "unknown"})
         return {"saved": True, "revision": task["revision"], **task["context"]}
-    if command == "show":
-        return task
     if command == "context":
         task["context"] = recommendation(int(args.active_tokens))
         if task["context"]["action"] == "rotate" and args.defer and "defer" not in task:

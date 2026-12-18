@@ -229,13 +229,13 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
 3. Only `spawn` authorizes proceeding to the host's normal launch checks.
    With `--catalog` supply JSON
    `{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`
-   using only verified medium-capable choices, omitting unavailable tiers.
+   using only choices verified for the requested effort, omitting unavailable tiers.
    The host validates this input. The CLI copies the matching ID into
    `target.model` without storing it. Otherwise fill that field at launch. For Claude
    map small/normal/top to Haiku/Sonnet/Opus respectively. On Codex use the
    approved lightweight family for small and standard Astra for normal/top.
    Never inject the returned LiteLLM alias into a native model field. Use the
-   returned medium effort option without a speed boost. Keep native pins. If
+   returned effort option (medium by default) without a speed boost. Keep native pins. If
    no exact approved mapping exists, release and queue. Never guess a model.
 4. Launch once before `expires` (Unix seconds), release with the returned
    lease when T3 records the launch or it is abandoned. Release also on error.
@@ -322,15 +322,17 @@ leases, weaken permissions or guess missing values to proceed.
 
 The executable private `~/.claude/dispatch/clef-shadow` opts into paid
 [advisory comparisons](dispatch.md#compare-decisions) within existing limits.
-When upgrading, re-pin the wrapper's `dispatch.py` digest to the reviewed
-version before sampling. Before preflight note your own proposed
+When upgrading, update the private wrapper to accept the optional typed
+fields and re-pin its `shadow` and `dispatch.py` digests to the reviewed
+versions before sampling. Test locally without live credentials. Before preflight note your own proposed
 tier and effort. For **every non-sensitive managed launch** including routine
 tasks, pins, retries with a new launch, PMs, directors and each review slot,
 after confirmed handoff and lease release use [sample handoff](sampling.md) once.
 If local tracking fails the spawn has no `request_id`. Skip sampling in
 that case, never invent a replacement, and release the lease as usual.
 Use the random `request_id` from that spawn. The helper loads its canonical role and risk locally. Keep the ID with the private handoff
-until completion. Include the optional child thread ID locally when known.
+until completion. Reuse an opaque task key across related launches and include
+known [handoff categories](sampling.md#optional-handoff-fields) in order.
 For every sampled handoff include the known child ID and record the actual outcome at completion.
 The local tool hashes it and excludes it from both predictions. Never pass
 leases, briefs, account names, provider IDs, model IDs or credentials.
@@ -345,7 +347,7 @@ as own work, as do raw JSON sampling commands.
 
 ```sh
 # Substitute the spawn request ID and actual values. Omit --child-thread-id if unknown.
-~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --pm-only
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --task-key TASK_KEY --phase other --task-kind coordination --pm-only
 ~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200 --pm-only
 ```
 
@@ -376,3 +378,61 @@ recorded before a wrapper failure, still record the actual outcome locally.
 Local counts are best effort after each decision, including parser errors.
 They never authorize launches or block release. Use an isolated HOME for
 simulations. See [report fields](dispatch.md#compare-decisions).
+
+## Bounded escalation
+
+Default to medium. Implementation always stays medium. A failed implementation
+can justify a separate hard debugging assignment if the reproduction and
+failed hypothesis identify an unresolved problem. Preserve the original role,
+risk, isolation and review requirements for every launch. Never relabel work
+to raise effort. Pins still apply. Pass an explicit effort pin with
+`--effort-pin medium` or `--effort-pin high`. A pin alone cannot raise effort.
+Keep unsupported pins manual.
+
+Only hard debugging (`debug`), design (`design`) or security review (`review`
+with explicit `--security-review` confirmation) may request high. Verify live
+high support for every eligible tier in a fresh `--catalog` map first. Keep
+the review author, head, slot and freshness flags. Use one `--escalate` reason
+grounded in observed evidence. Choose `previous-failure`, `repeated-defect`,
+`architecture`, `concurrency`, `reliability` or `cross-service`. Explain the
+specific failed attempt, reproduced defect or relevant design risk in the brief.
+Complexity labels, provider preference and predictions alone are insufficient.
+
+Use fresh context, never warm reuse. Leases bind effort and escalation reason.
+A join grants no permission to launch. Copy a spawn's launch unchanged.
+Enforce its required brief prefix and minimum reason length on a separate line
+at column one, for example
+
+```text
+Effort: high because two concurrent writers reproduced the same lost update
+```
+
+Supply real evidence of at least 15 characters after the prefix. The existing
+effort guard still applies. If the constraints cannot be met, release and stop.
+The allocator records only the bounded escalation reason in local launch choices.
+Use [measurement](measurement.md) to compare the requested and observed effort.
+
+## Explicit pilot allocation
+
+Only after a separately authorized pilot has enrolled a task, use
+`allocate implement KEY --risk small --pilot --catalog` with that exact
+opaque key and the verified tier map on stdin. The pilot requires fresh
+unpinned work in isolation. No warm reuse, availability filter, escalation,
+effort pin, vendor pin, instance pin or role-specific overrides are accepted.
+Keep other work on the ordinary path. The default remains normal at medium.
+
+Verify the baseline normal tier at medium and the assigned tier and effort
+on each candidate instance. Omit unsupported choices. The fixed local
+pilot directory under ~/.claude/dispatch supplies a frozen assignment
+restricted to small or normal at low or medium. The allocator checks it
+again before granting a lease. Existing provider, model cooldown, capacity,
+risk, isolation and review rules hold for the assignment and its baseline.
+A missing assignment or changed study never authorizes a fallback launch.
+
+Lease scope binds study, tier and effort. Reconcile and release as usual.
+For enrolled retries retain the original key and pilot flag. Instead of the
+ordinary explicit retry pin, the allocator binds the original instance and model hashes
+in the local store for that study and work key even after release. Stop if
+that record is lost. Never switch instances or drop the pilot flag to force
+a launch. Record the actual attempt and outcome separately. Local launch
+choices retain the study digest for [measurement](measurement.md).

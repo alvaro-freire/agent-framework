@@ -197,6 +197,49 @@ class Allocate(unittest.TestCase):
                                       catalog={"codex_private": {"normal": "N"}})
         self.assertEqual(implementation["launch"]["isolation"], "worktree")
         self.assertNotIn(b"live-choice", self.state.read_bytes())
+        decisions = self.state.with_name("decisions.sqlite3")
+        self.assertNotIn(b"live-choice", decisions.read_bytes())
+        db = sqlite3.connect(decisions)
+        self.addCleanup(db.close)
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()[:32]
+        self.assertEqual(db.execute("SELECT * FROM launch_choices WHERE id=?",
+                                    (digest(route["request_id"]),)).fetchone(),
+                         (digest(route["request_id"]), digest("codex_private"),
+                          digest("live-choice"), "top", "medium", "codex", 0, 0, "pool_balance", None, None))
+
+    def test_bounded_escalation(self):
+        catalog = {"codex_private": {"top": "T", "normal": "N"}}
+
+        def choose(role, *flags):
+            return self.sampled(role, "case", "--risk", "small", *flags, "--catalog", catalog=catalog)
+
+        high = ["--escalate", "concurrency"]
+        for role in ("implement", "pm", "director", "extract", "review", "release"):
+            self.assertEqual(choose(role, *high)["action"], "manual")
+        self.assertEqual(choose("debug", *high, "--effort-pin", "medium")["reason"], "pin-conflict")
+        self.assertEqual(choose("design", "--effort-pin", "high")["reason"], "pin-conflict")
+        self.assertEqual(choose("debug", *high, "--warm")["action"], "manual")
+        self.assertEqual(choose("design", "--escalate", "private")["action"], "manual")
+        self.assertEqual(self.cli("debug", "case", "--risk", "small", *high)["action"], "manual")
+        for role in ("debug", "design"):
+            route = choose(role, *high, "--effort-pin", "high")
+            self.assertEqual(route["launch"]["target"]["options"], {"reasoningEffort": "high"})
+            self.assertEqual(route["constraints"]["required_brief_prefix"], "Effort: high because ")
+            self.assertTrue(route["constraints"]["fresh_context"])
+            self.assertEqual(choose(role, *high)["action"], "join")
+            self.assertEqual(choose(role)["reason"], "existing-lease")
+            self.assertEqual(choose(role, "--escalate", "architecture")["reason"], "existing-lease")
+            self.cli("release", route["lease"])
+        flags = ["--author", "claude", "--fresh", "--slot", "primary", "--head", "a" * 40]
+        self.assertEqual(choose("review", *flags, *high)["action"], "manual")
+        self.assertEqual(choose("debug", *high, "--security-review")["action"], "manual")
+        route = choose("review", *flags, *high, "--security-review")
+        self.assertEqual(route["target"]["options"], {"reasoningEffort": "high"})
+        db = sqlite3.connect(self.state.with_name("decisions.sqlite3"))
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT DISTINCT effort,escalation FROM launch_choices").fetchall(),
+                         [("high", "concurrency")])
 
     def test_duplicate_constraints_never_claim(self):
         for flag, first, last in [
@@ -445,11 +488,21 @@ class Allocate(unittest.TestCase):
         config["resource_admission"] = enabled
         self.pool.write_text(json.dumps(config))
 
-    def sampled(self, *args, cpu=15, catalog=None):
+    def sampled(self, *args, cpu=15, catalog=None, pilot_choices=None):
         # Exercise the actual CLI and SQLite transaction in independent processes.
         script = """
 import runpy, sys
 from pathlib import Path
+import json, types
+choices = json.loads(sys.argv.pop(1))
+if choices is not None:
+    def select(directory, key):
+        assert directory == Path.home() / ".claude/dispatch/pilot"
+        assert key == "test-key"
+        if not choices:
+            raise ValueError
+        return choices.pop(0)
+    sys.modules["pilot"] = types.SimpleNamespace(select=select)
 cpu = int(sys.argv.pop(1))
 sys.argv.pop(0)
 sys.path.insert(0, str(Path(sys.argv[0]).parent))
@@ -457,9 +510,60 @@ import resource_gate
 resource_gate._sample = lambda: (cpu, 40.0, 'normal')
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
-        cmd = [sys.executable, "-IB", "-c", script, str(cpu), TOOL, *args]
+        cmd = [sys.executable, "-IB", "-c", script, json.dumps(pilot_choices), str(cpu), TOOL, *args]
         payload = json.dumps(catalog).encode() if catalog is not None else None
         return json.loads(subprocess.check_output(cmd, env=self.env, input=payload))
+
+    def test_pilot_gates_and_evidence(self):
+        choice = dict(tier="small", effort="low", study="a" * 64)
+        full = {"codex_private": dict(normal="N", small="S")}
+        def choose(*flags, plan=(choice, choice), catalog=full, role="implement", risk="small"):
+            return self.sampled(role, "test-key", "--risk", risk, "--pilot", *flags, "--catalog",
+                                catalog=catalog, pilot_choices=plan)
+
+        for flags in (["--warm"], ["--vendor", "codex"], ["--instance", "codex_private"],
+                      ["--effort-pin", "medium"], ["--available", "codex_private"],
+                      ["--escalate", "architecture"], ["--pilot"], ["--fresh"]):
+            self.assertEqual(choose(*flags)["action"], "manual")
+        self.assertEqual(choose(role="design")["action"], "manual")
+        self.assertEqual(choose(risk="risky")["action"], "manual")
+        self.assertEqual(self.cli("implement", "test-key", "--risk", "small", "--pilot")["action"], "manual")
+        for plan in ([], [choice], [dict(choice, tier="top")], [dict(choice, effort="high")],
+                     [dict(choice, study="private")], [choice, dict(choice, study="c" * 64)]):
+            self.assertEqual(choose(plan=plan)["action"], "manual")
+        for partial in (dict(normal="N"), dict(small="S")):
+            self.assertEqual(choose(catalog={"codex_private": partial})["action"], "queue")
+        route = choose()
+        self.assertEqual(route["alias"], "fast")
+        self.assertTrue(route["constraints"]["fresh_context"])
+        self.assertEqual(route["launch"]["target"], dict(providerInstanceId="codex_private",
+                                                        options=dict(reasoningEffort="low"), model="S"))
+        self.assertEqual(choose()["action"], "join")
+        normal = dict(choice, tier="normal", effort="medium")
+        self.assertEqual(choose(plan=[normal, normal])["reason"], "pilot-changed")
+        ordinary = ["implement", "test-key", "--risk", "small", "--catalog"]
+        self.assertEqual(self.sampled(*ordinary, catalog=full)["reason"], "existing-lease")
+        self.cli("release", route["lease"])
+        db = sqlite3.connect(self.state.with_name("decisions.sqlite3"))
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT tier,effort,routing_reason,study FROM launch_choices").fetchall(),
+                         [("small", "low", "pilot", choice["study"])])
+        self.assertEqual(choose(catalog={"claudeAgent_2": full["codex_private"]})["action"], "queue")
+        self.assertEqual(choose(catalog={"codex_private": dict(normal="N", small="S2")})["reason"],
+                         "pilot-model-changed")
+        retry = choose()
+        self.assertEqual(retry["target"], route["target"])
+        self.cli("release", retry["lease"])
+        self.assertEqual(self.sampled(*ordinary, catalog=full)["action"], "spawn")
+        self.assertEqual(choose()["reason"], "existing-lease")
+
+    def test_pilot_baseline_cooldown(self):
+        self.resources()
+        self.sampled("model-throttle", "codex_private", "--catalog", catalog={"codex_private": dict(normal="N")})
+        choice = dict(tier="small", effort="low", study="b" * 64)
+        row = self.sampled("implement", "test-key", "--risk", "small", "--pilot", "--catalog",
+                           catalog={"codex_private": dict(normal="N", small="S")}, pilot_choices=[choice, choice])
+        self.assertEqual(row["reason"], "model-throttled")
 
     def test_resources_snapshot_is_read_only(self):
         before = list(self.pool.parent.iterdir())

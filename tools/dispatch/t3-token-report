@@ -174,17 +174,21 @@ def tokens(vendor, row):
         output=outputs, total=context+outputs)
 
 
-def measure(paths, vendor, since, until, diagnostics):
+def events(paths, vendor, diagnostics, evidence=None):
     # Include pre-window records in deduplication, including mirrored archives.
     first = {}
     for path in sorted(paths):
         try:
             with path.open("rb") as stream:
                 for line in stream:
-                    if b'"usage"' not in line and b'"token_count"' not in line:
+                    if b'"usage"' not in line and b'"token_count"' not in line and (
+                            evidence is None or b'"turn_context"' not in line):
                         continue
                     try:
-                        event = tokens(vendor, json.loads(line))
+                        row = json.loads(line)
+                        event = tokens(vendor, row)
+                        if evidence is not None and (event or row.get("type") == "turn_context"):
+                            evidence(vendor, row)
                         if event:
                             stamp, key, values = event
                             if key not in first or stamp < first[key][0]:
@@ -193,11 +197,29 @@ def measure(paths, vendor, since, until, diagnostics):
                         diagnostics["invalid_records"] += 1
         except OSError:
             diagnostics["unreadable_files"] += 1
+    return first
+
+
+def measure(paths, vendor, since, until, diagnostics):
     result = Counter()
-    for stamp, values in first.values():
+    for stamp, values in events(paths, vendor, diagnostics).values():
         if since <= stamp < until:
             result.update(values)
     return result
+
+
+def session_files(home, owners, claude_dirs, codex_dirs):
+    files = defaultdict(set)
+    folders = {("claudeAgent", (root / "projects").resolve()) for root in (home / ".claude", *claude_dirs)}
+    folders.update(("codex", (root / folder).resolve()) for root in (home / ".codex", *codex_dirs)
+                   for folder in ("sessions", "archived_sessions"))
+    for vendor, folder in folders:
+        for path in folder.rglob("*.jsonl"):
+            ref = vendor, path.stem.removeprefix("agent-") if vendor == "claudeAgent" else path.stem[-36:]
+            if ref in owners:
+                files[ref].add(path.resolve())
+
+    return files
 
 
 def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()):
@@ -214,16 +236,7 @@ def report(home, since, until, details, shadow_db, claude_dirs=(), codex_dirs=()
         db.execute("BEGIN")
         parents, owners, counts, roles, vendors = index(db, since, until, diagnostics)
 
-    files = defaultdict(set)
-    folders = {("claudeAgent", (root / "projects").resolve()) for root in (home / ".claude", *claude_dirs)}
-    folders.update(("codex", (root / folder).resolve()) for root in (home / ".codex", *codex_dirs)
-                   for folder in ("sessions", "archived_sessions"))
-    for vendor, folder in folders:
-        for path in folder.rglob("*.jsonl"):
-            ref = vendor, path.stem.removeprefix("agent-") if vendor == "claudeAgent" else path.stem[-36:]
-            if ref in owners:
-                files[ref].add(path.resolve())
-
+    files = session_files(home, owners, claude_dirs, codex_dirs)
     usage = defaultdict(Counter)
     ambiguous = Counter()
     linked = defaultdict(set)

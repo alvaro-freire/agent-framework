@@ -339,6 +339,7 @@ class DirectorGuard(HookCase):
         scoped = pm.replace("--risk small", "--risk risky --work-mode coordination")
         handoff = (dispatch + "sample handoff " + token + " --released --non-sensitive --scope single"
                    " --complexity moderate --parent-tier top --parent-effort medium")
+        health = "~/.claude/agent-framework/tools/pm-health"
         state = "~/.claude/agent-framework/tools/pm-state "
         release = dispatch + "allocate release " + token
         sample = dict(request_id=token, role="pm", risk="small", scope="single",
@@ -349,13 +350,16 @@ class DirectorGuard(HookCase):
 
         for cmd in [
             scoped, handoff + " --pm-only", handoff + " --child-thread-id thread:123%3A --pm-only",
+            handoff + " --task-key task.1 --phase other --task-kind coordination --file-band none"
+            " --spec-clarity clear --tests present --familiarity high --dependencies few"
+            " --prior-attempts one --sensitivity ordinary --reasoning medium --verification manual --pm-only",
             dispatch + "sample skip " + token + " sensitive --pm-only",
             dispatch + "sample outcome " + token + " rework --tokens 20 --pm-only",
             state + "show key", state + "pending director", state + "armed key director " + token,
             state + "event key director " + token + " " + "a"*40, state + "rotate key director old new",
             pm, r"printf '%s\n' '{}' | " + dispatch + "allocate pm x --risk risky --catalog",
             pm.replace("--vendor claude", "--instance claudeAgent_2 --head " + "a" * 40),
-            "~/.claude/bin/claude-inflight", release,
+            "~/.claude/bin/claude-inflight", health, release,
         ]:
             with self.subTest(cmd=cmd):
                 inp = dict(command=cmd, description="PM handoff", timeout=1000, run_in_background=False)
@@ -366,6 +370,8 @@ class DirectorGuard(HookCase):
         for cmd in [
             scoped.replace("coordination", "isolated"), scoped.replace(" pm ", " debug "),
             scoped + " && true", handoff + " --child-thread-id $(id) --pm-only",
+            handoff + " --task-key $(id) --pm-only", handoff + " --phase fix --pm-only",
+            handoff + " --reasoning arbitrary --pm-only", handoff + " --tests absent --task-kind test --pm-only",
             handoff.replace("--released ", "") + " --pm-only", handoff, handoff + " --pm-on",
             dispatch + "sample skip " + token + " sensitive",
             dispatch + "sample outcome " + token + " rework --tokens 20",
@@ -375,6 +381,9 @@ class DirectorGuard(HookCase):
             pipe(dict(request_id=token, result="failed"), wrapper + " outcome"),
             pipe(dict(request_id=token, reason="unavailable"), dispatch + "shadow skip"),
             dispatch + "sample reconcile --apply", state + "save key director pm",
+            health + " --state /tmp/db", health + " extra", health + " && true",
+            health + " | cat", health + " > /tmp/log", "HOME=/tmp " + health,
+            state + "finish key director pm 1",
             state + "show key && true", state + "event key director " + token + " HEAD",
             pm.replace(" pm ", " implement "), pm.replace("--risk small ", ""),
             pm.replace("--vendor claude", "--warm"), pm.replace("--catalog", ""),

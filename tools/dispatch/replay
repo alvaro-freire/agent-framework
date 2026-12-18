@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Offline paired replay. Only a trusted coordinator has access to the directory."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import sys
+import tempfile
+
+POLICIES = ("local", "jev", "clef")
+INPUTS = ("base", "brief", "hidden_tests", "environment", "budget")
+COSTS = ("tokens", "elapsed_ms", "fix_rounds")
+TOKENS = ("uncached", "cache_read", "known_cache_write", "output")
+THRESHOLDS = dict(min_disagreements=20, min_quality=4, max_regressions=0,
+                  max_extra_findings=0, max_cost_growth_pct=0, require_saving=True)
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result))
+    return result
+
+
+def parse(data):
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def digest(value):
+    return hashlib.sha256(encode(value)).hexdigest()
+
+
+def fields(row, *names):
+    require(type(row) is dict and row.keys() == set(names))
+
+
+def hex_id(value, size=64):
+    require(re.fullmatch("[0-9a-f]{%d}" % size, value) and value != "0" * size)
+
+
+def publish(path, value):
+    # Publish a complete batch exactly once, even with concurrent writers.
+    with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+        tmp.write(encode(dict(value=value, checksum=digest(value))))
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        os.fchmod(tmp.fileno(), 0o400)
+        os.link(tmp.name, path)
+
+
+def private(path, kind):
+    info = path.lstat()
+    require(kind(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+
+
+def read(path):
+    private(path, stat.S_ISREG)
+    data = parse(path.read_bytes())
+    fields(data, "value", "checksum")
+    require(data["checksum"] == digest(data["value"]))
+    return data["value"]
+
+
+def assignments(manifest):
+    fields(manifest, "cases", "versions")
+    fields(manifest["versions"], *POLICIES)
+    for version in manifest["versions"].values():
+        hex_id(version)
+    cases = manifest["cases"]
+    require(type(cases) is list and cases)
+    seen = set()
+    for case in cases:
+        fields(case, *INPUTS, *POLICIES)
+        for key in INPUTS:
+            hex_id(case[key], 40 if key == "base" else 64)
+        require(case["brief"] not in seen)
+        seen.add(case["brief"])
+        choices = {}
+        for policy in POLICIES:
+            action = case[policy]
+            fields(action, "tier", "effort")
+            require(action["tier"] in ("small", "normal", "top")
+                    and action["effort"] in ("low", "medium", "high"))
+            choices.setdefault((action["tier"], action["effort"]), []).append(policy)
+        for policies in choices.values():
+            yield dict(inputs={k: case[k] for k in INPUTS},
+                       action=case[policies[0]], policies=policies)
+
+
+def freeze(root, manifest):
+    runs = [dict(job, run=secrets.token_hex(16), packet=secrets.token_hex(16))
+            for job in assignments(manifest)]
+    secrets.SystemRandom().shuffle(runs)
+    study = dict(manifest=manifest, runs=runs, thresholds=THRESHOLDS)
+    root.mkdir(mode=0o700)
+    publish(root / "study", study)
+    return dict(study=digest(study), runs=len(runs))
+
+
+def load(root):
+    private(root, stat.S_ISDIR)
+    study = read(root / "study")
+    fields(study, "manifest", "runs", "thresholds")
+    require(encode(study["thresholds"]) == encode(THRESHOLDS))
+    ids, jobs = set(), []
+    for job in study["runs"]:
+        fields(job, "inputs", "action", "policies", "run", "packet")
+        for key in ("run", "packet"):
+            hex_id(job[key], 32)
+            require(job[key] not in ids)
+            ids.add(job[key])
+        jobs.append(encode({k: job[k] for k in ("inputs", "action", "policies")}))
+    require(sorted(jobs) == sorted(map(encode, assignments(study["manifest"]))))
+    return study
+
+
+def records(study, batch):
+    fields(batch, "study", "results")
+    require(batch["study"] == digest(study))
+    rows = batch["results"]
+    fields(rows, *(job["run"] for job in study["runs"]))
+    for job in study["runs"]:
+        row = rows[job["run"]]
+        fields(row, "inputs", "action", "artifact", *COSTS, *TOKENS)
+        require(row["inputs"] == job["inputs"] and row["action"] == job["action"])
+        hex_id(row["artifact"])
+        for key in COSTS + TOKENS:
+            require(type(row[key]) is int and 0 <= row[key] < 2**63)
+        require(row["tokens"] and row["elapsed_ms"] and row["tokens"] == sum(row[k] for k in TOKENS))
+    return rows
+
+
+def packets(study, rows):
+    return {job["packet"]: dict(base=job["inputs"]["base"], brief=job["inputs"]["brief"],
+                                artifact=rows[job["run"]]["artifact"])
+            for job in sorted(study["runs"], key=lambda j: j["packet"])}
+
+
+def grades(study, rows, batch):
+    expected = packets(study, rows)
+    fields(batch, *expected)
+    for key, packet in expected.items():
+        row = batch[key]
+        fields(row, "artifact", "tests", "review", "quality", "material_findings", "regression")
+        require(row["artifact"] == packet["artifact"])
+        require(row["tests"] in ("pass", "fail") and row["review"] in ("pass", "fail"))
+        require(type(row["regression"]) is bool)
+        require(type(row["material_findings"]) is int and 0 <= row["material_findings"] < 2**63)
+        require(type(row["quality"]) is int and 1 <= row["quality"] <= 5)
+    return batch
+
+
+def summary(root):
+    study = load(root)
+    cases = study["manifest"]["cases"]
+    challengers = {
+        p: dict(ready=False, disagreements=sum(case[p] != case["local"] for case in cases))
+        for p in POLICIES[1:]
+    }
+    report = dict(schema="replay-v1", study=digest(study), cases=len(cases),
+                  versions=study["manifest"]["versions"], challengers=challengers,
+                  eligible_actions={}, thresholds=THRESHOLDS, complete=False, ready=False)
+    try:
+        batch = read(root / "results")
+    except FileNotFoundError:
+        require(not (root / "grades").exists())
+        return report
+    rows = records(study, batch)
+    try:
+        grading = read(root / "grades")
+    except FileNotFoundError:
+        return report
+    scores = grades(study, rows, grading)
+    pairs = {case["brief"]: {} for case in cases}
+    for job in study["runs"]:
+        grade = scores[job["packet"]]
+        result = rows[job["run"]]
+        passed = grade["tests"] == grade["review"] == "pass" and not grade["regression"]
+        metrics = dict(tests=int(grade["tests"] == "pass"), review=int(grade["review"] == "pass"),
+                       quality=grade["quality"], first_pass=int(passed and not result["fix_rounds"]),
+                       material_findings=grade["material_findings"], regression=int(grade["regression"]),
+                       context=result["tokens"] - result["output"],
+                       **{k: result[k] for k in COSTS + TOKENS})
+        for policy in job["policies"]:
+            pairs[job["inputs"]["brief"]][policy] = metrics
+    totals = {p: {k: sum(pair[p][k] for pair in pairs.values()) for k in metrics}
+              for p in POLICIES}
+    for policy, comparison in challengers.items():
+        n = comparison["disagreements"]
+        regressions = sum(
+            pair[policy]["material_findings"] > pair["local"]["material_findings"]
+            or pair[policy]["regression"] > pair["local"]["regression"]
+            or any(pair[policy][k] < pair["local"][k] for k in ("tests", "review", "quality", "first_pass"))
+            for pair in pairs.values()
+        )
+        clean = all(not pair[policy]["regression"] and pair[policy]["quality"] >= THRESHOLDS["min_quality"]
+                    and pair[policy]["tests"] and pair[policy]["review"] for pair in pairs.values())
+        ready = (n >= THRESHOLDS["min_disagreements"] and clean and not regressions
+                 and all(totals[policy][k] <= totals["local"][k] for k in COSTS)
+                 and any(totals[policy][k] < totals["local"][k] for k in COSTS[:2]))
+        comparison.update(ready=ready, regressions=regressions,
+                          zero_event_upper_95=1 - 0.05 ** (1 / n) if n and not regressions else None)
+        if ready:
+            actions = {encode(c[policy]): c[policy] for c in cases if c[policy] != c["local"]}
+            report["eligible_actions"][policy] = [actions[k] for k in sorted(actions)]
+    return dict(report, complete=True, ready=bool(report["eligible_actions"]), totals=totals,
+                evidence=digest([study, batch, grading]))
+
+
+def execute(command, root):
+    if command == "freeze":
+        return freeze(root, parse(sys.stdin.buffer.read()))
+    if command == "summary":
+        return summary(root)
+    study = load(root)
+    if command == "plan":
+        return dict(study=digest(study), runs=[{k: job[k] for k in ("run", "inputs", "action")}
+                                               for job in study["runs"]])
+    if command == "record":
+        batch = parse(sys.stdin.buffer.read())
+        records(study, batch)
+        publish(root / "results", batch)
+    else:
+        rows = records(study, read(root / "results"))
+        if command == "packets":
+            return packets(study, rows)
+        publish(root / "grades", grades(study, rows, parse(sys.stdin.buffer.read())))
+    return dict(saved=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("freeze", "plan", "record", "packets", "grade", "summary"))
+    parser.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(execute(args.command, args.directory), sort_keys=True))
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        sys.exit("Invalid, incomplete, duplicate or inaccessible replay data")

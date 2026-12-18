@@ -38,7 +38,10 @@ noisy non-sensitive check with pipefail. Use `--checks` for JSON name,state
 summaries per `~/.claude/agent-framework/docs/efficient-workflow.md`.
 PMs use `~/.claude/agent-framework/tools/pm-state` per
 `~/.claude/agent-framework/docs/pm-state.md` to save checkpoints and queue
-PR watches by URL and full SHA. In T3 only the top-level director calls
+PR watches by URL and full SHA. On recovery the director runs
+`~/.claude/agent-framework/tools/pm-health` once as a standalone command.
+Unknown or possibly stale records need live verification. Only the current
+PM records completion per `docs/pm-state.md` once all watches are done. In T3 only the top-level director calls
 `watch_pull_request`. Children hand off and exit without polling. Recover
 pending work by original director ID and route wakes by current PM and head.
 At 120000 active context tokens checkpoint for fresh PM rotation through
@@ -53,7 +56,12 @@ Reuse explicit approval only for the matching action and scope. Approval
 cannot replace spawn and spawn grants no permissions. Keep both risky reviews.
 
 On every host use the standalone `~/.claude/agent-framework/tools/dispatch/sample`
-commands in `docs/sampling.md` for managed requests. After confirmed handoff
+commands in `docs/sampling.md` for managed requests. For eligible samples
+record known categories before preflight. Keep one random opaque task key
+in private local notes per scoped task. Pass it only to `sample handoff`
+with `--task-key` and the matching `--phase` across implementation, fixes,
+retries, reviews and verification. Keep it out of briefs and paid requests.
+After confirmed handoff
 and release run `handoff` once for opted-in non-sensitive work. Use `skip`
 for exclusions and `outcome` for actual results. On recovery run `reconcile`
 and check pending evidence. Never handwrite sample JSON or retry paid attempts.

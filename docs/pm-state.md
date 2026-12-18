@@ -80,3 +80,52 @@ If a watch ended with the old session, process the live result via event
 or register a replacement host watch for the same ID when still pending.
 Route to the PM recorded by show, using normal fresh allocation and rotation
 if the old PM is unavailable. Use the new director ID for new assignments.
+
+## Bind, monitor and finish
+
+Keep a distinct assignment KEY for each PM assignment. On save optionally
+pass `--task-key OPAQUE_KEY` with the stable task identifier also used in
+[worker sampling](sampling.md). Use the same task identifier for the same
+scope even across directors. Only its hash is stored. The first binding
+persists through saves and rotation and cannot be changed.
+
+Run `~/.claude/agent-framework/tools/pm-health` once during recovery or
+handoff. It reads the local PM state, T3 projection and dispatch decisions
+databases via SQLite read-only connections. Optional `--state`, `--t3` and
+`--decisions` accept alternate paths. Snapshots are separate and may race.
+The JSON report never changes assignments, registers watches, infers an
+outcome or calls the network.
+
+- A null `assignments` or `pending_trials` section means unavailable or
+  incompatible evidence. Check `t3_available` before using child signals.
+  Within a present section, finding groups with zero entries are omitted.
+  Keep reports private. References use the first 32 lowercase hex characters
+  of SHA-256 of exact UTF-8 identifiers, matching dispatch. Guessable IDs
+  can still be identified.
+- Assignment findings refer to assignment keys. Each watch contributes one
+  entry under `unregistered`, `waiting` or `unacknowledged`. The latter
+  requires delivery and acknowledgment. Only local registration records
+  are visible. Reconcile with the host. Duplicate ownership lists active
+  assignments sharing a task binding or a case-insensitive PR URL, including
+  acknowledged watches until finish. Reconcile legitimate shared work and
+  avoid guessing duplicates from checkpoint text.
+- `rotation_due` includes the `deferred` subset at or above the threshold.
+  Recheck after the atomic step. The last saved active reading may be old.
+  Missing readings are `context_unknown`. A terminal PM with no pending watch
+  is `possibly_stale`. Confirm actual completion independently before closing.
+  A completed run can also mean a normal handoff.
+- Pending trials cover real sampled trials without results. References are
+  trial hashes. Only a unique child link to a single non-self T3 delegation
+  and first run, both completed or both failed with completion timestamps,
+  yields `missing_outcome`. Check the actual result via the sampling workflow.
+  Matching running records are `in_progress`. Missing or ambiguous evidence,
+  including reused threads, yields `unknown` or `pm_unknown` for PMs.
+  Reporting does not establish sampling coverage.
+
+After all work and follow-up finish, independently verify live heads and
+required gates, save the final checkpoint and read `show KEY`. Run
+`pm-state finish KEY DIRECTOR PM REVISION` with the current owner and revision.
+This requires every watch acknowledged and refreshed checkpoint evidence
+after head invalidation. It advances the revision and closes the assignment
+permanently. Show remains available, delayed events are ignored and further
+writes are rejected. Use a new assignment key for future work.

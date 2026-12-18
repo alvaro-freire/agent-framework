@@ -136,6 +136,9 @@ experiment with no network or credentials, run the following in a scratch home.
   single/multi/cross_repo, complexity routine/moderate/novel, tier
   small/normal/top and effort low/medium/high. Set `"synthetic":true`
   for a probe excluded from reports. Spend limits still apply.
+  Optional [handoff categories](sampling.md#optional-handoff-fields) are
+  top-level state fields in snake_case, e.g. `"file_band":"few"`.
+  Task keys and phases are accepted only by the local sampler.
   For real launches, optionally include `child_thread_id` on the local
   request to link [measured usage](t3-token-report.md). Only its hash is
   saved in a separate table. Neither the ID nor its hash goes to providers.
@@ -201,6 +204,19 @@ Clef at $0.038 and Jev at $0.042 per million input tokens reserve $0.000156
 and $0.000173 respectively, rounding 4,096 tokens up to whole microdollars.
 The serialized request is limited to 2,048 bytes. Revert to the default
 if the mapping, rates or free output terms change.
+
+For flexible sharing, set `SHADOW_BORROW=1` alongside `SHADOW_TYPED_RATES=1`
+in the private wrapper for both `predict` and `report`. Each provider can then
+use up to $2.25 of the same $3 rolling pool, protecting $0.75 for the other.
+Without typed rates the borrowing flag has no effect. Removing it restores
+the typed $1.50 cap immediately. Existing reservations remain until expiry,
+including any made under a less restrictive policy.
+
+The report's `budget_policy` shows whether borrowing is enabled and the
+protected share per source. For each provider `above_half_microusd` shows
+usage over $1.50, including earlier reservations regardless of policy.
+`spendable_microusd` is the smaller of source and shared balances before
+the daily check. Neither the daily check nor the shared weekly limit changes.
 
 The report's `budget` gives used, limit and remaining microdollars for
 each source and the shared pool. Both limits must cover the attempt.
