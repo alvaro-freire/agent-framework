@@ -78,7 +78,9 @@ class Measure(unittest.TestCase):
         task, = result["tasks"]
         self.assertTrue(task["complete"])
         self.assertEqual(task["implementation"]["total"], 69)
-        self.assertEqual(result["by_outcome"]["first_pass"]["delivery"]["complete"], 115)
+        self.assertEqual(task["primary_outcome"], "first_pass")
+        self.assertEqual(task["outcome"], "rework")
+        self.assertEqual(result["by_outcome"]["rework"]["delivery"]["complete"], 115)
         self.assertEqual([task["delivery"][k] for k in ("uncached", "cache_read", "output")], [25, 75, 15])
         actual = task["trials"][0]["runs"][0]["executed"]
         self.assertEqual((actual["tier"], actual["effort"], actual["differences"]), ("normal", "high", ["effort"]))
@@ -122,3 +124,9 @@ class Measure(unittest.TestCase):
         run, = task["trials"][0]["runs"]
         self.assertEqual(run["selected"]["tier"], "normal")
         self.assertIsNone(run["executed"])
+
+    def test_failed_fix(self):
+        self.add("fix", 1)
+        self.db.execute("UPDATE trials SET result='failed' WHERE id=?", (digest("private-child1-trial"),))
+        task, = self.report()["tasks"]
+        self.assertEqual(task["outcome"], "failed")

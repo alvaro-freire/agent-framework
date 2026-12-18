@@ -223,10 +223,16 @@ def summarize(entries, closed):
         impl = [r for r in rows if r["phase"] in IMPLEMENT]
         primary = [r for r in impl if r["phase"] == "implement"]
         outcome = primary[0]["outcome"] if len(primary) == 1 else "unknown"
+        primary_outcome = outcome
+        if any(r["outcome"] == "failed" for r in impl):
+            outcome = "failed"
+        elif outcome == "first_pass" and any(r["phase"] in ("fix", "retry") or
+                                              r["outcome"] == "rework" for r in impl):
+            outcome = "rework"
         complete = (task in closed and len(primary) == 1 and
                     all(not r["gaps"] and r["outcome"] != "unknown" for r in rows))
         tasks.append(dict(task=task, closed=task in closed, complete=complete, outcome=outcome,
-                          implementation=total(impl), delivery=total(rows), trials=rows))
+                          primary_outcome=primary_outcome, implementation=total(impl), delivery=total(rows), trials=rows))
     buckets = {}
     for outcome in OUTCOMES:
         subset = [t for t in tasks if t["outcome"] == outcome]
