@@ -91,9 +91,11 @@ for `sensitive`, `abandoned` or `unavailable`. Without a request ID omit all thr
 Predictions never change routing.
 
 Keep `--pm-only` last for director bookkeeping. The sampler checks the stored PM role.
+Reuse the same opaque task key across related launches. See docs/sampling.md
+for optional categories and order. Omit unknown fields.
 
 ```bash
-~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --pm-only
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --task-key TASK_KEY --phase other --task-kind coordination --pm-only
 ~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200 --pm-only
 ~/.claude/agent-framework/tools/dispatch/sample skip REQUEST_ID unavailable --pm-only
 ```

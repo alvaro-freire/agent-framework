@@ -322,15 +322,17 @@ leases, weaken permissions or guess missing values to proceed.
 
 The executable private `~/.claude/dispatch/clef-shadow` opts into paid
 [advisory comparisons](dispatch.md#compare-decisions) within existing limits.
-When upgrading, re-pin the wrapper's `dispatch.py` digest to the reviewed
-version before sampling. Before preflight note your own proposed
+When upgrading, update the private wrapper to accept the optional typed
+fields and re-pin its `shadow` and `dispatch.py` digests to the reviewed
+versions before sampling. Test locally without live credentials. Before preflight note your own proposed
 tier and effort. For **every non-sensitive managed launch** including routine
 tasks, pins, retries with a new launch, PMs, directors and each review slot,
 after confirmed handoff and lease release use [sample handoff](sampling.md) once.
 If local tracking fails the spawn has no `request_id`. Skip sampling in
 that case, never invent a replacement, and release the lease as usual.
 Use the random `request_id` from that spawn. The helper loads its canonical role and risk locally. Keep the ID with the private handoff
-until completion. Include the optional child thread ID locally when known.
+until completion. Reuse an opaque task key across related launches and include
+known [handoff categories](sampling.md#optional-handoff-fields) in order.
 For every sampled handoff include the known child ID and record the actual outcome at completion.
 The local tool hashes it and excludes it from both predictions. Never pass
 leases, briefs, account names, provider IDs, model IDs or credentials.
@@ -345,7 +347,7 @@ as own work, as do raw JSON sampling commands.
 
 ```sh
 # Substitute the spawn request ID and actual values. Omit --child-thread-id if unknown.
-~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --pm-only
+~/.claude/agent-framework/tools/dispatch/sample handoff REQUEST_ID --released --non-sensitive --scope single --complexity moderate --parent-tier top --parent-effort medium --child-thread-id CHILD_THREAD --task-key TASK_KEY --phase other --task-kind coordination --pm-only
 ~/.claude/agent-framework/tools/dispatch/sample outcome REQUEST_ID first_pass --tokens 8200 --pm-only
 ```
 

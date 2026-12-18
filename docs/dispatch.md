@@ -136,6 +136,9 @@ experiment with no network or credentials, run the following in a scratch home.
   single/multi/cross_repo, complexity routine/moderate/novel, tier
   small/normal/top and effort low/medium/high. Set `"synthetic":true`
   for a probe excluded from reports. Spend limits still apply.
+  Optional [handoff categories](sampling.md#optional-handoff-fields) are
+  top-level state fields in snake_case, e.g. `"file_band":"few"`.
+  Task keys and phases are accepted only by the local sampler.
   For real launches, optionally include `child_thread_id` on the local
   request to link [measured usage](t3-token-report.md). Only its hash is
   saved in a separate table. Neither the ID nor its hash goes to providers.

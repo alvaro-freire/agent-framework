@@ -77,6 +77,32 @@ class Shadow(unittest.TestCase):
         for value in ("sensitive", "private", "secret", "a"*32):
             self.assertNotIn(value, data)
 
+    def test_optional_features_bounded_and_validated_before_spend(self):
+        observations = {k: max(v, key=len) for k, v in shadow["FEATURES"].items()}
+        for name in [*observations, "task_key", "phase", "brief"]:
+            with self.assertRaises(ValueError):
+                self.call("request", "extra", **SAMPLE, **{name: "private"})
+        request = self.call("request", "extra", **SAMPLE, **observations)
+        self.assertEqual(request["state"], dict(self.request["state"], **observations))
+        with self.assertRaises(ValueError):
+            self.call("request", "extra", **SAMPLE)
+        for source in ("jev", "clef"):
+            body = self.body if source == "jev" else dict(success=True, result=self.body)
+            self.response.read.return_value = json.dumps(body).encode()
+            self.call("predict", "extra", source=source)
+            raw = self.web.return_value.request.call_args.args[2]
+            self.assertLessEqual(len(raw), 2048)
+            self.assertEqual(json.loads(raw), dict(request, model="private"))
+        self.assertEqual(self.call("report")["missing"], {"jev": 1, "clef": 1})
+
+    def test_invalid_stored_state_never_leaves_host(self):
+        with self.db:
+            self.db.execute("UPDATE trials SET state=?", (json.dumps(dict(self.request["state"], brief="private")),))
+        with self.assertRaises(ValueError):
+            self.call("predict", source="jev")
+        self.web.assert_not_called()
+        self.check.assert_not_called()
+
     def test_child_link_is_private_and_immutable(self):
         for _ in range(2):
             self.assertEqual(self.call("request", "launch", child_thread_id="private-child", **SAMPLE), self.request)

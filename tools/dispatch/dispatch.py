@@ -6,6 +6,21 @@ import sqlite3
 import time
 
 VERSION = 1
+# Optional observations for shadow comparisons only.
+FEATURES = {
+    "task_kind": ("feature", "bugfix", "refactor", "docs", "test", "review", "research",
+                  "design", "coordination", "other"),
+    "file_band": ("none", "one", "few", "many"),
+    "spec_clarity": ("clear", "partial", "unclear"),
+    "tests": ("present", "absent", "unknown"),
+    "familiarity": ("low", "medium", "high"),
+    "dependencies": ("none", "few", "many"),
+    "prior_attempts": ("none", "one", "multiple"),
+    "sensitivity": ("ordinary", "elevated"),
+    "reasoning": ("low", "medium", "high"),
+    "verification": ("none", "manual", "automated", "both"),
+}
+
 TIERS = {"implement": "normal", "extract": "small", "design": "top",
          "pm": "top", "director": "top", "debug": "top", "review": "top"}
 ROLES = {"unknown": None, "status": None, "extract": "fast", "implement": "default",

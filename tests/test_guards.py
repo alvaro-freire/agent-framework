@@ -349,6 +349,9 @@ class DirectorGuard(HookCase):
 
         for cmd in [
             scoped, handoff + " --pm-only", handoff + " --child-thread-id thread:123%3A --pm-only",
+            handoff + " --task-key task.1 --phase other --task-kind coordination --file-band none"
+            " --spec-clarity clear --tests present --familiarity high --dependencies few"
+            " --prior-attempts one --sensitivity ordinary --reasoning medium --verification manual --pm-only",
             dispatch + "sample skip " + token + " sensitive --pm-only",
             dispatch + "sample outcome " + token + " rework --tokens 20 --pm-only",
             state + "show key", state + "pending director", state + "armed key director " + token,
@@ -366,6 +369,8 @@ class DirectorGuard(HookCase):
         for cmd in [
             scoped.replace("coordination", "isolated"), scoped.replace(" pm ", " debug "),
             scoped + " && true", handoff + " --child-thread-id $(id) --pm-only",
+            handoff + " --task-key $(id) --pm-only", handoff + " --phase fix --pm-only",
+            handoff + " --reasoning arbitrary --pm-only", handoff + " --tests absent --task-kind test --pm-only",
             handoff.replace("--released ", "") + " --pm-only", handoff, handoff + " --pm-on",
             dispatch + "sample skip " + token + " sensitive",
             dispatch + "sample outcome " + token + " rework --tokens 20",
