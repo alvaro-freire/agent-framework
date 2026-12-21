@@ -33,6 +33,45 @@ class ProviderPolicy(unittest.TestCase):
         self.assertIn("model-routing.md#action-eligibility", allocation)
         self.assertIn("only the affected instance for that operation", allocation)
 
+    def test_repository_routing_on_both_hosts_and_resume(self):
+        for path in ("templates/provider-common.md", "skills/direct/SKILL.md",
+                     "skills/resume-project/SKILL.md"):
+            with self.subTest(path=path):
+                policy = prose(path)
+                for rule in ("Before PM launch or rotation for isolated edits",
+                             "Repository routing", "docs/allocation.md",
+                             "T3 workspace root, Git root, remote and parent checkout",
+                             "Route mismatches through an authorized repo director",
+                             "acknowledgement before cutover"):
+                    self.assertIn(rule, policy)
+
+        direct = prose("skills/direct/SKILL.md")
+        self.assertIn("This exception never applies to child launches", direct)
+        self.assertIn("Repeat Repository routing before isolated worker allocation",
+                      direct.partition("## PM brief")[2])
+
+        routing = prose("docs/allocation.md").split("## Repository routing")[1].split("## ")[0]
+        for rule in ("t3_project_list", "git rev-parse --show-toplevel",
+                     "rejects a different `target.projectId`", "t3_thread_search",
+                     "t3_thread_list", "t3_thread_read", "t3_thread_send",
+                     "ask once for explicit authorization", "original director IDs",
+                     "Never ask the user to paste a brief or create PMs",
+                     "keep the current owner and watches", "one watch owner per queue",
+                     "Run fresh preflight", "quiesce the old consumer", "preserve the exact target",
+                     "Before editing, workers verify"):
+            self.assertIn(rule, routing)
+
+    def test_directors_relay_setup_to_authorized_host(self):
+        for path in ("templates/provider-common.md", "docs/allocation.md",
+                     "skills/direct/SKILL.md", "skills/resume-project/SKILL.md"):
+            with self.subTest(path=path):
+                policy = prose(path)
+                self.assertIn("Only an authorized non-director host session may set up "
+                              "the project and launch a reusable top-level director "
+                              "after an explicit user request", policy)
+                self.assertIn("Directors ask that host to perform setup and never "
+                              "launch a director themselves", policy)
+
     def test_argument_skills_accept_host_without_substitution(self):
         for name in ("direct", "resume-project", "review-panel"):
             with self.subTest(name=name):
