@@ -209,7 +209,7 @@ QUALIFIER = (r"(?:(?:new|fresh|replacement|successor|next|first|second|primary|a
              r"Claude|Codex|\d+(?:st|nd|rd|th))\s+){0,2}")
 # Reserve explicit role labels. A year or an ordinal followed by a project
 # description ("Reviewer 2 onboarding plan") is not a standalone label.
-LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}\s*$))"
+LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}\s*(?:$|[·#|()\[\]/:–—-])))"
 ROLE_TITLE = re.compile(
     rf"^\s*\[?{QUALIFIER}(?:{CHILD_ROLE}{LABEL_END}|"
     rf"(?:PM|project manager|worker|implementer|reviewer)\s*[:–—-])", re.I)
@@ -638,7 +638,8 @@ def top_level_child(tool, inp):
         binding = inp.get("bindToCurrentThread")
         if inp.get("enabled") is False or binding is True:
             return False
-        if binding is None and not (inp.get("projectId") or inp.get("scheduledTaskId")):
+        if binding is None and not any(inp.get(k) for k in (
+                "projectId", "environmentId", "scheduledTaskId")):
             return False
     batch = tool.endswith("create_threads")
     threads = inp.get("threads") if batch else [inp]
