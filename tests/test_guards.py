@@ -576,6 +576,163 @@ class DirectorPmOnly(HookCase):
         self.tool(name, inp, **extra)
         self.assertEqual(len(self.direct_work()), before, (name, inp))
 
+    def test_top_level_roles_without_director_marker(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        for prefix in ("mcp__t3-code__", "mcp__t3_code__"):
+            launch = prefix + "t3_thread_launch"
+            for inp in ({"message": "Act as the PM for X"},
+                        {"message": "# Handoff\nAct as the PM, taking over X"},
+                        {"message": "You are the implementer for X"},
+                        {"title": "PM · billing"}, {"title": "PM #123"},
+                        {"title": "Worker - billing"}):
+                with self.subTest(prefix=prefix, inp=inp):
+                    self.assertIn("delegate_task", self.tool(launch, inp)["permissionDecisionReason"])
+            project = {"title": "Worker pool design", "prompt": "Discuss PM rotation"}
+            batch = prefix + "create_threads"
+            self.assertIsNone(self.tool(batch, {"threads": [project]}))
+            for child in ({"title": "Reviewer · billing"}, {"prompt": "Act as a worker for X"}):
+                result = self.tool(batch, {"threads": [project, child]})
+                self.assertEqual(result["permissionDecision"], "deny")
+            self.assertIsNone(self.tool(launch, {"title": "PM planning", "message": "Discuss PM roles"}))
+            self.assertIsNone(self.tool(prefix + "delegate_task", {"task": "Act as the PM for X"}))
+        self.assertIsNotNone(self.tool(launch, {"title": "PM #123"}, agent_id="a1"))
+        self.director()
+        self.assertIsNotNone(self.tool(launch, {"message": "Act as the PM for X"}))
+
+    def test_reserved_child_marker(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        marked = "Project work\nMore context\n[af:child]\nContinue"
+        project = {"title": "Explain [af:child]", "message": "Use [af:child] here\n[af:child] suffix"}
+        for prefix in ("mcp__t3-code__", "mcp__t3_code_direct__"):
+            launch = prefix + "t3_thread_launch"
+            schedule = prefix + "schedule_task"
+            for name, args in (
+                (launch, {"message": marked}),
+                (launch, {"message": "Work\n  [af:child]"}),
+                (launch, {"message": "Work\r\n[af:child] \t\r\nNext"}),
+                (schedule, {"scheduledTaskId": "s", "enabled": False,
+                            "bindToCurrentThread": False, "prompt": marked}),
+                (schedule, {"scheduledTaskId": "s", "enabled": False, "prompt": marked}),
+                (schedule, {"scheduledTaskId": "s", "enabled": False, "title": "[af:child] X"}),
+                (launch, {"title": "[af:child] billing"}),
+                (prefix + "create_threads", {"threads": [project, {"message": "Info", "prompt": marked}]}),
+                (schedule, {"prompt": marked, "bindToCurrentThread": False}),
+            ):
+                self.assertEqual(self.tool(name, args)["permissionDecision"], "deny")
+            self.assertIsNone(self.tool(schedule, {"scheduledTaskId": "s", "enabled": False}))
+            self.assertIsNone(self.tool(schedule, {"scheduledTaskId": "s", "enabled": False,
+                                                   "bindToCurrentThread": True, "prompt": marked}))
+            self.assertIsNone(self.tool(launch, project))
+            self.assertIsNone(self.tool(prefix + "delegate_task", {"task": marked}))
+            self.assertIsNone(self.tool(schedule, {"prompt": marked, "bindToCurrentThread": True}))
+
+    def test_role_assignment_openings(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        for brief, deny in (
+            ("Act as the `reviewer` agent in ~/.claude/agents/reviewer.md", True),
+            ("**Act as the PM** for X", True),
+            ("Act as the PM (rotation) for X.", True),
+            ("You are reviewer 2 for PR #107.", True),
+            *((f"Act as the {role} sub-agent for this task.", True)
+              for role in ("review", "implementation", "design", "research", "test", "general")),
+            ("Act as the replacement PM for X", True),
+            ("Act as the new PM for X", True),
+            ("Act as the second reviewer for X", True),
+            ("Act as the Codex reviewer for X", True),
+            ("Take over as PM for X", True),
+            ("Act as the reviewer subagent for X", True),
+            ("Act as the PM of X", True),
+            ("Act as the PM handling billing", True),
+            ("You are the implementer—fix X", True),
+            ("> Act as the PM — X", True),
+            ("- Act as the PM for X", True),
+            ("You are a worker pool maintainer. Explain scheduling.", False),
+            ("You are an explorer of ideas.", False),
+            ("Act as a reviewer of my essay", False),
+            ("You are a reviewer of grant proposals.", False),
+            ("You are a project manager in a dairy farm.", False),
+            ("You are a worker in a factory simulation", False),
+            ("You are a project manager in a grazing rotation pilot", False),
+            ("You are a project manager in a dairy farm rotation schedule", False),
+            ("Act as a reviewer of the farm layout in issue #12", False),
+            ("Act as a reviewer of my PR draft essay", False),
+            ("Act as a reviewer of PR descriptions style guide", False),
+            ("Act as an explorer of ideas in the PR space", False),
+            ("Please act as the PM for X", True),
+            ("Act as a reviewer of PR #107", True),
+            ("Act as a reviewer of PR107", True),
+            ("Act as a reviewer of this PR: check the diff", True),
+            ("Act as a reviewer of https://github.com/x/y/pull/107", True),
+            ("Act as a reviewer of x/y#107", True),
+            ("You are a reviewer of pull request 107", True),
+            ("Act as a PM in the billing rotation", True),
+            ("Act as a reviewer of print layouts and pricing", False),
+            ("Act as the PM in rotation", True),
+        ):
+            with self.subTest(brief=brief):
+                single = self.tool("mcp__t3_code__t3_thread_launch", {"message": brief})
+                batch = self.tool("mcp__t3-code__create_threads",
+                                  {"threads": [{"title": "Project"}, {"prompt": brief}]})
+                for result in (single, batch):
+                    if deny:
+                        self.assertEqual(result["permissionDecision"], "deny")
+                    else:
+                        self.assertIsNone(result)
+
+    def test_marked_rotation_and_role_labels(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        self.director()
+        launch = "mcp__t3_code_direct__t3_thread_launch"
+        for title in ("PM-billing", "[PM] billing", "Reviewer (rotation)", "PM 12", "PM/billing"):
+            with self.subTest(title=title):
+                self.assertEqual(self.tool(launch, {"title": title})["permissionDecision"], "deny")
+        rotation = {"message": "Act as the PM (rotation) for X."}
+        self.assertEqual(self.tool(launch, rotation)["permissionDecision"], "deny")
+
+    def test_numbered_role_delimiters(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        for title in ("PM-cowtrol-api", "PM-rumi-app", "PM-agent-framework",
+                      "PM-cowtrol · readers", "PM-cowtrol #786", "PM-x: task",
+                      "Reviewer-2 PR107", "Reviewer 2 PR 107",
+                      "Reviewer-2", "Reviewer-2: PR 107", "Implementer-1 · fix",
+                      "Reviewer 2 · X", "Reviewer 1/2 PR107", "[Reviewer 2] PR107",
+                      "PM 2: billing", "Worker 1 - billing", "PM 2 — billing",
+                      "implementation sub-agent: billing", "review sub-agent — PR107",
+                      "design sub-agent - billing"):
+            with self.subTest(title=title):
+                single = self.tool("mcp__t3_code__t3_thread_launch", {"title": title})
+                batch = self.tool("mcp__t3-code__create_threads",
+                                  {"threads": [{"title": "Project"}, {"title": title}]})
+                for result in (single, batch):
+                    self.assertEqual(result["permissionDecision"], "deny")
+
+    def test_project_titles_and_scheduled_roles(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        for title in ("PM 2027 planning", "Reviewer 2 onboarding plan",
+                      "Reviewer 2-step onboarding", "Worker 3-phase rollout", "PM 2-week plan",
+                      "Worker-pool redesign", "PM-tools cleanup", "Reviewer-assignment bot",
+                      "Implementer-friendly docs", "Scout - new farm sites", "Explorer: grazing maps UX"):
+            self.assertIsNone(self.tool("mcp__t3_code__t3_thread_launch", {"title": title}))
+        schedule = "mcp__t3-code__schedule_task"
+        pm = {"prompt": "Act as the PM for X"}
+        for args in ({"bindToCurrentThread": False}, {"projectId": "other"}, {"environmentId": "other"},
+                     {"scheduledTaskId": "existing"}):
+            self.assertEqual(self.tool(schedule, dict(pm, **args))["permissionDecision"], "deny")
+        for args in ({}, {"bindToCurrentThread": True, "projectId": "here"},
+                     {"enabled": False, "scheduledTaskId": "existing"}):
+            self.assertIsNone(self.tool(schedule, dict(pm, **args)))
+        self.assertIsNone(self.tool(schedule, {"prompt": "Check progress", "bindToCurrentThread": False}))
+
+    def test_top_level_observe_and_disable(self):
+        tool = "mcp__t3-code__t3_thread_launch"
+        inp = {"message": "Act as the PM for private-text"}
+        self.assertIsNone(self.tool(tool, inp))
+        self.assertFalse(self.observed()[-1]["enforced"])
+        self.assertNotIn("private-text", str(self.observed()))
+        self.write_config({"director_guard": {"enabled": False, "enforce_from": PAST}})
+        self.assertIsNone(self.tool(tool, inp))
+        self.assertEqual(len(self.observed()), 1)
+
     def test_every_agent_type_is_logged(self):
         self.director()
         for t in ("implementer", "reviewer", "scout", "general-purpose", "Explore", "Plan", "custom"):

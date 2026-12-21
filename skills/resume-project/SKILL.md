@@ -11,6 +11,17 @@ the project lives and how to resume it. The chain is director -> PM -> workers:
 your only children are PMs, one per workstream, started with `delegate_task`
 and a brief that opens with "Act as the PM" (see `direct`).
 
+In every T3 child `task`, put `[af:child]` on its own line immediately
+after the opening role instruction. Preserve the opening, any required
+effort line and the exact target.
+
+Never use an unbound `schedule_task` to launch a child. Bind wakes to the current thread.
+Resume and rotate PMs as nested children through `delegate_task` under
+normal allocation. Never promote a PM or worker via `t3_thread_launch` or
+`create_threads`. Preserve the assigned target and require repository
+access checks before edits. If access is missing, return to the director
+for routing through an existing authorized repo director or a blocked handoff.
+
 For each managed T3 choice with a configured pool, apply
 `~/.claude/agent-framework/docs/allocation.md`. Use the [direct PM launch
 instructions](../direct/SKILL.md#pm-launch) for pins, the Claude check, release

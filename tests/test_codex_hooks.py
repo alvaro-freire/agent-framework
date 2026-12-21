@@ -112,6 +112,14 @@ class CodexHooks(unittest.TestCase):
         for name in ("hook-observe", "agent-actions"):
             self.assertNotIn("private-text", (self.home / (".claude/" + name + ".jsonl")).read_text())
 
+    def test_top_level_child_launch(self):
+        self.assertIn("director-guard", self.hook(tool="mcp__t3_code__t3_thread_launch",
+                                                inp={"message": "Act as the PM, taking over X"}))
+        self.assertIn("director-guard", self.hook(tool="mcp__t3_code__create_threads",
+                                                inp={"threads": [{"title": "X"}, {"title": "PM #12"}]}))
+        self.assertIsNone(self.hook(tool=DELEGATE, inp={
+            "task": "Act as the PM for X", "target": {"options": {"effort": "medium"}}}))
+
     def test_patch(self):
         patch = "*** Begin Patch\n*** Update File: app.py\n*** Move to: {}\n@@\n-a\n+b\n*** End Patch"
         for name in ("app2.py", ".codex/hooks.json", str(self.home / ".claude/hooks/guard-git.py")):

@@ -26,6 +26,19 @@ suitable same-task worker or PM on either vendor. Relaunching a finished child
 requires normal preflight and an exact matching `spawn`, even on the same thread.
 Reviews and rechecks always require fresh context.
 
+In every T3 child `task`, put `[af:child]` on its own line immediately
+after the opening role instruction. Preserve the opening, any required
+effort line and the exact target.
+
+Keep T3 PMs and workers nested under their parent with `delegate_task`,
+including replacements and rotations. Reserve `t3_thread_launch` and
+`create_threads` for explicitly requested top-level project threads.
+Never use an unbound `schedule_task` to launch a child. Bind wakes to the current thread.
+Use the authorized workspace and preserve the exact managed target. Never
+add a local `target.projectId`. Verify repository access before editing.
+If delegation or access fails, report it to the director. Use an existing
+authorized director in the repo if available. Never promote a child or use a context fork to launch one.
+
 With `resource_admission` enabled, local concurrency counts are advisory for
 all managed roles. Keep host limits, provider blocks, pins and review gates.
 On queue use one capacity or completion wake, or one bounded host wake if

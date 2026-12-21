@@ -6,6 +6,20 @@ It cannot intercept unrelated clients, change a running model, enable a
 subscription or grant permission. Native calls with fixed roles and direct
 user choices keep their pins. Never spend another member's allowance.
 
+In every T3 child `task`, put `[af:child]` on its own line immediately
+after the opening role instruction. Preserve the opening, any required
+effort line and the exact target.
+
+Use `delegate_task` for children, including rotations. The guard reserves
+the marker line (ignoring surrounding whitespace) anywhere in a launch message or prompt and the same
+prefix in a title. This includes batch entries and unbound schedules, including marked prompts supplied while paused.
+Bind wakes to the current thread. For example, a PM task starts with
+
+```text
+Act as the PM for billing.
+[af:child]
+```
+
 Use the same protocol from Claude and Codex. Apply
 [action eligibility](model-routing.md#action-eligibility) to the executing
 environment. Never turn a remembered GitHub, SSH, cluster or production

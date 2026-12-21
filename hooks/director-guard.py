@@ -13,14 +13,19 @@ with no extension (JSON inside); limits.py reads that exact path
 ~/.claude). prod-guard denies any agent
 write to that directory (Never tier).
 
-Only the main thread is checked: hook input that carries `agent_id` (present
+Top-level T3 role launches are checked before the director marker and
+subagent exemptions. The check uses enforce_from and checks for the child
+marker, role labels and brief openings on calls delivered to PreToolUse.
+
+For the director budget only the main thread is checked: hook input that carries `agent_id` (present
 only inside a subagent) is skipped. Children started through T3
 `delegate_task` are separate sessions with no marker.
 
 Every tool call in a director session is one of three kinds:
 
     delegate  Agent/Task, SendMessage, T3 delegate_task / thread send/launch /
-              create_threads. Free; resets the own-work counter on PostToolUse,
+              create_threads (if allowed by the separate top-level check).
+              Free; resets the own-work counter on PostToolUse,
               that is, only once the delegation succeeded.
     free      bookkeeping: gh pr|issue|run view/list/checks/status, gh search,
               git status/log/branch/fetch, ls, wc, date; Read/Write/Edit under
@@ -50,7 +55,7 @@ PM-only check (observe only): the model is director -> PM -> workers, and a
 director's only children are PMs started through T3 `delegate_task`. In a
 director session (marker present, main thread) these are logged as
 `director-direct-work` to the observe log, with `kind` and a truncated `what`,
-and never denied: any Agent/Task call (kind `agent`); a T3 `delegate_task` /
+and never denied by this observation step: any Agent/Task call (kind `agent`); a T3 `delegate_task` /
 `t3_thread_launch` / `create_threads` whose brief does not start with "Act as
 the PM" (`non-pm-launch`); `gh pr merge` or a `gh api` merge route
 (`gh-merge`); other gh writes (`gh-write`); `git commit|push` (`git-write`);
@@ -196,6 +201,38 @@ BRIEF_KEYS = {
     "mcp__t3-code__t3_thread_launch": ("message",),
 }
 THREAD_BRIEF_KEYS = ("message", "prompt", "task", "initialMessage")
+
+TOP_LEVEL_T3 = re.compile(r"mcp__t3[-_]code(?:[-_]direct)?__(t3_thread_launch|create_threads|schedule_task)")
+CHILD_MARKER = "[af:child]"
+NUMBERED_PR = r"(?:PR|pull request)\s*#?\d+\b"
+# T3 prefixes the task with its role, e.g. "implementation sub-agent".
+CHILD_ROLE = r"(?:PM|project manager|worker|implementer|reviewer|scout|explorer|(?:[\w-]+\s+)?sub[- ]?agent)"
+QUALIFIER = (r"(?:(?:new|fresh|replacement|successor|next|first|second|primary|adversarial|"
+             r"Claude|Codex|\d+(?:st|nd|rd|th))\s+){0,2}")
+# Reserve explicit role labels. A year or an ordinal followed by a project
+# description ("Reviewer 2 onboarding plan") is not a standalone label.
+LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}(?:\s*(?:$|[·#|()\[\]/:–—])|\s+-)))"
+# Scout and Explorer also name ordinary projects. Require a stronger
+# delimiter for those two bare names than for explicit sub-agent labels.
+ROLE_TITLE = re.compile(
+    rf"^\s*\[?{QUALIFIER}(?:{CHILD_ROLE}{LABEL_END}|"
+    rf"reviewer[- ]\d{{1,3}}\s+{NUMBERED_PR}|"
+    rf"(?!(?:scout|explorer)\s*[:–—-]){CHILD_ROLE}\s*(?:[:–—]|-\s)|"
+    rf"(?:PM-\w+(?:[.-]\w+)*|{CHILD_ROLE}-\d{{1,3}})"
+    r"(?=\s*(?:$|[·#|()\[\]/:–—])|\s+-))", re.I)
+# Match the object immediately after a legacy role assignment. Later
+# references to issues or rotations in ordinary prose are unrelated.
+REVIEW_OBJECT = (rf"(?:{NUMBERED_PR}|this (?:PR|pull request)\b|"
+                 r"https?://[^\s]+/pull/\d+\b|(?:[\w.-]+/)?[\w.-]+#\d+\b|"
+                 r"~/\.claude/agents/)")
+ROLE_BRIEF = re.compile(
+    rf"^\s*(?:[-*>]\s+)?(?:Please\s+)?(?:Act as|You are|Take over as)\s+"
+    rf"(?:the\s+{QUALIFIER}PM\s+of\s+\S|(?:the\s+|an?\s+)?{QUALIFIER}"
+    rf"(?:{CHILD_ROLE}(?=\s*(?:$|[·:#|–—/()\[\]!?.,;-]|\d+\b)|"
+    rf"\s+(?:for|on|to|(?:sub[- ]?)?agent|assigned|responsible|taking|handling|rotation)\b)"
+    rf"|{CHILD_ROLE}\s+(?:of|in)\s+{REVIEW_OBJECT}"
+    r"|(?:PM|project manager)\s+in\s+(?:the [\w.-]+ )?rotation\b))", re.I)
+
 GH_WRITE_SUB = {
     "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
            "update-branch", "lock", "unlock", "revert"},
@@ -605,6 +642,50 @@ def briefs(tool, inp):
     return [_brief(inp, BRIEF_KEYS.get(tool, ("task",)))]
 
 
+def top_level_child(tool, inp):
+    if not isinstance(tool, str) or not TOP_LEVEL_T3.fullmatch(tool) or not isinstance(inp, dict):
+        return False
+    scheduled = tool.endswith("schedule_task")
+    if scheduled:
+        # Omitted binding defaults to this thread locally. A project override
+        # can create a new thread. Updates can retain an unknown old binding.
+        binding = inp.get("bindToCurrentThread")
+        if binding is True:
+            return False
+        if binding is None and not any(inp.get(k) for k in (
+                "projectId", "environmentId", "scheduledTaskId")):
+            return False
+    batch = tool.endswith("create_threads")
+    threads = inp.get("threads") if batch else [inp]
+    if not isinstance(threads, list):
+        return False
+    for thread in threads:
+        title = _brief(thread, ("title",)) or ""
+        if title.lstrip().startswith(CHILD_MARKER):
+            return True
+        if isinstance(thread, dict) and any(
+                line.strip() == CHILD_MARKER
+                for key in THREAD_BRIEF_KEYS
+                if isinstance(value := thread.get(key), str)
+                for line in value.splitlines()):
+            return True
+        # A paused update can store a marked prompt for a later ID-only
+        # resume. Only skip legacy guessing after checking supplied markers.
+        if scheduled and inp.get("enabled") is False:
+            continue
+        if ROLE_TITLE.match(title.replace("`", "").replace("**", "")):
+            return True
+        keys = THREAD_BRIEF_KEYS if batch else ("prompt",) if scheduled else ("message",)
+        brief = _brief(thread, keys) or ""
+        for line in brief.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if ROLE_BRIEF.match(line.replace("`", "").replace("**", "")):
+                return True
+            break
+    return False
+
+
 def tag_is_write(args):
     """args after `tag`. Listing (no name, or any list flag) is a read."""
     flags = set()
@@ -876,12 +957,19 @@ NO_DEADLINE = "director-guard: guard deadline unavailable; command denied to fai
 
 def run(data):
     """The deny reason for one hook call, or None."""
-    if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):
+    if not isinstance(data, dict) or not data.get("session_id"):
         return None
     cfg = load_config()
     if cfg.get("enabled") is False:
         return None
     event = data.get("hook_event_name")
+    if event == "PreToolUse" and top_level_child(data.get("tool_name") or "", data.get("tool_input")):
+        enforced = enforcing(cfg, data=data)
+        log(data, "top-level-child", enforced=enforced)
+        if enforced:
+            return "director-guard: Use T3 delegate_task for nested PMs and workers, including rotations."
+    if data.get("agent_id"):
+        return None
     if event == "UserPromptSubmit":
         on_prompt(data, cfg)
         return None
