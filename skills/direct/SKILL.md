@@ -16,6 +16,13 @@ subagent of any type (`implementer`, `reviewer`, `scout`, `general-purpose`), no
 If T3 is unavailable, record the missing PM capability and wake condition.
 The PM starts, briefs and judges them. Its workers stay out of your context.
 
+Keep all T3 PM and worker threads nested via `delegate_task`, including
+rotations. Never fall back to `t3_thread_launch` or `create_threads`.
+Keep the assigned target unchanged. Require workers to verify repository
+access before edits and report missing access through the PM. Route to an
+existing authorized director in that repo if available, otherwise record
+the missing workspace and wake condition.
+
 You only: read the handoff, the inbox and the PMs' verdicts and report paths; write the inbox, the handoff
 block and the digest; talk to PMs; send relevant Slack messages (active host instructions § Autonomy).
 You never run scouts, reviewers or implementers, `gh pr merge` or any other gh write, `git commit` or

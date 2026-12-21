@@ -13,7 +13,11 @@ with no extension (JSON inside); limits.py reads that exact path
 ~/.claude). prod-guard denies any agent
 write to that directory (Never tier).
 
-Only the main thread is checked: hook input that carries `agent_id` (present
+Top-level T3 role launches are checked before the director marker and
+subagent exemptions. The check uses enforce_from and sees only explicit
+role labels and brief openings on calls delivered to PreToolUse.
+
+For the director budget only the main thread is checked: hook input that carries `agent_id` (present
 only inside a subagent) is skipped. Children started through T3
 `delegate_task` are separate sessions with no marker.
 
@@ -196,6 +200,13 @@ BRIEF_KEYS = {
     "mcp__t3-code__t3_thread_launch": ("message",),
 }
 THREAD_BRIEF_KEYS = ("message", "prompt", "task", "initialMessage")
+
+TOP_LEVEL_T3 = re.compile(r"mcp__t3[-_]code(?:[-_]direct)?__(t3_thread_launch|create_threads)")
+CHILD_ROLE = r"(?:PM|project manager|worker|implementer|reviewer|scout|explorer)"
+ROLE_TITLE = re.compile(rf"^\s*{CHILD_ROLE}\s*(?:$|[·:#|–—]|-\s)", re.I)
+ROLE_BRIEF = re.compile(
+    rf"^\s*(?:Act as|You are)\s+(?:(?:the|a|an)\s+)?{CHILD_ROLE}\b", re.I)
+
 GH_WRITE_SUB = {
     "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
            "update-branch", "lock", "unlock", "revert"},
@@ -605,6 +616,26 @@ def briefs(tool, inp):
     return [_brief(inp, BRIEF_KEYS.get(tool, ("task",)))]
 
 
+def top_level_child(tool, inp):
+    if not isinstance(tool, str) or not TOP_LEVEL_T3.fullmatch(tool) or not isinstance(inp, dict):
+        return False
+    batch = tool.endswith("create_threads")
+    threads = inp.get("threads") if batch else [inp]
+    if not isinstance(threads, list):
+        return False
+    for thread in threads:
+        if ROLE_TITLE.match(_brief(thread, ("title",)) or ""):
+            return True
+        brief = _brief(thread, THREAD_BRIEF_KEYS if batch else ("message",)) or ""
+        for line in brief.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if ROLE_BRIEF.match(line):
+                return True
+            break
+    return False
+
+
 def tag_is_write(args):
     """args after `tag`. Listing (no name, or any list flag) is a read."""
     flags = set()
@@ -876,12 +907,19 @@ NO_DEADLINE = "director-guard: guard deadline unavailable; command denied to fai
 
 def run(data):
     """The deny reason for one hook call, or None."""
-    if not isinstance(data, dict) or data.get("agent_id") or not data.get("session_id"):
+    if not isinstance(data, dict) or not data.get("session_id"):
         return None
     cfg = load_config()
     if cfg.get("enabled") is False:
         return None
     event = data.get("hook_event_name")
+    if event == "PreToolUse" and top_level_child(data.get("tool_name") or "", data.get("tool_input")):
+        enforced = enforcing(cfg, data=data)
+        log(data, "top-level-child", enforced=enforced)
+        if enforced:
+            return "Use T3 delegate_task for nested PMs and workers, including rotations."
+    if data.get("agent_id"):
+        return None
     if event == "UserPromptSubmit":
         on_prompt(data, cfg)
         return None

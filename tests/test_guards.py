@@ -576,6 +576,39 @@ class DirectorPmOnly(HookCase):
         self.tool(name, inp, **extra)
         self.assertEqual(len(self.direct_work()), before, (name, inp))
 
+    def test_top_level_roles_without_director_marker(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        for prefix in ("mcp__t3-code__", "mcp__t3_code__"):
+            launch = prefix + "t3_thread_launch"
+            for inp in ({"message": "Act as the PM for X"},
+                        {"message": "# Handoff\nAct as the PM, taking over X"},
+                        {"message": "You are the implementer for X"},
+                        {"title": "PM · billing"}, {"title": "PM #123"},
+                        {"title": "Worker - billing"}):
+                with self.subTest(prefix=prefix, inp=inp):
+                    self.assertIn("delegate_task", self.tool(launch, inp)["permissionDecisionReason"])
+            project = {"title": "Worker pool design", "prompt": "Discuss PM rotation"}
+            batch = prefix + "create_threads"
+            self.assertIsNone(self.tool(batch, {"threads": [project]}))
+            for child in ({"title": "Reviewer · billing"}, {"prompt": "Act as a worker for X"}):
+                result = self.tool(batch, {"threads": [project, child]})
+                self.assertEqual(result["permissionDecision"], "deny")
+            self.assertIsNone(self.tool(launch, {"title": "PM planning", "message": "Discuss PM roles"}))
+            self.assertIsNone(self.tool(prefix + "delegate_task", {"task": "Act as the PM for X"}))
+        self.assertIsNotNone(self.tool(launch, {"title": "PM #123"}, agent_id="a1"))
+        self.director()
+        self.assertIsNotNone(self.tool(launch, {"message": "Act as the PM for X"}))
+
+    def test_top_level_observe_and_disable(self):
+        tool = "mcp__t3-code__t3_thread_launch"
+        inp = {"message": "Act as the PM for private-text"}
+        self.assertIsNone(self.tool(tool, inp))
+        self.assertFalse(self.observed()[-1]["enforced"])
+        self.assertNotIn("private-text", str(self.observed()))
+        self.write_config({"director_guard": {"enabled": False, "enforce_from": PAST}})
+        self.assertIsNone(self.tool(tool, inp))
+        self.assertEqual(len(self.observed()), 1)
+
     def test_every_agent_type_is_logged(self):
         self.director()
         for t in ("implementer", "reviewer", "scout", "general-purpose", "Explore", "Plan", "custom"):
