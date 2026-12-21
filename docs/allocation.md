@@ -11,8 +11,8 @@ after the opening role instruction. Preserve the opening, any required
 effort line and the exact target.
 
 Use `delegate_task` for children, including rotations. The guard reserves
-the exact marker line anywhere in a launch message or prompt and the same
-prefix in a title. This includes batch entries and unbound schedules.
+the marker line (ignoring surrounding whitespace) anywhere in a launch message or prompt and the same
+prefix in a title. This includes batch entries and unbound schedules, including marked prompts supplied while paused.
 Bind wakes to the current thread. For example, a PM task starts with
 
 ```text

@@ -608,11 +608,20 @@ class DirectorPmOnly(HookCase):
             schedule = prefix + "schedule_task"
             for name, args in (
                 (launch, {"message": marked}),
+                (launch, {"message": "Work\n  [af:child]"}),
+                (launch, {"message": "Work\r\n[af:child] \t\r\nNext"}),
+                (schedule, {"scheduledTaskId": "s", "enabled": False,
+                            "bindToCurrentThread": False, "prompt": marked}),
+                (schedule, {"scheduledTaskId": "s", "enabled": False, "prompt": marked}),
+                (schedule, {"scheduledTaskId": "s", "enabled": False, "title": "[af:child] X"}),
                 (launch, {"title": "[af:child] billing"}),
                 (prefix + "create_threads", {"threads": [project, {"message": "Info", "prompt": marked}]}),
                 (schedule, {"prompt": marked, "bindToCurrentThread": False}),
             ):
                 self.assertEqual(self.tool(name, args)["permissionDecision"], "deny")
+            self.assertIsNone(self.tool(schedule, {"scheduledTaskId": "s", "enabled": False}))
+            self.assertIsNone(self.tool(schedule, {"scheduledTaskId": "s", "enabled": False,
+                                                   "bindToCurrentThread": True, "prompt": marked}))
             self.assertIsNone(self.tool(launch, project))
             self.assertIsNone(self.tool(prefix + "delegate_task", {"task": marked}))
             self.assertIsNone(self.tool(schedule, {"prompt": marked, "bindToCurrentThread": True}))

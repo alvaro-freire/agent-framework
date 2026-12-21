@@ -650,7 +650,7 @@ def top_level_child(tool, inp):
         # Omitted binding defaults to this thread locally. A project override
         # can create a new thread. Updates can retain an unknown old binding.
         binding = inp.get("bindToCurrentThread")
-        if inp.get("enabled") is False or binding is True:
+        if binding is True:
             return False
         if binding is None and not any(inp.get(k) for k in (
                 "projectId", "environmentId", "scheduledTaskId")):
@@ -661,11 +661,19 @@ def top_level_child(tool, inp):
         return False
     for thread in threads:
         title = _brief(thread, ("title",)) or ""
-        if title.lstrip().startswith(CHILD_MARKER) or ROLE_TITLE.match(title.replace("`", "").replace("**", "")):
+        if title.lstrip().startswith(CHILD_MARKER):
             return True
         if isinstance(thread, dict) and any(
-                CHILD_MARKER in value.splitlines() for key in THREAD_BRIEF_KEYS
-                if isinstance(value := thread.get(key), str)):
+                line.strip() == CHILD_MARKER
+                for key in THREAD_BRIEF_KEYS
+                if isinstance(value := thread.get(key), str)
+                for line in value.splitlines()):
+            return True
+        # A paused update can store a marked prompt for a later ID-only
+        # resume. Only skip legacy guessing after checking supplied markers.
+        if scheduled and inp.get("enabled") is False:
+            continue
+        if ROLE_TITLE.match(title.replace("`", "").replace("**", "")):
             return True
         keys = THREAD_BRIEF_KEYS if batch else ("prompt",) if scheduled else ("message",)
         brief = _brief(thread, keys) or ""
