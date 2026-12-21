@@ -125,6 +125,24 @@ class DevCheck(unittest.TestCase):
         self.verify(self.launch("200"), 1)
         self.assertFalse((self.root / "argv").exists())
 
+    def test_wildcard_occupied(self):
+        for family, wildcard in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
+            if family == socket.AF_INET6 and not socket.has_ipv6:
+                continue
+            with self.subTest(address=wildcard), socket.socket(family) as listener:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind((wildcard, 0))
+                listener.listen()
+                self.port = listener.getsockname()[1]
+                with self.launch("200") as proc:
+                    proc.communicate(timeout=9)
+                    self.assertEqual(proc.returncode, 1)
+                self.assertFalse((self.root / "argv").exists())
+                host = "::1" if family == socket.AF_INET6 else "127.0.0.1"
+                listener.settimeout(2)
+                with socket.create_connection((host, self.port), timeout=2):
+                    listener.accept()[0].close()
+
     def test_no_custom_commands(self):
         for name in ("predev", "postdev"):
             self.verify(self.launch("200", hooks={name: "echo"}), 2)

@@ -100,8 +100,14 @@ def main():
                 "--port", str(args.port)])
     if script == "vite":
         cmd.append("--strictPort")
+    # BSD can overlay a wildcard listener with a reusable loopback bind.
+    # Inspect both address families before attempting an exclusive bind.
+    existing = subprocess.run(
+        ["lsof", "-nP", f"-iTCP:{args.port}", "-sTCP:LISTEN", "-Fp"],
+        capture_output=True, timeout=3)
+    if existing.returncode != 1 or existing.stdout or existing.stderr:
+        raise RuntimeError("port occupied or listener check unavailable")
     with socket.socket() as probe:
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", args.port))
         probe.listen()
 
