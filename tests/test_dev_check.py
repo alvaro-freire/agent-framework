@@ -21,7 +21,8 @@ if os.fork():
         sys.exit(1)
     os.wait()
     sys.exit(0)
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if os.environ["MODE"] != "201":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if os.environ["MODE"] == "exit":
     time.sleep(0.25)
 s = socket.socket()
@@ -75,6 +76,9 @@ class DevCheck(unittest.TestCase):
         if self.port != self.other.getsockname()[1]:
             with socket.socket() as sock:
                 self.assertNotEqual(sock.connect_ex(("127.0.0.1", self.port)), 0)
+
+    def test_graceful_group_exit(self):
+        self.verify(self.launch("201"), 0)
 
     def test_smoke(self):
         self.verify(self.launch("200"), 0)

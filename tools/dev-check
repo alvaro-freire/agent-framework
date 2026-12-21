@@ -50,6 +50,19 @@ def shutdown(server):
         os.killpg(server.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # Darwin returns EPERM for a group containing only zombies. Require
+        # positive evidence from the pinned session before accepting that.
+        if sys.platform != "darwin":
+            raise
+        snapshot = subprocess.run(
+            ["ps", "-g", str(server.pid), "-o", "pgid=,stat="],
+            capture_output=True, text=True, timeout=2)
+        rows = [line.split() for line in snapshot.stdout.splitlines()]
+        if snapshot.returncode or not rows or not all(
+                len(row) == 2 and row[0] == str(server.pid) and row[1].startswith("Z")
+                for row in rows):
+            raise
     server.wait(timeout=3)
 
 
