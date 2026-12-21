@@ -24,7 +24,8 @@ only inside a subagent) is skipped. Children started through T3
 Every tool call in a director session is one of three kinds:
 
     delegate  Agent/Task, SendMessage, T3 delegate_task / thread send/launch /
-              create_threads. Free; resets the own-work counter on PostToolUse,
+              create_threads (if allowed by the separate top-level check).
+              Free; resets the own-work counter on PostToolUse,
               that is, only once the delegation succeeded.
     free      bookkeeping: gh pr|issue|run view/list/checks/status, gh search,
               git status/log/branch/fetch, ls, wc, date; Read/Write/Edit under
@@ -54,7 +55,7 @@ PM-only check (observe only): the model is director -> PM -> workers, and a
 director's only children are PMs started through T3 `delegate_task`. In a
 director session (marker present, main thread) these are logged as
 `director-direct-work` to the observe log, with `kind` and a truncated `what`,
-and never denied: any Agent/Task call (kind `agent`); a T3 `delegate_task` /
+and never denied by this observation step: any Agent/Task call (kind `agent`); a T3 `delegate_task` /
 `t3_thread_launch` / `create_threads` whose brief does not start with "Act as
 the PM" (`non-pm-launch`); `gh pr merge` or a `gh api` merge route
 (`gh-merge`); other gh writes (`gh-write`); `git commit|push` (`git-write`);
@@ -204,8 +205,11 @@ THREAD_BRIEF_KEYS = ("message", "prompt", "task", "initialMessage")
 TOP_LEVEL_T3 = re.compile(r"mcp__t3[-_]code(?:[-_]direct)?__(t3_thread_launch|create_threads)")
 CHILD_ROLE = r"(?:PM|project manager|worker|implementer|reviewer|scout|explorer)"
 ROLE_TITLE = re.compile(rf"^\s*{CHILD_ROLE}\s*(?:$|[·:#|–—]|-\s)", re.I)
+# Match role assignments, including the review-panel's inline code, without
+# treating compound nouns such as "worker pool maintainer" as assignments.
 ROLE_BRIEF = re.compile(
-    rf"^\s*(?:Act as|You are)\s+(?:(?:the|a|an)\s+)?{CHILD_ROLE}\b", re.I)
+    rf"^\s*(?:Act as|You are)\s+(?:(?:the|a|an)\s+)?{CHILD_ROLE}"
+    r"(?=\s*$|[.,:;!?]|\s+(?:for|on|in|to|agent|assigned|responsible|taking)\b)", re.I)
 
 GH_WRITE_SUB = {
     "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
@@ -630,7 +634,7 @@ def top_level_child(tool, inp):
         for line in brief.splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            if ROLE_BRIEF.match(line):
+            if ROLE_BRIEF.match(line.replace("`", "").replace("**", "")):
                 return True
             break
     return False
@@ -917,7 +921,7 @@ def run(data):
         enforced = enforcing(cfg, data=data)
         log(data, "top-level-child", enforced=enforced)
         if enforced:
-            return "Use T3 delegate_task for nested PMs and workers, including rotations."
+            return "director-guard: Use T3 delegate_task for nested PMs and workers, including rotations."
     if data.get("agent_id"):
         return None
     if event == "UserPromptSubmit":

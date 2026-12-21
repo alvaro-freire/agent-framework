@@ -599,6 +599,24 @@ class DirectorPmOnly(HookCase):
         self.director()
         self.assertIsNotNone(self.tool(launch, {"message": "Act as the PM for X"}))
 
+    def test_role_assignment_openings(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        for brief, deny in (
+            ("Act as the `reviewer` agent in ~/.claude/agents/reviewer.md", True),
+            ("**Act as the PM** for X", True),
+            ("You are a worker pool maintainer. Explain scheduling.", False),
+            ("You are an explorer of ideas.", False),
+        ):
+            with self.subTest(brief=brief):
+                single = self.tool("mcp__t3_code__t3_thread_launch", {"message": brief})
+                batch = self.tool("mcp__t3-code__create_threads",
+                                  {"threads": [{"title": "Project"}, {"prompt": brief}]})
+                for result in (single, batch):
+                    if deny:
+                        self.assertEqual(result["permissionDecision"], "deny")
+                    else:
+                        self.assertIsNone(result)
+
     def test_top_level_observe_and_disable(self):
         tool = "mcp__t3-code__t3_thread_launch"
         inp = {"message": "Act as the PM for private-text"}
