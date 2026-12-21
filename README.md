@@ -13,7 +13,7 @@ and [opt in to Codex](docs/provider-portability.md) on the same machine.
    escalates, keeps its context light, and replaces a PM whose context has bloated.
 3. **Reviews are checkable.** Reviewer 1 (or the single reviewer) is never the author vendor (the adversarial second reviewer may be, with a fresh context); one
    reviewer on SMALL PRs, two on RISKY ones (see `docs/model-routing.md`); a fixed JSON verdict with evidence
-   per acceptance criterion; a new commit voids verdicts; at most two fix rounds.
+   per acceptance criterion; a new commit voids verdicts; follow the [fix round limits](docs/efficient-workflow.md#fix-rounds).
 4. **Trust by tiers, not approvals.** Never (hook-blocked) / Ask (one batched
    inbox with defaults) / Do and log (action log, daily digest, spend cap) / Do
    (everything reversible).
@@ -26,6 +26,8 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 
 | Path | What |
 |---|---|
+| [`tools/verify-regression`](docs/efficient-workflow.md#bug-fixes) | Compare a trusted regression check across two prepared trees |
+| [`tools/dispatch/task-outcomes`](docs/delivery-report.md#task-outcomes) | Private implementation and closure counts |
 | [`tools/dev-check`](docs/efficient-workflow.md#local-dev-servers) | Supervised frontend checks with automatic shutdown |
 | [`tools/compact-log` and `tools/review-packet`](docs/efficient-workflow.md) | Bounded test diagnostics and commit-pinned review summaries |
 | [`tools/pm-state`](docs/pm-state.md) and [`tools/pm-health`](tools/pm-health) | PR events, PM rotation and read-only recovery diagnostics |

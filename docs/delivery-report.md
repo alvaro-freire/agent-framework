@@ -81,3 +81,27 @@ a day. A ledger cannot establish coverage of work missing from both inputs.
 Optional [exhaustion counts](t3-dispatch-report.md) cover all recorded runs
 by provider in the exact UTC day, independently of the closure cohort.
 No file gives null. An absent provider has no observed bucket.
+
+## Task outcomes
+
+Run `tools/dispatch/task-outcomes` for all recorded history in the local
+decisions.sqlite3 database. Use `--db PATH` for a different snapshot. Optional
+`--closures PATH` joins the private ledger above. The command opens SQLite
+read-only and returns only aggregate counts. Keep them private.
+
+- Each linked implementation group has one initial assignment, lacks one,
+  or is ambiguous (multiple initials, inconsistent candidate role, skipped
+  link or phase mismatch). Synthetic trials and review-only work are excluded.
+  Fix, retry and pending counts overlap these groups and count tasks once.
+  A missing trial on an implementation link is pending. Coverage counts are
+  individual trials or candidates and can overlap pending tasks.
+- Initial assignment results use only unique initials. The narrower
+  `first_pass_without_followup` excludes observed fixes and retries. Missing
+  links can hide work. Neither count establishes delivery.
+- Delivery is null without a ledger. For unique initials only, count accepted
+  and rejected fully linked closures, separating absent, incompletely linked
+  and conflicting evidence. An explicit first pass contradicting a recorded
+  failure, rework, fix or retry is counted as conflicting. Pending assignment
+  outcomes alone cannot invalidate explicit closure evidence. First pass and
+  unknown first pass are subsets of accepted. The report cannot infer outcomes
+  for work outside the snapshot or establish that a ledger is complete.
