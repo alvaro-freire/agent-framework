@@ -26,6 +26,9 @@ Before PM launch or rotation for isolated edits, follow Repository routing
 in `~/.claude/agent-framework/docs/allocation.md`. Verify the T3 workspace
 root, Git root, remote and parent checkout. Route mismatches through an
 authorized repo director and require acknowledgement before cutover.
+Only an authorized non-director host session may set up the project and
+launch a reusable top-level director after an explicit user request.
+Directors ask that host to perform setup and never launch a director themselves.
 
 For each managed T3 choice with a configured pool, apply
 `~/.claude/agent-framework/docs/allocation.md`. Use the [direct PM launch

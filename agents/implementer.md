@@ -16,6 +16,12 @@ and do what is unambiguous.
 
 ## Before editing
 
+Before writing, compare the canonical `git rev-parse --show-toplevel` path
+with the assigned checkout (the prepared worktree for isolated edits).
+Verify the remote owner/repo without exposing credentials and compare
+`git rev-parse HEAD` with the expected base commit. If any check fails
+or cannot be verified, stop before writing and report to the PM.
+
 Briefly map each acceptance criterion to an existing pattern and a test.
 Identify the most likely regression and confirm the exact verification command.
 Keep this in working notes. If a failure needs deeper investigation, return

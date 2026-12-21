@@ -61,6 +61,13 @@ class ProviderSync(unittest.TestCase):
             self.assertEqual(fields["name"], name)
             self.assertTrue(fields["description"])
             self.assertTrue(fields["developer_instructions"])
+            if name == "implementer":
+                instructions = " ".join(fields["developer_instructions"].split())
+                for check in ("git rev-parse --show-toplevel", "assigned checkout",
+                              "Verify the remote owner/repo",
+                              "`git rev-parse HEAD` with the expected base commit",
+                              "stop before writing and report to the PM"):
+                    self.assertIn(check, instructions)
             self.assertNotIn("CLAUDE.md", data)
             self.assertNotIn("model", fields)
             self.assertEqual(fields.get("sandbox_mode"), None if name == "implementer" else "read-only")

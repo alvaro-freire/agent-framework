@@ -61,6 +61,17 @@ class ProviderPolicy(unittest.TestCase):
                      "Before editing, workers verify"):
             self.assertIn(rule, routing)
 
+    def test_directors_relay_setup_to_authorized_host(self):
+        for path in ("templates/provider-common.md", "docs/allocation.md",
+                     "skills/direct/SKILL.md", "skills/resume-project/SKILL.md"):
+            with self.subTest(path=path):
+                policy = prose(path)
+                self.assertIn("Only an authorized non-director host session may set up "
+                              "the project and launch a reusable top-level director "
+                              "after an explicit user request", policy)
+                self.assertIn("Directors ask that host to perform setup and never "
+                              "launch a director themselves", policy)
+
     def test_argument_skills_accept_host_without_substitution(self):
         for name in ("direct", "resume-project", "review-panel"):
             with self.subTest(name=name):

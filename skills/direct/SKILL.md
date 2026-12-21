@@ -32,10 +32,12 @@ Before PM launch or rotation for isolated edits, follow Repository routing
 in `~/.claude/agent-framework/docs/allocation.md`. Verify the T3 workspace
 root, Git root, remote and parent checkout. Route mismatches through an
 authorized repo director and require acknowledgement before cutover.
+Only an authorized non-director host session may set up the project and
+launch a reusable top-level director after an explicit user request.
+Directors ask that host to perform setup and never launch a director themselves.
 
 For routing you may verify project and thread metadata, exchange director
-handoffs and set up an explicitly requested reusable top-level director
-under host rules. This exception never applies to child launches.
+handoffs and relay the setup request to the authorized host. This exception never applies to child launches.
 
 You only: read the handoff, the inbox and the PMs' verdicts and report paths; write the inbox, the handoff
 block and the digest; talk to PMs; send relevant Slack messages (active host instructions § Autonomy).

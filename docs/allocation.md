@@ -53,9 +53,12 @@ project cannot host the edits, the director routes the work as follows.
    ask once for explicit authorization
    for a reusable top-level project director in that repo. Record the request
    and wake condition, continue independent work and recheck before creation.
-   Once explicitly requested, handle project setup and director launch
-   automatically through an authorized host with normal director preflight.
-   Directors themselves still launch only PMs.
+   Only an authorized non-director host session may set up the project and
+   launch a reusable top-level director after an explicit user request.
+   Directors ask that host to perform setup and never launch a director themselves.
+   For example, the original general T3 coordinating session can handle
+   setup automatically if authorized. It rechecks for an existing director
+   and runs normal director preflight before launch. Children cannot do this.
    Never ask the user to paste a brief or create PMs. If blocked, record the
    missing capability. Never promote a child or use a context fork.
 3. Send the verified director a handoff via `t3_thread_send` with scope,
