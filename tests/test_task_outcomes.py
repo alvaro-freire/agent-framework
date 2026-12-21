@@ -83,3 +83,45 @@ class TaskOutcomes(unittest.TestCase):
         self.add(None)
         self.db.execute("DROP TABLE task_links")
         self.assertEqual(self.report()["coverage"]["unlinked_implement_trials"], 1)
+
+    def test_candidate_only(self):
+        self.add(None, result="missing")
+        self.db.executescript("DROP TABLE trials; DROP TABLE task_links;")
+        result = self.report()
+        self.assertEqual(result["coverage"]["unsampled_implement_candidates"], 1)
+        self.assertEqual(sum(result["initial_assignments"].values()), 0)
+
+    def test_link_before_first_trial_and_unavailable_skip(self):
+        self.add(result="missing")
+        self.db.execute("DROP TABLE trials")
+        result = self.report()
+        self.assertEqual(result["initial_assignments"]["pending"], 1)
+        self.assertEqual(result["coverage"]["unsampled_implement_candidates"], 1)
+        self.db.execute("UPDATE candidates SET skip='unavailable'")
+        result = self.report()
+        self.assertEqual(result["coverage"]["skipped_implement_candidates"], 1)
+        self.assertEqual(result["coverage"]["unsampled_implement_candidates"], 0)
+        self.assertEqual(result["implementation_tasks"]["ambiguous"], 1)
+        self.assertEqual(sum(result["initial_assignments"].values()), 0)
+
+    def test_trials_only(self):
+        self.add()
+        self.add(synthetic=1)
+        self.db.executescript("DROP TABLE candidates; DROP TABLE task_links;")
+        result = self.report()
+        self.assertEqual(result["coverage"]["missing_candidate_trials"], 1)
+        self.assertEqual(sum(result["implementation_tasks"].values()), 0)
+
+    def test_invalid_snapshots(self):
+        self.db.executescript("DROP TABLE candidates; DROP TABLE trials; DROP TABLE task_links;")
+        self.report(error=True)
+        self.db.execute("CREATE TABLE unrelated(id PRIMARY KEY)")
+        self.report(error=True)
+        self.db.execute("CREATE TABLE candidates(id TEXT PRIMARY KEY,role TEXT,skip TEXT)")
+        for ddl in ("CREATE TABLE trials(id PRIMARY KEY,result)",
+                    "CREATE TABLE trials(id,result,synthetic)",
+                    "CREATE TABLE trials(id PRIMARY KEY,result,synthetic TEXT)",
+                    "CREATE VIEW trials AS SELECT id, role AS result, 0 AS synthetic FROM candidates"):
+            self.db.execute(ddl)
+            self.report(error=True)
+            self.db.execute("DROP VIEW trials" if "VIEW" in ddl else "DROP TABLE trials")

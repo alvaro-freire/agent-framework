@@ -14,16 +14,46 @@ delivery = runpy.run_path(str(Path(__file__).resolve().with_name("delivery-repor
 IMPLEMENT = {"implement", "fix", "retry"}
 
 
+# Tables are created independently as the first handoff progresses.
+RELATIONS = {
+    "trials": {"id": "TEXT", "result": "TEXT", "synthetic": "INTEGER"},
+    "candidates": {"id": "TEXT", "role": "TEXT", "skip": "TEXT"},
+    "task_links": {"id": "TEXT", "task_hash": "TEXT", "phase": "TEXT"},
+}
+
+
+def relations(db):
+    tables = {}
+    for name, fields in RELATIONS.items():
+        kind = db.execute("SELECT type FROM sqlite_master WHERE name=? COLLATE NOCASE",
+                          (name,)).fetchone()
+        if kind is None:
+            columns = ", ".join(f"CAST(NULL AS {typ}) AS {field}" for field, typ in fields.items())
+            tables[name] = f"(SELECT {columns} WHERE 0)"
+            continue
+        if kind[0] != "table":
+            raise ValueError
+        info = db.execute(f"PRAGMA table_info({name})").fetchall()
+        types = {row[1]: row[2].upper() for row in info}
+        if ([row[1] for row in info if row[5]] != ["id"]
+                or any(types.get(field) not in ("", typ) for field, typ in fields.items())):
+            raise ValueError
+        tables[name] = name
+    if not any(name == source for name, source in tables.items()):
+        raise ValueError
+    return tables
+
+
 def summarize(db, ledger):
     db.execute("BEGIN")
-    linked = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_links'").fetchone()
-    links = "task_links" if linked else "(SELECT NULL AS id, NULL AS task_hash, NULL AS phase WHERE 0)"
-    rows = db.execute(f"""
-        WITH ids AS (SELECT id FROM trials UNION SELECT id FROM {links} UNION SELECT id FROM candidates)
+    sources = relations(db)
+    rows = db.execute("""
+        WITH ids AS (SELECT id FROM {trials} UNION SELECT id FROM {task_links}
+                     UNION SELECT id FROM {candidates})
         SELECT c.role, l.task_hash, l.phase, t.result, t.id IS NULL, c.skip
-        FROM ids LEFT JOIN candidates c USING(id) LEFT JOIN {links} l USING(id)
-        LEFT JOIN trials t USING(id) WHERE t.synthetic=0 OR t.id IS NULL
-    """)
+        FROM ids LEFT JOIN {candidates} c USING(id) LEFT JOIN {task_links} l USING(id)
+        LEFT JOIN {trials} t USING(id) WHERE t.synthetic=0 OR t.id IS NULL
+    """.format(**sources))
     groups = defaultdict(list)
     gaps = Counter(unlinked_implement_trials=0, missing_candidate_trials=0,
                    unsampled_implement_candidates=0, skipped_implement_candidates=0)
