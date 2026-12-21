@@ -27,6 +27,54 @@ limitation into a vendor pin. Keep both eligible vendors in the live catalog
 when permitted. A confirmed missing capability excludes only the affected
 instance for that operation. Preserve host and user pins and review separation.
 
+## Repository routing
+
+Before PM launch or rotation for isolated edits, and again before worker
+allocation, verify the local T3 environment, project ID and workspace root
+with `t3_project_list` and the parent thread details. Compare canonical paths
+against the intended repo's `git rev-parse --show-toplevel`, verify the remote
+owner/repo without exposing credentials and confirm the parent checkout and
+base commit. Use permitted read-only evidence or request it from the owning
+session. A matching name, a nested repo under a non-Git projects folder or
+a shell `cd` cannot establish that T3 will isolate the right checkout.
+Local `delegate_task` rejects a different `target.projectId`. Never add it,
+create manual worktrees as a workaround, weaken isolation or bypass guards.
+On unknown or wrong roots, remotes or bases, stop that launch and report
+the mismatch through the PM to the director.
+
+If verified, proceed with normal nested allocation. When the current
+project cannot host the edits, the director routes the work as follows.
+
+1. Find the exact repo project. Use `t3_thread_search`, `t3_thread_list` and
+   `t3_thread_read` to verify top-level director authority and reconcile
+   active PMs, branches, PR heads and watches across both projects. Reuse
+   existing ownership. Resolve ambiguous owners before assigning work.
+2. If no authorized director exists and creation was not requested,
+   ask once for explicit authorization
+   for a reusable top-level project director in that repo. Record the request
+   and wake condition, continue independent work and recheck before creation.
+   Only an authorized non-director host session may set up the project and
+   launch a reusable top-level director after an explicit user request.
+   Directors ask that host to perform setup and never launch a director themselves.
+   For example, the original general T3 coordinating session can handle
+   setup automatically if authorized. It rechecks for an existing director
+   and runs normal director preflight before launch. Children cannot do this.
+   Never ask the user to paste a brief or create PMs. If blocked, record the
+   missing capability. Never promote a child or use a context fork.
+3. Send the verified director a handoff via `t3_thread_send` with scope,
+   acceptance criteria, pins, risk, ownership, checkpoint keys, original
+   director IDs, PR URLs, full heads, watches and next action. Require
+   acknowledgement of scope and ownership before cutover. Until then keep
+   the current owner and watches, with no duplicate launch or cutover.
+   For inherited assignments follow [director recovery](pm-state.md#new-director-session).
+   Checkpoint first, quiesce the old consumer and keep one watch owner per
+   queue. Reconcile live state before resuming.
+4. The repo director delegates only nested PMs. PMs delegate nested workers.
+   Run fresh preflight for each managed launch and preserve the exact target.
+   Before editing, workers verify their assigned checkout root (the prepared
+   worktree for isolated edits), remote and expected base. Stop and report
+   any mismatch before writing.
+
 ## Operator setup
 
 Opt in with a private `~/.claude/dispatch/pool.json` (0600, directory 0700).
