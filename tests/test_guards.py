@@ -621,6 +621,12 @@ class DirectorPmOnly(HookCase):
             ("- Act as the PM for X", True),
             ("You are a worker pool maintainer. Explain scheduling.", False),
             ("You are an explorer of ideas.", False),
+            ("Act as a reviewer of my essay", False),
+            ("You are a reviewer of grant proposals.", False),
+            ("You are a project manager in a dairy farm.", False),
+            ("You are a worker in a factory simulation", False),
+            ("Act as a reviewer of PR #107", True),
+            ("Act as the PM in rotation", True),
         ):
             with self.subTest(brief=brief):
                 single = self.tool("mcp__t3_code__t3_thread_launch", {"message": brief})
@@ -659,7 +665,8 @@ class DirectorPmOnly(HookCase):
         self.write_config({"director_guard": {"enforce_from": PAST}})
         for title in ("PM 2027 planning", "Reviewer 2 onboarding plan",
                       "Reviewer 2-step onboarding", "Worker 3-phase rollout", "PM 2-week plan",
-                      "Scout - new farm sites", "Explorer: grazing maps UX"):
+                      "Worker-pool redesign", "PM-tools cleanup", "Reviewer-assignment bot",
+                      "Implementer-friendly docs", "Scout - new farm sites", "Explorer: grazing maps UX"):
             self.assertIsNone(self.tool("mcp__t3_code__t3_thread_launch", {"title": title}))
         schedule = "mcp__t3-code__schedule_task"
         pm = {"prompt": "Act as the PM for X"}

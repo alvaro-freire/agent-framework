@@ -214,12 +214,13 @@ LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}(?:\s*(?:$|[·#|()\[\]/:–—])|\
 # delimiter for those two bare names than for explicit sub-agent labels.
 ROLE_TITLE = re.compile(
     rf"^\s*\[?{QUALIFIER}(?:{CHILD_ROLE}{LABEL_END}|"
-    rf"(?!(?:scout|explorer)\s*[:–—-]){CHILD_ROLE}\s*[:–—-])", re.I)
+    rf"(?!(?:scout|explorer)\s*[:–—-]){CHILD_ROLE}\s*(?:[:–—]|-\s)|"
+    rf"PM-\w+\s*$)", re.I)
 ROLE_BRIEF = re.compile(
-    rf"^\s*(?:[-*>]\s+)?(?:Act as|You are|Take over as)\s+(?:(?:the|a|an)\s+)?{QUALIFIER}"
+    rf"^\s*(?:[-*>]\s+)?(?:Act as|You are|Take over as)\s+(?:(?:(?P<definite>the)|a|an)\s+)?{QUALIFIER}"
     rf"(?:{CHILD_ROLE}(?=\s*(?:$|[·:#|–—/()\[\]!?.,;-]|\d+\b)|"
-    rf"\s+(?:for|on|in|to|(?:sub[- ]?)?agent|assigned|responsible|taking|handling|rotation)\b)"
-    rf"|(?!explorer\b){CHILD_ROLE}\s+of\b)", re.I)
+    rf"\s+(?:for|on|to|(?:sub[- ]?)?agent|assigned|responsible|taking|handling|rotation)\b)"
+    rf"|{CHILD_ROLE}\s+(?:of|in)\s+(?(definite)|(?=(?:PR\b|#\d|rotation\b|~/\.claude/agents/))))", re.I)
 
 GH_WRITE_SUB = {
     "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
