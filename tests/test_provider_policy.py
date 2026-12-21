@@ -41,15 +41,23 @@ class ProviderPolicy(unittest.TestCase):
                 for rule in ("Before PM launch or rotation for isolated edits",
                              "Repository routing", "docs/allocation.md",
                              "T3 workspace root, Git root, remote and parent checkout",
-                             "acknowledgement before cutover", "delegate_task"):
+                             "Route mismatches through an authorized repo director",
+                             "acknowledgement before cutover"):
                     self.assertIn(rule, policy)
+
+        direct = prose("skills/direct/SKILL.md")
+        self.assertIn("This exception never applies to child launches", direct)
+        self.assertIn("Repeat Repository routing before isolated worker allocation",
+                      direct.partition("## PM brief")[2])
 
         routing = prose("docs/allocation.md").split("## Repository routing")[1].split("## ")[0]
         for rule in ("t3_project_list", "git rev-parse --show-toplevel",
                      "rejects a different `target.projectId`", "t3_thread_search",
                      "t3_thread_list", "t3_thread_read", "t3_thread_send",
                      "ask once for explicit authorization", "original director IDs",
-                     "quiesce the old consumer", "preserve the exact target",
+                     "Never ask the user to paste a brief or create PMs",
+                     "keep the current owner and watches", "one watch owner per queue",
+                     "Run fresh preflight", "quiesce the old consumer", "preserve the exact target",
                      "Before editing, workers verify"):
             self.assertIn(rule, routing)
 
