@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Private aggregate counts from a read-only dispatch snapshot and optional closure ledger."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import runpy
+import sqlite3
+import sys
+
+delivery = runpy.run_path(str(Path(__file__).resolve().with_name("delivery-report")))
+IMPLEMENT = {"implement", "fix", "retry"}
+
+
+def summarize(db, ledger):
+    db.execute("BEGIN")
+    linked = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_links'").fetchone()
+    links = "task_links" if linked else "(SELECT NULL AS id, NULL AS task_hash, NULL AS phase WHERE 0)"
+    rows = db.execute(f"""
+        WITH ids AS (SELECT id FROM trials UNION SELECT id FROM {links} UNION SELECT id FROM candidates)
+        SELECT c.role, l.task_hash, l.phase, t.result, t.id IS NULL, c.skip
+        FROM ids LEFT JOIN candidates c USING(id) LEFT JOIN {links} l USING(id)
+        LEFT JOIN trials t USING(id) WHERE t.synthetic=0 OR t.id IS NULL
+    """)
+    groups = defaultdict(list)
+    gaps = Counter(unlinked_implement_trials=0, missing_candidate_trials=0,
+                   unsampled_implement_candidates=0, skipped_implement_candidates=0)
+    for role, task, phase, result, missing, skip in rows:
+        if role is None and not missing:
+            gaps["missing_candidate_trials"] += 1
+        if role == "implement" and missing:
+            gaps["skipped_implement_candidates" if skip else "unsampled_implement_candidates"] += 1
+        if task is None:
+            if role == "implement" and not missing:
+                gaps["unlinked_implement_trials"] += 1
+            continue
+        delivery["digest"](task)
+        if role == "implement" or phase in IMPLEMENT:
+            groups[task].append((phase, role, result, skip))
+
+    counts = Counter(unique_initial=0, ambiguous=0, missing_initial=0, with_fix=0, with_retry=0,
+                     pending=0, first_pass_without_followup=0)
+    outcomes = Counter(first_pass=0, rework=0, failed=0, pending=0)
+    closed = Counter(accepted=0, rejected=0, first_pass=0, accepted_first_pass_unknown=0,
+                     incomplete_links=0, absent=0, conflicting_first_pass=0)
+    for task, entries in groups.items():
+        phases = [p for p, *_ in entries]
+        counts["with_fix"] += "fix" in phases
+        counts["with_retry"] += "retry" in phases
+        counts["pending"] += any(r is None for _, _, r, _ in entries)
+        initial = [r for p, _, r, _ in entries if p == "implement"]
+        if len(initial) > 1 or any(role != "implement" or p not in IMPLEMENT or skip
+                                   for p, role, _, skip in entries):
+            counts["ambiguous"] += 1
+            continue
+        if not initial:
+            counts["missing_initial"] += 1
+            continue
+        counts["unique_initial"] += 1
+        outcome = initial[0] if initial[0] is not None else "pending"
+        if outcome not in outcomes:
+            raise ValueError
+        outcomes[outcome] += 1
+        clean = len(entries) == 1 and outcome == "first_pass"
+        counts["first_pass_without_followup"] += clean
+        if ledger is None:
+            continue
+        record = ledger.get(task)
+        if not record:
+            closed["absent"] += 1
+        elif not record["fully_linked"]:
+            closed["incomplete_links"] += 1
+        elif record["first_pass"] and (len(entries) > 1 or outcome in ("failed", "rework")):
+            closed["conflicting_first_pass"] += 1
+        elif record["accepted"]:
+            closed["accepted"] += 1
+            closed["first_pass"] += record["first_pass"] is True
+            closed["accepted_first_pass_unknown"] += record["first_pass"] is None
+        else:
+            closed["rejected"] += 1
+    return dict(coverage=gaps, implementation_tasks=counts, initial_assignments=outcomes,
+                delivery=closed if ledger is not None else None)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "Invalid arguments. Check --help.\n")
+
+
+def main():
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--db", type=Path, default=Path.home()/".claude/dispatch/decisions.sqlite3")
+    parser.add_argument("--closures", type=Path)
+    args = parser.parse_args()
+    ledger = delivery["closures"](args.closures, datetime.now(timezone.utc)) if args.closures else None
+    with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return summarize(db, ledger)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(), sort_keys=True))
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError, RecursionError):
+        sys.exit("Invalid dispatch snapshot or private closure evidence.")
