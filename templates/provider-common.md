@@ -33,7 +33,7 @@ Never use an unbound `schedule_task` to launch a child. Bind wakes to the curren
 Use the authorized workspace and preserve the exact managed target. Never
 add a local `target.projectId`. Verify repository access before editing.
 If delegation or access fails, report it to the director. Use an existing
-authorized director in the repo if available. Never promote a child.
+authorized director in the repo if available. Never promote a child or use a context fork to launch one.
 
 With `resource_admission` enabled, local concurrency counts are advisory for
 all managed roles. Keep host limits, provider blocks, pins and review gates.

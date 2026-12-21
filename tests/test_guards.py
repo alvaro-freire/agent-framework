@@ -645,7 +645,9 @@ class DirectorPmOnly(HookCase):
     def test_numbered_role_delimiters(self):
         self.write_config({"director_guard": {"enforce_from": PAST}})
         for title in ("Reviewer 2 · X", "Reviewer 1/2 PR107", "[Reviewer 2] PR107",
-                      "PM 2: billing", "Worker 1 - billing", "PM 2 — billing"):
+                      "PM 2: billing", "Worker 1 - billing", "PM 2 — billing",
+                      "implementation sub-agent: billing", "review sub-agent — PR107",
+                      "design sub-agent - billing"):
             with self.subTest(title=title):
                 single = self.tool("mcp__t3_code__t3_thread_launch", {"title": title})
                 batch = self.tool("mcp__t3-code__create_threads",
@@ -656,6 +658,7 @@ class DirectorPmOnly(HookCase):
     def test_project_titles_and_scheduled_roles(self):
         self.write_config({"director_guard": {"enforce_from": PAST}})
         for title in ("PM 2027 planning", "Reviewer 2 onboarding plan",
+                      "Reviewer 2-step onboarding", "Worker 3-phase rollout", "PM 2-week plan",
                       "Scout - new farm sites", "Explorer: grazing maps UX"):
             self.assertIsNone(self.tool("mcp__t3_code__t3_thread_launch", {"title": title}))
         schedule = "mcp__t3-code__schedule_task"

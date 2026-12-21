@@ -209,10 +209,12 @@ QUALIFIER = (r"(?:(?:new|fresh|replacement|successor|next|first|second|primary|a
              r"Claude|Codex|\d+(?:st|nd|rd|th))\s+){0,2}")
 # Reserve explicit role labels. A year or an ordinal followed by a project
 # description ("Reviewer 2 onboarding plan") is not a standalone label.
-LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}\s*(?:$|[·#|()\[\]/:–—-])))"
+LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}(?:\s*(?:$|[·#|()\[\]/:–—])|\s+-)))"
+# Scout and Explorer also name ordinary projects. Require a stronger
+# delimiter for those two bare names than for explicit sub-agent labels.
 ROLE_TITLE = re.compile(
     rf"^\s*\[?{QUALIFIER}(?:{CHILD_ROLE}{LABEL_END}|"
-    rf"(?:PM|project manager|worker|implementer|reviewer)\s*[:–—-])", re.I)
+    rf"(?!(?:scout|explorer)\s*[:–—-]){CHILD_ROLE}\s*[:–—-])", re.I)
 ROLE_BRIEF = re.compile(
     rf"^\s*(?:[-*>]\s+)?(?:Act as|You are|Take over as)\s+(?:(?:the|a|an)\s+)?{QUALIFIER}"
     rf"(?:{CHILD_ROLE}(?=\s*(?:$|[·:#|–—/()\[\]!?.,;-]|\d+\b)|"
