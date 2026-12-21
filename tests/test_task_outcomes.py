@@ -91,18 +91,32 @@ class TaskOutcomes(unittest.TestCase):
         self.assertEqual(result["coverage"]["unsampled_implement_candidates"], 1)
         self.assertEqual(sum(result["initial_assignments"].values()), 0)
 
-    def test_link_before_first_trial_and_unavailable_skip(self):
+    def test_link_before_first_trial_and_terminal_skips(self):
         self.add(result="missing")
         self.db.execute("DROP TABLE trials")
         result = self.report()
         self.assertEqual(result["initial_assignments"]["pending"], 1)
         self.assertEqual(result["coverage"]["unsampled_implement_candidates"], 1)
+        self.assertEqual(result["implementation_tasks"]["pending"], 1)
+        for reason in ("unavailable", "abandoned", "sensitive"):
+            with self.subTest(reason=reason):
+                self.db.execute("UPDATE candidates SET skip=?", (reason,))
+                result = self.report()
+                self.assertEqual(result["coverage"]["skipped_implement_candidates"], 1)
+                self.assertEqual(result["coverage"]["unsampled_implement_candidates"], 0)
+                self.assertEqual(result["implementation_tasks"]["ambiguous"], 1)
+                self.assertEqual(result["implementation_tasks"]["pending"], 0)
+                self.assertEqual(sum(result["initial_assignments"].values()), 0)
+
+    def test_pending_retry_with_skipped_initial(self):
+        self.add(result="missing")
         self.db.execute("UPDATE candidates SET skip='unavailable'")
-        result = self.report()
-        self.assertEqual(result["coverage"]["skipped_implement_candidates"], 1)
-        self.assertEqual(result["coverage"]["unsampled_implement_candidates"], 0)
-        self.assertEqual(result["implementation_tasks"]["ambiguous"], 1)
-        self.assertEqual(sum(result["initial_assignments"].values()), 0)
+        self.add(phase="retry", result=None)
+        tasks = self.report()["implementation_tasks"]
+        self.assertEqual(tasks["ambiguous"], 1)
+        self.assertEqual(tasks["pending"], 1)
+        self.db.execute("UPDATE trials SET result='first_pass'")
+        self.assertEqual(self.report()["implementation_tasks"]["pending"], 0)
 
     def test_trials_only(self):
         self.add()

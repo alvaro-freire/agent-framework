@@ -79,7 +79,7 @@ def summarize(db, ledger):
         phases = [p for p, *_ in entries]
         counts["with_fix"] += "fix" in phases
         counts["with_retry"] += "retry" in phases
-        counts["pending"] += any(r is None for _, _, r, _ in entries)
+        counts["pending"] += any(r is None and skip is None for _, _, r, skip in entries)
         initial = [r for p, _, r, _ in entries if p == "implement"]
         if len(initial) > 1 or any(role != "implement" or p not in IMPLEMENT or skip
                                    for p, role, _, skip in entries):

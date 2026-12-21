@@ -93,8 +93,10 @@ read-only and returns only aggregate counts. Keep them private.
   or is ambiguous (multiple initials, inconsistent candidate role, skipped
   link or phase mismatch). Synthetic trials and review-only work are excluded.
   Fix, retry and pending counts overlap these groups and count tasks once.
-  A missing trial on an implementation link is pending. Coverage counts are
-  individual trials or candidates and can overlap pending tasks.
+  A task is pending if any unskipped implementation link lacks a trial or
+  result. A terminal skip (unavailable, abandoned or sensitive) makes the
+  group ambiguous. Other unresolved links can still keep that group pending.
+  Coverage counts individual trials or candidates and can overlap pending tasks.
 - Initial assignment results use only unique initials. The narrower
   `first_pass_without_followup` excludes observed fixes and retries. Missing
   links can hide work. Neither count establishes delivery.
