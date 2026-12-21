@@ -29,6 +29,7 @@ Reviews and rechecks always require fresh context.
 Keep T3 PMs and workers nested under their parent with `delegate_task`,
 including replacements and rotations. Reserve `t3_thread_launch` and
 `create_threads` for explicitly requested top-level project threads.
+Never use an unbound `schedule_task` to launch a child. Bind wakes to the current thread.
 Use the authorized workspace and preserve the exact managed target. Never
 add a local `target.projectId`. Verify repository access before editing.
 If delegation or access fails, report it to the director. Use an existing

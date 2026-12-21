@@ -202,16 +202,21 @@ BRIEF_KEYS = {
 }
 THREAD_BRIEF_KEYS = ("message", "prompt", "task", "initialMessage")
 
-TOP_LEVEL_T3 = re.compile(r"mcp__t3[-_]code(?:[-_]direct)?__(t3_thread_launch|create_threads)")
-CHILD_ROLE = r"(?:PM|project manager|worker|implementer|reviewer|review\s+sub-?agent|scout|explorer)"
-# Labels can be numbered or delimited, including bracketed rotation notes.
-LABEL_END = r"(?=\s*(?:$|[·:#|–—/()\[\]!?.,;-]|\d+\b))"
-ROLE_TITLE = re.compile(rf"^\s*\[?{CHILD_ROLE}{LABEL_END}", re.I)
-# Require assignment syntax for a following word. "Worker pool maintainer"
-# and "explorer of ideas" describe ordinary project roles.
+TOP_LEVEL_T3 = re.compile(r"mcp__t3[-_]code(?:[-_]direct)?__(t3_thread_launch|create_threads|schedule_task)")
+# T3 prefixes the task with its role, e.g. "implementation sub-agent".
+CHILD_ROLE = r"(?:PM|project manager|worker|implementer|reviewer|scout|explorer|(?:[\w-]+\s+)?sub[- ]?agent)"
+QUALIFIER = (r"(?:(?:new|fresh|replacement|successor|next|first|second|primary|adversarial|"
+             r"Claude|Codex|\d+(?:st|nd|rd|th))\s+){0,2}")
+# Reserve explicit role labels. A year or an ordinal followed by a project
+# description ("Reviewer 2 onboarding plan") is not a standalone label.
+LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}\s*$))"
+ROLE_TITLE = re.compile(
+    rf"^\s*\[?{QUALIFIER}(?:{CHILD_ROLE}{LABEL_END}|"
+    rf"(?:PM|project manager|worker|implementer|reviewer)\s*[:–—-])", re.I)
 ROLE_BRIEF = re.compile(
-    rf"^\s*(?:[-*>]\s+)?(?:Act as|You are)\s+(?:(?:the|a|an)\s+)?"
-    rf"(?:{CHILD_ROLE}(?:{LABEL_END}|\s+(?:for|on|in|to|(?:sub-?)?agent|assigned|responsible|taking|handling|rotation)\b)"
+    rf"^\s*(?:[-*>]\s+)?(?:Act as|You are|Take over as)\s+(?:(?:the|a|an)\s+)?{QUALIFIER}"
+    rf"(?:{CHILD_ROLE}(?=\s*(?:$|[·:#|–—/()\[\]!?.,;-]|\d+\b)|"
+    rf"\s+(?:for|on|in|to|(?:sub[- ]?)?agent|assigned|responsible|taking|handling|rotation)\b)"
     rf"|(?!explorer\b){CHILD_ROLE}\s+of\b)", re.I)
 
 GH_WRITE_SUB = {
@@ -626,6 +631,15 @@ def briefs(tool, inp):
 def top_level_child(tool, inp):
     if not isinstance(tool, str) or not TOP_LEVEL_T3.fullmatch(tool) or not isinstance(inp, dict):
         return False
+    scheduled = tool.endswith("schedule_task")
+    if scheduled:
+        # Omitted binding defaults to this thread locally. A project override
+        # can create a new thread. Updates can retain an unknown old binding.
+        binding = inp.get("bindToCurrentThread")
+        if inp.get("enabled") is False or binding is True:
+            return False
+        if binding is None and not (inp.get("projectId") or inp.get("scheduledTaskId")):
+            return False
     batch = tool.endswith("create_threads")
     threads = inp.get("threads") if batch else [inp]
     if not isinstance(threads, list):
@@ -634,7 +648,8 @@ def top_level_child(tool, inp):
         title = _brief(thread, ("title",)) or ""
         if ROLE_TITLE.match(title.replace("`", "").replace("**", "")):
             return True
-        brief = _brief(thread, THREAD_BRIEF_KEYS if batch else ("message",)) or ""
+        keys = THREAD_BRIEF_KEYS if batch else ("prompt",) if scheduled else ("message",)
+        brief = _brief(thread, keys) or ""
         for line in brief.splitlines():
             if not line.strip() or line.lstrip().startswith("#"):
                 continue

@@ -606,7 +606,13 @@ class DirectorPmOnly(HookCase):
             ("**Act as the PM** for X", True),
             ("Act as the PM (rotation) for X.", True),
             ("You are reviewer 2 for PR #107.", True),
-            ("Act as the review sub-agent for this task.", True),
+            *((f"Act as the {role} sub-agent for this task.", True)
+              for role in ("review", "implementation", "design", "research", "test", "general")),
+            ("Act as the replacement PM for X", True),
+            ("Act as the new PM for X", True),
+            ("Act as the second reviewer for X", True),
+            ("Act as the Codex reviewer for X", True),
+            ("Take over as PM for X", True),
             ("Act as the reviewer subagent for X", True),
             ("Act as the PM of X", True),
             ("Act as the PM handling billing", True),
@@ -635,6 +641,21 @@ class DirectorPmOnly(HookCase):
                 self.assertEqual(self.tool(launch, {"title": title})["permissionDecision"], "deny")
         rotation = {"message": "Act as the PM (rotation) for X."}
         self.assertEqual(self.tool(launch, rotation)["permissionDecision"], "deny")
+
+    def test_project_titles_and_scheduled_roles(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        for title in ("PM 2027 planning", "Reviewer 2 onboarding plan",
+                      "Scout - new farm sites", "Explorer: grazing maps UX"):
+            self.assertIsNone(self.tool("mcp__t3_code__t3_thread_launch", {"title": title}))
+        schedule = "mcp__t3-code__schedule_task"
+        pm = {"prompt": "Act as the PM for X"}
+        for args in ({"bindToCurrentThread": False}, {"projectId": "other"},
+                     {"scheduledTaskId": "existing"}):
+            self.assertEqual(self.tool(schedule, dict(pm, **args))["permissionDecision"], "deny")
+        for args in ({}, {"bindToCurrentThread": True, "projectId": "here"},
+                     {"enabled": False, "scheduledTaskId": "existing"}):
+            self.assertIsNone(self.tool(schedule, dict(pm, **args)))
+        self.assertIsNone(self.tool(schedule, {"prompt": "Check progress", "bindToCurrentThread": False}))
 
     def test_top_level_observe_and_disable(self):
         tool = "mcp__t3-code__t3_thread_launch"

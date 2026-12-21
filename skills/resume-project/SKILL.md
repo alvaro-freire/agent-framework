@@ -11,6 +11,7 @@ the project lives and how to resume it. The chain is director -> PM -> workers:
 your only children are PMs, one per workstream, started with `delegate_task`
 and a brief that opens with "Act as the PM" (see `direct`).
 
+Never use an unbound `schedule_task` to launch a child. Bind wakes to the current thread.
 Resume and rotate PMs as nested children through `delegate_task` under
 normal allocation. Never promote a PM or worker via `t3_thread_launch` or
 `create_threads`. Preserve the assigned target and require repository

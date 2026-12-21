@@ -18,6 +18,7 @@ The PM starts, briefs and judges them. Its workers stay out of your context.
 
 Keep all T3 PM and worker threads nested via `delegate_task`, including
 rotations. Never fall back to `t3_thread_launch` or `create_threads`.
+Never use an unbound `schedule_task` to launch a child. Bind wakes to the current thread.
 Keep the assigned target unchanged. Require workers to verify repository
 access before edits and report missing access through the PM. Route to an
 existing authorized director in that repo if available, otherwise record
