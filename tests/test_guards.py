@@ -626,6 +626,13 @@ class DirectorPmOnly(HookCase):
             ("You are a project manager in a dairy farm.", False),
             ("You are a worker in a factory simulation", False),
             ("Act as a reviewer of PR #107", True),
+            ("Act as a reviewer of PR107", True),
+            ("Act as a reviewer of this PR: check the diff", True),
+            ("Act as a reviewer of https://github.com/x/y/pull/107", True),
+            ("Act as a reviewer of x/y#107", True),
+            ("You are a reviewer of pull request 107", True),
+            ("Act as a PM in the billing rotation", True),
+            ("Act as a reviewer of print layouts and pricing", False),
             ("Act as the PM in rotation", True),
         ):
             with self.subTest(brief=brief):
@@ -650,7 +657,10 @@ class DirectorPmOnly(HookCase):
 
     def test_numbered_role_delimiters(self):
         self.write_config({"director_guard": {"enforce_from": PAST}})
-        for title in ("Reviewer 2 · X", "Reviewer 1/2 PR107", "[Reviewer 2] PR107",
+        for title in ("PM-cowtrol-api", "PM-rumi-app", "PM-agent-framework",
+                      "PM-cowtrol · readers", "PM-cowtrol #786", "PM-x: task",
+                      "Reviewer-2", "Reviewer-2: PR 107", "Implementer-1 · fix",
+                      "Reviewer 2 · X", "Reviewer 1/2 PR107", "[Reviewer 2] PR107",
                       "PM 2: billing", "Worker 1 - billing", "PM 2 — billing",
                       "implementation sub-agent: billing", "review sub-agent — PR107",
                       "design sub-agent - billing"):

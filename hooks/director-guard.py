@@ -215,12 +215,15 @@ LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}(?:\s*(?:$|[·#|()\[\]/:–—])|\
 ROLE_TITLE = re.compile(
     rf"^\s*\[?{QUALIFIER}(?:{CHILD_ROLE}{LABEL_END}|"
     rf"(?!(?:scout|explorer)\s*[:–—-]){CHILD_ROLE}\s*(?:[:–—]|-\s)|"
-    rf"PM-\w+\s*$)", re.I)
+    rf"(?:PM-\w+(?:[.-]\w+)*|{CHILD_ROLE}-\d{{1,3}})"
+    r"(?=\s*(?:$|[·#|()\[\]/:–—])|\s+-))", re.I)
+# Search only the opening line for work identifiers after a persona prefix.
+WORK_REFERENCE = r"(?:\bPR(?:\d+)?\b|\bpull\s+request\b|/pull/\d|#\d|\brotation\b|~/\.claude/agents/)"
 ROLE_BRIEF = re.compile(
     rf"^\s*(?:[-*>]\s+)?(?:Act as|You are|Take over as)\s+(?:(?:(?P<definite>the)|a|an)\s+)?{QUALIFIER}"
     rf"(?:{CHILD_ROLE}(?=\s*(?:$|[·:#|–—/()\[\]!?.,;-]|\d+\b)|"
     rf"\s+(?:for|on|to|(?:sub[- ]?)?agent|assigned|responsible|taking|handling|rotation)\b)"
-    rf"|{CHILD_ROLE}\s+(?:of|in)\s+(?(definite)|(?=(?:PR\b|#\d|rotation\b|~/\.claude/agents/))))", re.I)
+    rf"|{CHILD_ROLE}\s+(?:of|in)\s+(?(definite)|(?=.*{WORK_REFERENCE})))", re.I)
 
 GH_WRITE_SUB = {
     "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
