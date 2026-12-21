@@ -65,3 +65,9 @@ After confirmed handoff
 and release run `handoff` once for opted-in non-sensitive work. Use `skip`
 for exclusions and `outcome` for actual results. On recovery run `reconcile`
 and check pending evidence. Never handwrite sample JSON or retry paid attempts.
+
+For local Vite or Next.js HTTP checks use foreground
+`~/.claude/agent-framework/tools/dev-check npm run dev` as described in
+`docs/efficient-workflow.md` in the framework. Verify cleanup on both hosts.
+Stop only your own servers. Retain one only on explicit user request via
+the existing cleanup procedure.

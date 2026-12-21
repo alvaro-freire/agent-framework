@@ -26,6 +26,7 @@ Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 
 | Path | What |
 |---|---|
+| [`tools/dev-check`](docs/efficient-workflow.md#local-dev-servers) | Supervised frontend checks with automatic shutdown |
 | [`tools/compact-log` and `tools/review-packet`](docs/efficient-workflow.md) | Bounded test diagnostics and commit-pinned review summaries |
 | [`tools/pm-state`](docs/pm-state.md) and [`tools/pm-health`](tools/pm-health) | PR events, PM rotation and read-only recovery diagnostics |
 | [`tools/dispatch/measure`](docs/measurement.md) and [`tools/dispatch/delivery-report`](docs/delivery-report.md) | Local child usage and daily implementation outcomes with coverage |
