@@ -8,6 +8,10 @@ import time
 import dispatch
 
 GRACE = 20
+RECOVERY = 15
+WINDOW = 20
+MAX_AGE = 3600
+WARMUP = 5
 FLOORS = {role: (5, 4) for role in dispatch.TIERS}
 FLOORS.update(extract=(2, 2), implement=(4, 3))
 MAX_COST = (15, 12)
@@ -92,9 +96,9 @@ def _reading():
     return None
 
 
-def _initialized(db):
+def _initialized(db, table="resource_starts"):
     return db is not None and db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='resource_starts'").fetchone()
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
 
 
 def release(db, token_hash, now):
@@ -123,6 +127,31 @@ def _band(cpu, ram, pressure):
     return "soft" if max(cpu, ram) >= 80 else "normal"
 
 
+def _estimates(db, costs, now):
+    """Overlay nearest-rank p90 without feeding it back into the EWMA."""
+    if not _initialized(db, "resource_deltas"):
+        return costs
+    for role, baseline in costs.items():
+        rows = db.execute("""SELECT cpu,ram FROM resource_deltas WHERE role=?
+                             AND observed>? AND observed<=? ORDER BY rowid DESC LIMIT ?""",
+                          (role, now - MAX_AGE, now, WINDOW)).fetchall()
+        if len(rows) >= WARMUP:
+            rank = len(rows) - len(rows) // 10 - 1
+            if any(not 0 <= x <= cap for row in rows for x, cap in zip(row, MAX_COST)):
+                raise ValueError
+            costs[role] = tuple(max(low, sorted(values)[rank])
+                                for low, values in zip(baseline, zip(*rows)))
+    return costs
+
+
+def _recovery(db, now):
+    if _initialized(db, "resource_pressure"):
+        row = db.execute("SELECT observed FROM resource_pressure WHERE id=1").fetchone()
+        if row:
+            return max(0, row[0] + RECOVERY - now) if now >= row[0] else 0
+    return 0
+
+
 def snapshot(db, now):
     """Read-only even before the first allocation. Expose no lease identifiers."""
     sample = _reading()
@@ -131,8 +160,8 @@ def snapshot(db, now):
     cpu, ram, pressure = sample
     count, c, r, costs = _reservations(db, now)
     return dict(cpu_pct=cpu, ram_pct=ram, pressure=pressure, band=_band(*sample),
-                reservations=count, reserved_cpu_pct=c, reserved_ram_pct=r,
-                estimates={role: dict(cpu_pct=x, ram_pct=y) for role, (x, y) in costs.items()})
+                recovery_s=_recovery(db, now), reservations=count, reserved_cpu_pct=c, reserved_ram_pct=r,
+                estimates={role: dict(cpu_pct=x, ram_pct=y) for role, (x, y) in _estimates(db, costs, now).items()})
 
 
 def _observe(db, now, cpu, ram, costs):
@@ -147,6 +176,11 @@ def _observe(db, now, cpu, ram, costs):
     delta = (cpu - old_cpu, ram - old_ram)
     if now - started > GRACE or any(abs(x) > cap for x, cap in zip(delta, MAX_COST)):
         return
+    db.execute("INSERT INTO resource_deltas VALUES(?,?,?,?)",
+               (role, now, max(0, delta[0]), max(0, delta[1])))
+    db.execute("""DELETE FROM resource_deltas WHERE role=? AND rowid NOT IN
+                  (SELECT rowid FROM resource_deltas WHERE role=? ORDER BY rowid DESC LIMIT ?)""",
+               (role, role, WINDOW))
     # Smooth system noise and never train below the role's conservative floor.
     costs[role] = tuple(max(low, .75 * last + .25 * max(low, x))
                         for low, last, x in zip(FLOORS[role], costs[role], delta))
@@ -159,11 +193,17 @@ def admit(db, role, token_hash, expires, now):
     if sample is None:
         return dict(action="manual", reason="resource-telemetry")
     cpu, ram, pressure = sample
-    if pressure != "normal":
-        return dict(action="queue", reason="resource-pressure", retry_after_s=15)
-    if max(cpu, ram) >= 90:
-        return dict(action="queue", reason="resource-limit", retry_after_s=15)
+    if _band(*sample) == "hard":
+        db.execute("""CREATE TABLE IF NOT EXISTS resource_pressure(
+            id INTEGER PRIMARY KEY, observed INTEGER)""")
+        db.execute("INSERT OR REPLACE INTO resource_pressure VALUES(1,?)", (now,))
+        if _initialized(db):
+            db.execute("UPDATE resource_starts SET base_cpu=NULL,base_ram=NULL")
+        reason = "resource-pressure" if pressure != "normal" else "resource-limit"
+        return dict(action="queue", reason=reason, retry_after_s=RECOVERY)
 
+    db.execute("""CREATE TABLE IF NOT EXISTS resource_deltas(
+        role TEXT, observed INTEGER, cpu REAL, ram REAL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS resource_starts(
         token TEXT PRIMARY KEY, role TEXT, started INTEGER, expires INTEGER,
         cpu REAL, ram REAL, base_cpu REAL, base_ram REAL, released INTEGER)""")
@@ -172,11 +212,15 @@ def admit(db, role, token_hash, expires, now):
     db.execute("DELETE FROM resource_starts WHERE expires<=?", (now,))
     count, reserved_cpu, reserved_ram, costs = _reservations(db, now)
     _observe(db, now, cpu, ram, costs)
-    c, r = costs[role]
+    c, r = _estimates(db, costs, now)[role]
     projected = max(cpu + reserved_cpu + c, ram + reserved_ram + r)
     margin = 1 if max(cpu + reserved_cpu, ram + reserved_ram) >= 80 else 0
     if projected + margin >= 90:
         return dict(action="queue", reason="resource-projected", retry_after_s=15)
+
+    remaining = _recovery(db, now)
+    if remaining:
+        return dict(action="queue", reason="resource-recovery", retry_after_s=remaining)
 
     if count:
         db.execute("UPDATE resource_starts SET base_cpu=NULL,base_ram=NULL")
