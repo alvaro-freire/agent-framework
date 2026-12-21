@@ -14,8 +14,8 @@ with no extension (JSON inside); limits.py reads that exact path
 write to that directory (Never tier).
 
 Top-level T3 role launches are checked before the director marker and
-subagent exemptions. The check uses enforce_from and sees only explicit
-the explicit child marker, role labels and brief openings on calls delivered to PreToolUse.
+subagent exemptions. The check uses enforce_from and checks for the child
+marker, role labels and brief openings on calls delivered to PreToolUse.
 
 For the director budget only the main thread is checked: hook input that carries `agent_id` (present
 only inside a subagent) is skipped. Children started through T3
