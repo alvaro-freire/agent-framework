@@ -35,6 +35,24 @@
 - Aim for five lines per handoff, one diagnostic per failure and a path to more detail.
   Include material risks and all required structured evidence even when longer.
 
+## Long tasks
+
+- Give investigations a question, a decision to support and a stopping point.
+  Stop once reliable evidence resolves it. Expand for contradictions, missing
+  acceptance evidence or required independent verification. Report uncertainty.
+- Before a long build or context compaction, the PM updates the existing
+  [checkpoint](pm-state.md#checkpoint-and-rotate) with the current SHA, command,
+  evidence path and next action. On resume verify ownership, inputs and live
+  job state before rerunning anything. Keep the existing rotation threshold.
+- Use the repository's bounded runner for independent tests with isolated
+  fixtures. In this framework use `tools/test-parallel -j 2` on a clean head
+  when CPU and memory allow. Check `tools/dispatch/allocate resources` first.
+  Under pressure, missing telemetry or shared mutable fixtures, avoid parallel
+  runs. Defer heavy work until capacity returns. Never stack full suites.
+  A resource snapshot cannot authorize an agent launch.
+- Report material progress at milestones and explain any new blocker.
+  Include the actual result, outstanding checks and what was left unverified.
+
 ## Log summary
 
 Use Python 3.9+ from this checkout if the installed path above is unavailable. The filter

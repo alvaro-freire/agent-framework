@@ -52,8 +52,8 @@ the director runs no `~/.claude/bin` script except `slack-wait.sh` and `claude-i
 `$T3CODE_THREAD_ID` in the PM brief for that. Verify the watcher is installed before relying on a wake. Never write "tell me when it's merged" or ask the person to say "merged". The `ask-guard` Stop
 hook flags that phrase and yes/no permission questions on Do-tier work.
 
-Keep your context light: read verdicts, not reports. Past 150k (PMs 200k) the
-`limits` hook tells you to refresh the handoff block; do that and keep working, compaction handles the context.
+Read verdicts first. Refresh your director handoff at the 150k reminder.
+For PMs follow `docs/pm-state.md` before the later generic context reminder.
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
 
 ## PM launch
@@ -138,10 +138,8 @@ for optional categories and order. Omit unknown fields.
 ## Coordination
 
 Stagger Claude PM starts. Use the allocated effort option exactly (Codex `reasoningEffort: medium`). Check partial writes before retries. Follow model-routing § Rate limits and the user’s provider constraints.
-Effort: every Claude agent runs at medium. High only for hard debugging, security review or design, and the
-brief then has a line `Effort: high because <reason>`; the `effort-guard` hook denies high without it.
-Claude `delegate_task` always gets `target.options` `effort: medium` (unset inherits the parent's or the model
-default, and the hook denies it). Never put the keyword that maximises reasoning in a brief: it raises effort.
+PMs use explicit medium effort. Keep routine diagnosis with the assigned implementer when in scope.
+Follow model-routing for worker escalation. Never put the keyword that maximises reasoning in a brief: it raises effort.
 Persist blocked work and its wake condition. Never spend another member's allowance or silently enable paid API fallback.
 Follow the delegation host's returned wait instruction. Top-level T3 alone registers `watch_pull_request`
 for outstanding checks or review, then ends its turn. On wake, verify the remote head and changed check
@@ -204,7 +202,9 @@ that line as direct work). Put these lines in it:
 - A merge that needs the person: write the ask with `~/.claude/bin/merge-ask <pr-url> --after "<next step>" --fallback <director thread id>`
   (the director's `$T3CODE_THREAD_ID`, which you put in this brief; the PM's own thread is recorded by default),
   then finish; do not wait or poll. The same line goes in every worker brief.
-- Effort `medium` for every worker; Claude workers need no `effort` on `Agent`, `delegate_task` does.
+- Default to `medium` for workers. Respect allocated escalations. Claude workers need no `effort` on `Agent`, `delegate_task` does.
 - Before it reports, the PM removes what it created (worktrees, clones, containers, servers); verify cleanup
   yourself. The same line goes in every worker brief. The PM answers with a verdict and the report path.
-- At the `limits` note (about 200k tokens) the PM refreshes its handoff block and keeps working; after a compaction it re-reads it.
+- At 120000 active context tokens checkpoint for fresh PM rotation through
+  normal allocation. Defer only for one recorded atomic step, then recheck.
+  If telemetry is missing, checkpoint before compaction and verify state on resume.
