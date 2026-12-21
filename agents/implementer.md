@@ -22,6 +22,10 @@ Verify the remote owner/repo without exposing credentials and compare
 `git rev-parse HEAD` with the expected base commit. If any check fails
 or cannot be verified, stop before writing and report to the PM.
 
+For routine diagnosis within the brief, trace the failing path to a
+reproduction and stop expanding once the cause is verified. Leave unrelated
+findings in the report. Keep independent verification and required tests.
+
 Briefly map each acceptance criterion to an existing pattern and a test.
 Identify the most likely regression and confirm the exact verification command.
 Keep this in working notes. If a failure needs deeper investigation, return

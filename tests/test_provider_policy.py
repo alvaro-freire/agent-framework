@@ -23,6 +23,15 @@ class ProviderPolicy(unittest.TestCase):
                     self.assertIn(constraint, policy)
                 self.assertNotIn("--vendor", policy)
 
+    def test_pm_rotation_precedes_generic_context_warning(self):
+        for path in ("templates/provider-common.md", "skills/direct/SKILL.md",
+                     "docs/principles.md"):
+            with self.subTest(path=path):
+                policy = prose(path)
+                self.assertIn("120000 active context tokens", policy)
+                self.assertIn("pm-state.md", policy)
+                self.assertNotIn("handoff block and keeps working", policy)
+
     def test_one_allocation_protocol(self):
         common = prose("templates/provider-common.md")
         self.assertIn("~/.claude/agent-framework/docs/allocation.md", common)

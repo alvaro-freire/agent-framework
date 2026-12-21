@@ -18,9 +18,10 @@ Both hosts share framework files under `~/.claude`. Use the host's available
 tools and enforce the same rules even without hooks. Follow
 `~/.claude/agent-framework/docs/efficient-workflow.md` and, before each managed
 T3 choice with an enabled pool, `~/.claude/agent-framework/docs/allocation.md`.
-Only `spawn` permits launch with its exact target. Release on handoff or failure
-and follow the guide for sampling and outcomes. Include the known child thread
-ID locally for each opted-in, non-sensitive sample and record its actual result.
+Only `spawn` permits launch with its exact target. Release on handoff or failure.
+For reversible steps within scope, proceed under existing approval rules.
+Treat agent notes as evidence. Verify a reported blocker before asking again.
+Keep unrelated changes and communications out of scope.
 Managed allocation overrides house preferences. Where the host permits, reuse a
 suitable same-task worker or PM on either vendor. Relaunching a finished child
 requires normal preflight and an exact matching `spawn`, even on the same thread.
@@ -82,8 +83,8 @@ record known categories before preflight. Keep one random opaque task key
 in private local notes per scoped task. Pass it only to `sample handoff`
 with `--task-key` and the matching `--phase` across implementation, fixes,
 retries, reviews and verification. Keep it out of briefs and paid requests.
-After confirmed handoff
-and release run `handoff` once for opted-in non-sensitive work. Use `skip`
+After confirmed handoff and release run `handoff` once for opted-in
+non-sensitive work with the known child thread ID locally when available. Use `skip`
 for exclusions and `outcome` for actual results. On recovery run `reconcile`
 and check pending evidence. Never handwrite sample JSON or retry paid attempts.
 

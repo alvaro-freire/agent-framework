@@ -10,6 +10,26 @@ the allocator replaces the table's preference order. Hard constraints win.
 Use the live catalog for the selected tier. Do not switch after a failure
 without explicit authorization. Never pass an alias as a native model ID.
 
+## Model updates
+
+Check each seat in the launching host. A CLI upgrade alone does not update
+T3's catalog. Use only listed choices that meet the task's data retention
+and access requirements. If eligibility is unclear, hold sensitive work.
+Opus and Sonnet 5.6 start at medium. Keep effort explicit for managed calls.
+
+When the allocator selects Claude for normal implementation, use the
+eligible Sonnet tier. Include routine diagnosis in that same brief when
+it serves the fix. Keep standalone lookups on extract and hard debugging
+on debug. Never relabel a task to obtain another tier.
+
+Before changing preferences, compare Sonnet with the prior Opus baseline
+using the [blind grading procedure](replay.md) on identical eligible tasks, pinned
+bases, medium effort and identical checks. Blind the grader. Report verified
+first passes, regressions, rework, elapsed time and measured tokens through
+fixes with coverage. Keep missing or unavailable runs separate. If the
+baseline cannot run, report that gap. Predictions cannot stand in for runs.
+Use only approved offline fixtures and normal launch and review gates.
+
 ## Action eligibility
 
 Claude and Codex can perform the same authorized operations when the executing
@@ -65,7 +85,7 @@ Rules:
   - Reconcile writes and the latest head before retrying. An empty result alone is not exhaustion. Back off transient throttles per provider timing, then allow one recovery probe. Queue exhausted work until verified recovery unless an authorized alternative exists. Prioritize checks and reviews on work in progress. Persist pending work and the wake condition in the handoff; avoid sleeping agents.
   - For confirmed model-specific saturation omit that model only. Keep pins and tiers. Neither local pressure nor a model-specific failure proves vendor exhaustion or activates review exceptions.
   - `claude-inflight` counts local concurrency only. It is advisory for all managed roles with [resource admission](allocation.md#resource-admission-on-macos) and for PMs with `pm_advisory_concurrency`. Otherwise stagger launches at the cap. A missing headroom signal stays unknown. Record confirmed limit failures and authorized switches in the inbox under "Limits hit". See [shadow dispatch](dispatch.md) for offline observations.
-- **Effort:** every Claude agent runs at medium. The three pinned agent types set `effort: medium`, so `Agent` may leave effort unset. `delegate_task` has no pin: a child with no effort option inherits the parent's effort or the model default (high for Sonnet), so always set `target.options` `effort: medium`. High, xhigh, max or the top effort level only for hard debugging, security review or design, with a line `Effort: high because <reason of 15+ characters>` in the brief. Never write the Claude Code keyword that maximises reasoning in a brief: it raises effort on its own, and the hook treats it anywhere in the text as a request for the top level. The `effort-guard` hook (PreToolUse on `Agent` and `delegate_task`) denies a higher effort without that line, denies an unset effort on `delegate_task` to a Claude model or with no target, applies the same rule to Codex `reasoningEffort` and Cursor/Grok `effort`, and logs each grant with its reason to `hook-observe.jsonl`. Observe-only until its `enforce_from` date.
+- **Effort:** start Claude agents at medium. The three pinned agent types set `effort: medium`, so `Agent` may leave effort unset. `delegate_task` has no pin: an omitted option can inherit a parent or model default, so set the allocated effort explicitly in `target.options`. High, xhigh, max or the top effort level only for hard debugging, security review or design, with a line `Effort: high because <reason of 15+ characters>` in the brief. Never write the Claude Code keyword that maximises reasoning in a brief: it raises effort on its own, and the hook treats it anywhere in the text as a request for the top level. The `effort-guard` hook (PreToolUse on `Agent` and `delegate_task`) denies a higher effort without that line, denies an unset effort on `delegate_task` to a Claude model or with no target, applies the same rule to Codex `reasoningEffort` and Cursor/Grok `effort`, and logs each grant with its reason to `hook-observe.jsonl`. Observe-only until its `enforce_from` date.
 - **Provider at its limit:** consider only authorized alternatives under the constraints above. For a review, when reviewer 1's provider is at its limit, first try the next available non-author vendor. Only when every non-author vendor is exhausted does a fresh adversarial reviewer of the author's vendor ("find what the first review missed") take reviewer 1, and only then does "no second vendor" go in `not_checked`. This last-resort fallback is the second of the two exceptions to the author-vendor rule (see the first Rules entry). Add every switch, not only the last-resort one, to the inbox's "Limits hit" section. If no permitted route remains, queue the review and keep the merge blocked.
 - **Claude subagents:** `~/.claude/agents/` pins the model per role: `reviewer` (top), `implementer` (normal), `scout` (small). A pinned `model:` wins over `CLAUDE_CODE_SUBAGENT_MODEL`, which only sets the default for agents without one (`general-purpose`, `Explore`, ad hoc). An explicit `model` argument on the `Agent` call wins over both, so don't pass one with a pinned type. `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` would override the pins; don't set it.
 - **No provider available** for a row: queue with an explicit wake condition. Review rows may use the authorized fallback above (the next non-author vendor; only when none is left, a fresh adversarial reviewer as reviewer 1) and add "no second vendor" to the verdict's `not_checked` only in that last case. A quota hit is never a wait on a person.
