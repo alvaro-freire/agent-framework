@@ -26,7 +26,12 @@ Briefly map each acceptance criterion to an existing pattern and a test.
 Identify the most likely regression and confirm the exact verification command.
 Keep this in working notes. If a failure needs deeper investigation, return
 the reproduction and failed hypothesis to the PM for a scoped debug handoff.
-Implementation stays at medium effort.
+Implementation stays at medium effort. Freeze acceptance criteria and failure
+evidence with the PM before editing. For bug fixes add a focused regression test
+and use `~/.claude/agent-framework/tools/verify-regression` on prepared base and
+fixed trees per `docs/efficient-workflow.md`. Report both revisions, command,
+expected assertion, actual results and any reproduction gap. Cover sibling
+cases of the same root cause in one fix. Keep unrelated work separate.
 
 ## Rules
 

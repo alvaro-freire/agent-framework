@@ -177,3 +177,43 @@ class Admission(unittest.TestCase):
         self.sample.return_value = 75, 58, "normal"
         self.start(281)
         self.assertEqual(self.status(281)["estimates"]["implement"], dict(cpu_pct=4, ram_pct=3))
+
+    def test_recovery_refresh_and_expiry(self):
+        self.sample.return_value = 90, 40, "normal"
+        self.assertEqual(self.start()["reason"], "resource-limit")
+        self.sample.return_value = 40, 40, "warning"
+        self.assertEqual(self.start(10)["reason"], "resource-pressure")
+        self.sample.return_value = 40, 40, "normal"
+        self.db.execute("PRAGMA query_only=ON")
+        self.assertEqual(self.status(24)["recovery_s"], 1)
+        self.db.execute("PRAGMA query_only=OFF")
+        self.assertEqual(self.start(24), dict(action="queue", reason="resource-recovery",
+                                              retry_after_s=1))
+        self.assertIsNone(self.start(25))
+
+    def test_rolling_p90_independent_of_ewma(self):
+        for i in range(25):
+            now = i * 150
+            self.sample.return_value = 40, 40, "normal"
+            self.assertIsNone(self.start(now))
+            initial = self.status(now)["reserved_cpu_pct"]
+            self.sample.return_value = (52, 48, "normal") if i < 5 else (40, 40, "normal")
+            self.assertIsNone(self.start(now + 4))
+            if i == 4:
+                status = self.status(now + 4)
+                self.assertEqual(status["estimates"]["implement"], dict(cpu_pct=12, ram_pct=8))
+                self.assertEqual(status["reserved_cpu_pct"], initial + 12)
+                self.assertEqual(status["estimates"]["review"], dict(cpu_pct=5, ram_pct=4))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM resource_deltas").fetchone(), (20,))
+        self.db.execute("PRAGMA query_only=ON")
+        estimate = self.status(now + 4)["estimates"]["implement"]
+        self.assertGreater(estimate["cpu_pct"], 4)
+        self.assertLess(estimate["cpu_pct"], 5)
+
+    def test_percentile_expires_even_without_new_starts(self):
+        self.start()
+        self.db.executemany("INSERT INTO resource_deltas VALUES(?,?,?,?)",
+                            [("implement", 0, 15, 11)] * 5)
+        self.sample.return_value = 75, 40, "normal"
+        self.assertEqual(self.start(gate.MAX_AGE - 1)["reason"], "resource-projected")
+        self.assertIsNone(self.start(gate.MAX_AGE))

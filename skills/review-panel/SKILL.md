@@ -10,6 +10,12 @@ Pin the head SHA first (`gh pr view --json headRefOid`).
 Spec = the linked issue's acceptance criteria (`gh pr view --json body,closingIssuesReferences`);
 no criteria: ask for them before reviewing.
 
+Freeze the criteria and base before implementation and carry them through review.
+Record any authorized scope change explicitly and reassess coverage. For bug fixes
+check the same regression test against base and head with
+`~/.claude/agent-framework/tools/verify-regression` per `docs/efficient-workflow.md`.
+Inspect the assertion and verify the test actually ran. Investigate missing proof.
+
 Before dispatch, verify base and current head, run cheap targeted checks and fix known failures.
 Use `~/.claude/agent-framework/tools/review-packet BASE_SHA HEAD_SHA` with full commit IDs
 when available. Inspect omitted paths before classifying. A nonzero status needs investigation.
@@ -155,15 +161,23 @@ with `evidence` and `proof_level`, and `not_checked`.
 - You are the lead: merge duplicates (findings two reviewers raised independently go
   first), drop nits, and bucket the rest as act on / consider / noted / dismissed,
   one-line reason each.
-- A new commit voids every verdict. Re-run only the reviewer(s) whose findings were
-  fixed. On RISKY PRs add one final full pass (both reviewers) on the final head
+- Consolidate related findings by root cause into one fix brief with affected
+  callers, sibling cases, acceptance criteria and regression tests.
+- A new commit voids every verdict. Intermediate rechecks use fresh reviewers
+  for affected slots and `review-packet --previous` to inspect the delta, fixes
+  and affected paths. Expand on new risk. Delta checks cannot authorize merge.
+  Obtain a fresh full pass on the final head (both reviewers for RISKY)
   before merge. The merging head always needs a passing verdict from the non-author
   vendor (or "no second vendor" in `not_checked` when every non-author vendor is
   exhausted).
-- Post-triage pass: when every `block`/`fix` finding was demoted (pre-existing, with
+- Post-triage pass: requires all full reviews on the current head. When every `block`/`fix` finding was demoted (pre-existing, with
   base-branch evidence, so a follow-up issue) or dropped as a nit, and no acceptance
   criterion is unmet, the lead may record a passing post-triage disposition. It
   counts as the passing verdict on that head; no re-run is needed.
-- At most two fix rounds. What is left after that goes to the inbox (blockers) or
-  a follow-up issue (the rest). Never a third loop.
+- Follow the [fix round policy](../../docs/efficient-workflow.md#fix-rounds).
+  Normally stop after two rounds. Only agent-framework guard or hook changes
+  qualify for up to four extra narrow rounds, each with a fresh implementer
+  and both fresh reviewers. Never weaken a guard versus main. Stop and escalate
+  on an introduced real bypass, a recurring fixed finding or exhausted rounds.
+  Unresolved blockers never pass, including after triage.
 - This skill never applies fixes, posts comments or merges; it returns the list.

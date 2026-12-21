@@ -104,3 +104,38 @@ visible to guards, supervise it and stop your own server when done.
 Only retain a server on explicit user request using the existing
 `leftover keep` procedure where available. Record the request and
 shutdown instructions in the handoff.
+
+## Bug fixes
+
+Freeze the acceptance criteria, base SHA and expected failure before editing.
+Prepare separate directories at the base and proposed fix. Put the identical
+focused regression test in both, adding only that test and required fixtures to
+the base. Use matching dependencies and inspect both trees and the check first.
+
+```sh
+tools/verify-regression --base ../base --fixed ../fixed \
+  --expect 'AssertionError: expected 3 items, got 2' -- python3 -m unittest tests.test_items
+```
+
+Use only trusted, authorized, local checks. The helper runs identical argv
+directly in each directory with inherited environment and no stdin. It provides
+no sandbox, revision validation, dependency isolation or descendant cleanup.
+Use a distinctive literal diagnostic and the runner's assertion status (default
+1, configurable with `--failure-exit`). A mismatch, timeout (120 seconds per
+run by default), or output above 1 MiB is inconclusive. The fixed run must exit
+zero without that signature. Inspect individual runs privately to rule out
+skips, echoed diagnostics, unrelated errors and flaky results. Record both SHAs,
+test overlay, command, statuses and evidence. If reproduction is unsafe or
+impossible, report the gap and alternative evidence. Keep required CI and reviews.
+
+## Fix rounds
+
+One round covers one consolidated batch of fixes and its review. Normally
+allow at most two. Only for guard or hook changes in agent-framework, allow
+up to four extra narrow rounds addressing outstanding findings, each with a
+fresh implementer and both fresh independent reviewers. Never loosen protection
+relative to main. Stop and escalate immediately if the change introduces a
+real bypass, a finding previously marked fixed recurs, or the limit is reached
+with unresolved work. Send blockers to the inbox and track nonblocking follow-ups
+separately. Unresolved blockers never pass. No reset for a new commit or worker.
+Require fresh full final-head review per review-panel and all mandatory checks.

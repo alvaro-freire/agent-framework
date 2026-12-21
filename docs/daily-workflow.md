@@ -45,7 +45,7 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
    let each preflight determine when another worker can start. Otherwise use
    3–6 workers within local limits. Follow [queue guidance](allocation.md#queued-work).
 5. **Review** each PR with `review-panel`. Merge when every reviewer passes on the
-   current head (or the lead records a passing post-triage disposition: every block/fix finding demoted or a nit, no criterion unmet), or stop after two fix rounds.
+   current head (or the lead records a passing post-triage disposition: every block/fix finding demoted or a nit, no criterion unmet), subject to the [fix round limits](efficient-workflow.md#fix-rounds).
 6. **Compound**: any correction made twice becomes a hook, lint, test or skill
    pointer (`harden`), not a memory note.
 
