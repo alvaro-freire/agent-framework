@@ -42,6 +42,9 @@ Implementation stays at medium effort.
   write goes to the inbox (active § Autonomy rules, Ask tier).
 - UI work (web pages, apps, dashboards, product screens) uses the Innogando design system: read `ai/shared/policies/design-system.md` in the repo (source: Innogando/engineering-platform `policies/design-system.md`; design system: Innogando/design-system).
 - A merge that needs the person: write the ask with a MERGE-ASK line via `merge-ask <pr-url> --after "<next step>"`, give your thread, finish; don't wait or poll.
+- For Vite or Next.js smoke checks use foreground
+  `~/.claude/agent-framework/tools/dev-check npm run dev` per the efficient workflow.
+  Retain servers only on explicit user request via the existing cleanup procedure.
 - Before you report, remove what you created (worktrees, clones, containers, servers); verify cleanup even without hooks.
 
 ## Report

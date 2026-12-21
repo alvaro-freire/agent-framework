@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Run one local HTTP smoke check against a supervised frontend dev server."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+
+class Stopped(Exception):
+    pass
+
+
+def check(server, port):
+    # Leave the session leader unreaped until after the last group signal.
+    # This pins the group ID even if the package manager exits first.
+    while True:
+        listener = subprocess.run(
+            ["lsof", "-nP", "-a", "-g", str(server.pid), f"-iTCP@127.0.0.1:{port}",
+             "-sTCP:LISTEN", "-Fp"], stdout=subprocess.PIPE, timeout=3)
+        if os.waitid(os.P_PID, server.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+            raise RuntimeError("dev command exited before readiness")
+        if listener.returncode == 0 and listener.stdout:
+            break
+        if listener.returncode != 1:
+            raise RuntimeError("cannot verify dev listener")
+        time.sleep(0.2)
+
+    # Direct connection, no proxies or redirects. The wall timer also covers
+    # a server that accepts but never finishes writing the response headers.
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    try:
+        conn.request("GET", "/")
+        with conn.getresponse() as response:
+            print(f"GET http://127.0.0.1:{port}/ HTTP {response.status}", flush=True)
+            return 0 if 200 <= response.status < 400 else 1
+    finally:
+        conn.close()
+
+
+def shutdown(server):
+    try:
+        os.killpg(server.pid, signal.SIGTERM)
+        time.sleep(0.5)
+        os.killpg(server.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    server.wait(timeout=3)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("manager", choices=("npm", "pnpm", "yarn"))
+    parser.add_argument("run", choices=("run",))
+    parser.add_argument("dev", choices=("dev",))
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--hold-seconds", type=int, default=0)
+    parser.add_argument("--timeout", type=int, default=60)
+    args = parser.parse_args()
+    scripts = json.loads(Path("package.json").read_text())["scripts"]
+    script = scripts["dev"]
+    local_next = script == "next dev -H localhost -p 3100"
+    if "predev" in scripts or "postdev" in scripts:
+        parser.error("predev and postdev are unsupported")
+    if not local_next and script not in ("vite", "next dev"):
+        parser.error("unsupported dev script")
+    if args.port is None:
+        args.port = 3100 if local_next else 5173
+    if not 1024 <= args.port <= 65535 or not 1 <= args.timeout <= 300:
+        parser.error("port must be 1024–65535 and timeout 1–300 seconds")
+    if not 0 <= args.hold_seconds <= 300:
+        parser.error("hold must be 0–300 seconds")
+
+    if local_next:
+        # Avoid conflicting flags and localhost resolving to IPv6.
+        cmd = ["./node_modules/.bin/next", "dev"]
+    else:
+        cmd = [args.manager, "run", "dev"]
+        if args.manager == "npm":
+            cmd.append("--")
+    cmd.extend(["--host" if script == "vite" else "--hostname", "127.0.0.1",
+                "--port", str(args.port)])
+    if script == "vite":
+        cmd.append("--strictPort")
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", args.port))
+        probe.listen()
+
+    # Capture signals during Popen without interrupting ownership transfer.
+    pending = []
+    active = False
+
+    def capture(number, frame):
+        nonlocal active
+        if active:
+            active = False
+            raise Stopped(number)
+        pending.append(number)
+
+    signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGALRM)
+    for sig in signals:
+        signal.signal(sig, capture)
+    server = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        active = True
+        if pending:
+            raise Stopped(pending[0])
+        signal.alarm(args.timeout)
+        result = check(server, args.port)
+        signal.alarm(0)
+        if result == 0 and args.hold_seconds:
+            time.sleep(args.hold_seconds)
+            if os.waitid(os.P_PID, server.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                raise RuntimeError("dev command exited during browser check")
+        return result
+    finally:
+        active = False
+        signal.alarm(0)
+        shutdown(server)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Stopped as exc:
+        number = exc.args[0]
+        print("dev-check timed out" if number == signal.SIGALRM else "dev-check interrupted",
+              file=sys.stderr)
+        sys.exit(124 if number == signal.SIGALRM else 128 + number)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+            subprocess.TimeoutExpired, http.client.HTTPException) as exc:
+        print(f"dev-check: {exc}", file=sys.stderr)
+        sys.exit(1)
