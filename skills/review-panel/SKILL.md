@@ -115,6 +115,10 @@ type): open the brief with "Act as the `reviewer` agent in
 the exact allocated target or, outside the pool, verify the target in
 `orchestrator_capabilities` per `docs/model-routing.md`. Missing native tools
 never justify self-review. Queue unavailable slots with a wake condition.
+In every T3 child `task`, put `[af:child]` on its own line immediately
+after the opening role instruction. Preserve the opening, any required
+effort line and the exact target.
+
 Follow the single-wake protocol in allocation.md. A resource queue or
 model-specific saturation alone never triggers the quota exception.
 

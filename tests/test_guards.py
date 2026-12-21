@@ -599,6 +599,24 @@ class DirectorPmOnly(HookCase):
         self.director()
         self.assertIsNotNone(self.tool(launch, {"message": "Act as the PM for X"}))
 
+    def test_reserved_child_marker(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        marked = "Project work\nMore context\n[af:child]\nContinue"
+        project = {"title": "Explain [af:child]", "message": "Use [af:child] here\n[af:child] suffix"}
+        for prefix in ("mcp__t3-code__", "mcp__t3_code_direct__"):
+            launch = prefix + "t3_thread_launch"
+            schedule = prefix + "schedule_task"
+            for name, args in (
+                (launch, {"message": marked}),
+                (launch, {"title": "[af:child] billing"}),
+                (prefix + "create_threads", {"threads": [project, {"message": "Info", "prompt": marked}]}),
+                (schedule, {"prompt": marked, "bindToCurrentThread": False}),
+            ):
+                self.assertEqual(self.tool(name, args)["permissionDecision"], "deny")
+            self.assertIsNone(self.tool(launch, project))
+            self.assertIsNone(self.tool(prefix + "delegate_task", {"task": marked}))
+            self.assertIsNone(self.tool(schedule, {"prompt": marked, "bindToCurrentThread": True}))
+
     def test_role_assignment_openings(self):
         self.write_config({"director_guard": {"enforce_from": PAST}})
         for brief, deny in (
@@ -625,6 +643,13 @@ class DirectorPmOnly(HookCase):
             ("You are a reviewer of grant proposals.", False),
             ("You are a project manager in a dairy farm.", False),
             ("You are a worker in a factory simulation", False),
+            ("You are a project manager in a grazing rotation pilot", False),
+            ("You are a project manager in a dairy farm rotation schedule", False),
+            ("Act as a reviewer of the farm layout in issue #12", False),
+            ("Act as a reviewer of my PR draft essay", False),
+            ("Act as a reviewer of PR descriptions style guide", False),
+            ("Act as an explorer of ideas in the PR space", False),
+            ("Please act as the PM for X", True),
             ("Act as a reviewer of PR #107", True),
             ("Act as a reviewer of PR107", True),
             ("Act as a reviewer of this PR: check the diff", True),
@@ -659,6 +684,7 @@ class DirectorPmOnly(HookCase):
         self.write_config({"director_guard": {"enforce_from": PAST}})
         for title in ("PM-cowtrol-api", "PM-rumi-app", "PM-agent-framework",
                       "PM-cowtrol · readers", "PM-cowtrol #786", "PM-x: task",
+                      "Reviewer-2 PR107", "Reviewer 2 PR 107",
                       "Reviewer-2", "Reviewer-2: PR 107", "Implementer-1 · fix",
                       "Reviewer 2 · X", "Reviewer 1/2 PR107", "[Reviewer 2] PR107",
                       "PM 2: billing", "Worker 1 - billing", "PM 2 — billing",

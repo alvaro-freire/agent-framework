@@ -26,6 +26,10 @@ suitable same-task worker or PM on either vendor. Relaunching a finished child
 requires normal preflight and an exact matching `spawn`, even on the same thread.
 Reviews and rechecks always require fresh context.
 
+In every T3 child `task`, put `[af:child]` on its own line immediately
+after the opening role instruction. Preserve the opening, any required
+effort line and the exact target.
+
 Keep T3 PMs and workers nested under their parent with `delegate_task`,
 including replacements and rotations. Reserve `t3_thread_launch` and
 `create_threads` for explicitly requested top-level project threads.

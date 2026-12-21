@@ -15,7 +15,7 @@ write to that directory (Never tier).
 
 Top-level T3 role launches are checked before the director marker and
 subagent exemptions. The check uses enforce_from and sees only explicit
-role labels and brief openings on calls delivered to PreToolUse.
+the explicit child marker, role labels and brief openings on calls delivered to PreToolUse.
 
 For the director budget only the main thread is checked: hook input that carries `agent_id` (present
 only inside a subagent) is skipped. Children started through T3
@@ -203,6 +203,8 @@ BRIEF_KEYS = {
 THREAD_BRIEF_KEYS = ("message", "prompt", "task", "initialMessage")
 
 TOP_LEVEL_T3 = re.compile(r"mcp__t3[-_]code(?:[-_]direct)?__(t3_thread_launch|create_threads|schedule_task)")
+CHILD_MARKER = "[af:child]"
+NUMBERED_PR = r"(?:PR|pull request)\s*#?\d+\b"
 # T3 prefixes the task with its role, e.g. "implementation sub-agent".
 CHILD_ROLE = r"(?:PM|project manager|worker|implementer|reviewer|scout|explorer|(?:[\w-]+\s+)?sub[- ]?agent)"
 QUALIFIER = (r"(?:(?:new|fresh|replacement|successor|next|first|second|primary|adversarial|"
@@ -214,16 +216,22 @@ LABEL_END = r"(?=\s*(?:$|[·#|()\[\]/]|\d{1,3}(?:\s*(?:$|[·#|()\[\]/:–—])|\
 # delimiter for those two bare names than for explicit sub-agent labels.
 ROLE_TITLE = re.compile(
     rf"^\s*\[?{QUALIFIER}(?:{CHILD_ROLE}{LABEL_END}|"
+    rf"reviewer[- ]\d{{1,3}}\s+{NUMBERED_PR}|"
     rf"(?!(?:scout|explorer)\s*[:–—-]){CHILD_ROLE}\s*(?:[:–—]|-\s)|"
     rf"(?:PM-\w+(?:[.-]\w+)*|{CHILD_ROLE}-\d{{1,3}})"
     r"(?=\s*(?:$|[·#|()\[\]/:–—])|\s+-))", re.I)
-# Search only the opening line for work identifiers after a persona prefix.
-WORK_REFERENCE = r"(?:\bPR(?:\d+)?\b|\bpull\s+request\b|/pull/\d|#\d|\brotation\b|~/\.claude/agents/)"
+# Match the object immediately after a legacy role assignment. Later
+# references to issues or rotations in ordinary prose are unrelated.
+REVIEW_OBJECT = (rf"(?:{NUMBERED_PR}|this (?:PR|pull request)\b|"
+                 r"https?://[^\s]+/pull/\d+\b|(?:[\w.-]+/)?[\w.-]+#\d+\b|"
+                 r"~/\.claude/agents/)")
 ROLE_BRIEF = re.compile(
-    rf"^\s*(?:[-*>]\s+)?(?:Act as|You are|Take over as)\s+(?:(?:(?P<definite>the)|a|an)\s+)?{QUALIFIER}"
+    rf"^\s*(?:[-*>]\s+)?(?:Please\s+)?(?:Act as|You are|Take over as)\s+"
+    rf"(?:the\s+{QUALIFIER}PM\s+of\s+\S|(?:the\s+|an?\s+)?{QUALIFIER}"
     rf"(?:{CHILD_ROLE}(?=\s*(?:$|[·:#|–—/()\[\]!?.,;-]|\d+\b)|"
     rf"\s+(?:for|on|to|(?:sub[- ]?)?agent|assigned|responsible|taking|handling|rotation)\b)"
-    rf"|{CHILD_ROLE}\s+(?:of|in)\s+(?(definite)|(?=.*{WORK_REFERENCE})))", re.I)
+    rf"|{CHILD_ROLE}\s+(?:of|in)\s+{REVIEW_OBJECT}"
+    r"|(?:PM|project manager)\s+in\s+(?:the [\w.-]+ )?rotation\b))", re.I)
 
 GH_WRITE_SUB = {
     "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
@@ -653,7 +661,11 @@ def top_level_child(tool, inp):
         return False
     for thread in threads:
         title = _brief(thread, ("title",)) or ""
-        if ROLE_TITLE.match(title.replace("`", "").replace("**", "")):
+        if title.lstrip().startswith(CHILD_MARKER) or ROLE_TITLE.match(title.replace("`", "").replace("**", "")):
+            return True
+        if isinstance(thread, dict) and any(
+                CHILD_MARKER in value.splitlines() for key in THREAD_BRIEF_KEYS
+                if isinstance(value := thread.get(key), str)):
             return True
         keys = THREAD_BRIEF_KEYS if batch else ("prompt",) if scheduled else ("message",)
         brief = _brief(thread, keys) or ""

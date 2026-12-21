@@ -16,6 +16,10 @@ subagent of any type (`implementer`, `reviewer`, `scout`, `general-purpose`), no
 If T3 is unavailable, record the missing PM capability and wake condition.
 The PM starts, briefs and judges them. Its workers stay out of your context.
 
+In every T3 child `task`, put `[af:child]` on its own line immediately
+after the opening role instruction. Preserve the opening, any required
+effort line and the exact target.
+
 Keep all T3 PM and worker threads nested via `delegate_task`, including
 rotations. Never fall back to `t3_thread_launch` or `create_threads`.
 Never use an unbound `schedule_task` to launch a child. Bind wakes to the current thread.
