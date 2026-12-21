@@ -33,6 +33,26 @@ class ProviderPolicy(unittest.TestCase):
         self.assertIn("model-routing.md#action-eligibility", allocation)
         self.assertIn("only the affected instance for that operation", allocation)
 
+    def test_repository_routing_on_both_hosts_and_resume(self):
+        for path in ("templates/provider-common.md", "skills/direct/SKILL.md",
+                     "skills/resume-project/SKILL.md"):
+            with self.subTest(path=path):
+                policy = prose(path)
+                for rule in ("Before PM launch or rotation for isolated edits",
+                             "Repository routing", "docs/allocation.md",
+                             "T3 workspace root, Git root, remote and parent checkout",
+                             "acknowledgement before cutover", "delegate_task"):
+                    self.assertIn(rule, policy)
+
+        routing = prose("docs/allocation.md").split("## Repository routing")[1].split("## ")[0]
+        for rule in ("t3_project_list", "git rev-parse --show-toplevel",
+                     "rejects a different `target.projectId`", "t3_thread_search",
+                     "t3_thread_list", "t3_thread_read", "t3_thread_send",
+                     "ask once for explicit authorization", "original director IDs",
+                     "quiesce the old consumer", "preserve the exact target",
+                     "Before editing, workers verify"):
+            self.assertIn(rule, routing)
+
     def test_argument_skills_accept_host_without_substitution(self):
         for name in ("direct", "resume-project", "review-panel"):
             with self.subTest(name=name):

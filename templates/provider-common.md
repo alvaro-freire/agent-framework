@@ -39,6 +39,11 @@ add a local `target.projectId`. Verify repository access before editing.
 If delegation or access fails, report it to the director. Use an existing
 authorized director in the repo if available. Never promote a child or use a context fork to launch one.
 
+Before PM launch or rotation for isolated edits, follow Repository routing
+in `~/.claude/agent-framework/docs/allocation.md`. Verify the T3 workspace
+root, Git root, remote and parent checkout. Route mismatches through an
+authorized repo director and require acknowledgement before cutover.
+
 With `resource_admission` enabled, local concurrency counts are advisory for
 all managed roles. Keep host limits, provider blocks, pins and review gates.
 On queue use one capacity or completion wake, or one bounded host wake if

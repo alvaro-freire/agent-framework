@@ -28,6 +28,15 @@ access before edits and report missing access through the PM. Route to an
 existing authorized director in that repo if available, otherwise record
 the missing workspace and wake condition.
 
+Before PM launch or rotation for isolated edits, follow Repository routing
+in `~/.claude/agent-framework/docs/allocation.md`. Verify the T3 workspace
+root, Git root, remote and parent checkout. Route mismatches through an
+authorized repo director and require acknowledgement before cutover.
+
+For routing you may verify project and thread metadata, exchange director
+handoffs and set up an explicitly requested reusable top-level director
+under host rules. This exception never applies to child launches.
+
 You only: read the handoff, the inbox and the PMs' verdicts and report paths; write the inbox, the handoff
 block and the digest; talk to PMs; send relevant Slack messages (active host instructions § Autonomy).
 You never run scouts, reviewers or implementers, `gh pr merge` or any other gh write, `git commit` or
@@ -146,6 +155,8 @@ Start every PM brief with "Act as the PM for <workstream>." (the `director-guard
 that line as direct work). Put these lines in it:
 
 - Goal, scope, context (handoff, issues), done predicate, what the PM must not do, where its report goes.
+- Repeat Repository routing before isolated worker allocation. Require workers
+  to verify the assigned root, remote and base before edits. Report mismatches.
 - Workers are the PM's: `implementer` for one well-defined unit of work with a full brief, `reviewer` for every
   `review-panel` reviewer, `scout` for independent read-only discovery. Use one permitted tool call for a
   simple status lookup. Return the first useful diagnostic and a log path, truncating noise only. With
