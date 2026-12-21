@@ -604,6 +604,15 @@ class DirectorPmOnly(HookCase):
         for brief, deny in (
             ("Act as the `reviewer` agent in ~/.claude/agents/reviewer.md", True),
             ("**Act as the PM** for X", True),
+            ("Act as the PM (rotation) for X.", True),
+            ("You are reviewer 2 for PR #107.", True),
+            ("Act as the review sub-agent for this task.", True),
+            ("Act as the reviewer subagent for X", True),
+            ("Act as the PM of X", True),
+            ("Act as the PM handling billing", True),
+            ("You are the implementer—fix X", True),
+            ("> Act as the PM — X", True),
+            ("- Act as the PM for X", True),
             ("You are a worker pool maintainer. Explain scheduling.", False),
             ("You are an explorer of ideas.", False),
         ):
@@ -616,6 +625,16 @@ class DirectorPmOnly(HookCase):
                         self.assertEqual(result["permissionDecision"], "deny")
                     else:
                         self.assertIsNone(result)
+
+    def test_marked_rotation_and_role_labels(self):
+        self.write_config({"director_guard": {"enforce_from": PAST}})
+        self.director()
+        launch = "mcp__t3_code_direct__t3_thread_launch"
+        for title in ("PM-billing", "[PM] billing", "Reviewer (rotation)", "PM 12", "PM/billing"):
+            with self.subTest(title=title):
+                self.assertEqual(self.tool(launch, {"title": title})["permissionDecision"], "deny")
+        rotation = {"message": "Act as the PM (rotation) for X."}
+        self.assertEqual(self.tool(launch, rotation)["permissionDecision"], "deny")
 
     def test_top_level_observe_and_disable(self):
         tool = "mcp__t3-code__t3_thread_launch"

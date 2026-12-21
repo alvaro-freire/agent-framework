@@ -203,13 +203,16 @@ BRIEF_KEYS = {
 THREAD_BRIEF_KEYS = ("message", "prompt", "task", "initialMessage")
 
 TOP_LEVEL_T3 = re.compile(r"mcp__t3[-_]code(?:[-_]direct)?__(t3_thread_launch|create_threads)")
-CHILD_ROLE = r"(?:PM|project manager|worker|implementer|reviewer|scout|explorer)"
-ROLE_TITLE = re.compile(rf"^\s*{CHILD_ROLE}\s*(?:$|[·:#|–—]|-\s)", re.I)
-# Match role assignments, including the review-panel's inline code, without
-# treating compound nouns such as "worker pool maintainer" as assignments.
+CHILD_ROLE = r"(?:PM|project manager|worker|implementer|reviewer|review\s+sub-?agent|scout|explorer)"
+# Labels can be numbered or delimited, including bracketed rotation notes.
+LABEL_END = r"(?=\s*(?:$|[·:#|–—/()\[\]!?.,;-]|\d+\b))"
+ROLE_TITLE = re.compile(rf"^\s*\[?{CHILD_ROLE}{LABEL_END}", re.I)
+# Require assignment syntax for a following word. "Worker pool maintainer"
+# and "explorer of ideas" describe ordinary project roles.
 ROLE_BRIEF = re.compile(
-    rf"^\s*(?:Act as|You are)\s+(?:(?:the|a|an)\s+)?{CHILD_ROLE}"
-    r"(?=\s*$|[.,:;!?]|\s+(?:for|on|in|to|agent|assigned|responsible|taking)\b)", re.I)
+    rf"^\s*(?:[-*>]\s+)?(?:Act as|You are)\s+(?:(?:the|a|an)\s+)?"
+    rf"(?:{CHILD_ROLE}(?:{LABEL_END}|\s+(?:for|on|in|to|(?:sub-?)?agent|assigned|responsible|taking|handling|rotation)\b)"
+    rf"|(?!explorer\b){CHILD_ROLE}\s+of\b)", re.I)
 
 GH_WRITE_SUB = {
     "pr": {"create", "edit", "comment", "close", "reopen", "review", "ready",
@@ -628,7 +631,8 @@ def top_level_child(tool, inp):
     if not isinstance(threads, list):
         return False
     for thread in threads:
-        if ROLE_TITLE.match(_brief(thread, ("title",)) or ""):
+        title = _brief(thread, ("title",)) or ""
+        if ROLE_TITLE.match(title.replace("`", "").replace("**", "")):
             return True
         brief = _brief(thread, THREAD_BRIEF_KEYS if batch else ("message",)) or ""
         for line in brief.splitlines():
