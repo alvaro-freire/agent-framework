@@ -61,7 +61,7 @@ A review is only useful if someone can check that the reviewer actually looked.
   a verdict with evidence for each acceptance criterion and a proof level for
   each finding. A pass without evidence is not a pass.
 - A new commit voids every verdict.
-- Normally at most two [fix rounds](efficient-workflow.md#fix-rounds). What is left after that goes to the person or to a
+- Normally at most two [fix rounds](efficient-workflow.md#fix-rounds). What is left after that is split, restarted or moved to a
   follow-up issue. A reviewer asked to find problems will always find something;
   "skip style" and the round limit keep that from becoming a loop.
 

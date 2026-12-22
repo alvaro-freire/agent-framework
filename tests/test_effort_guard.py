@@ -246,5 +246,69 @@ class Observe(Base):
             self.assertEqual(self.logged()[-1]["event"], "effort-would-deny")
 
 
+class ReviewRounds(Base):
+    PR = "https://github.com/o/r/pull/7"
+
+    def review(self, n, pr=PR, extra="", **kw):
+        return self.run_hook(self.agent(prompt=f"Review {pr} at head {n:040x} (base {'b' * 40}).\n{extra}", **kw))
+
+    def test_stops_after_two_fix_rounds(self):
+        for n in (1, 1, 2, 3, 3, 1):  # two reviewers on one head are one round
+            self.assertIsNone(self.review(n))
+        out = self.review(4)
+        self.assertTrue(self.denied(out))
+        self.assertIn("Split it", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertTrue(self.denied(self.review(4)), "a refused head is not recorded")
+        self.assertTrue(self.denied(self.review(4, extra="Extra round: ok")))
+        self.assertIsNone(self.review(3))
+        self.assertIsNone(self.review(4, extra="Extra round: only merges the new base"))
+        self.assertIsNone(self.review(4), "the second reviewer of an allowed head")
+        self.assertEqual([r["event"] for r in self.logged() if r["event"].startswith("review-round")],
+                         ["review-round-deny"] * 3 + ["review-round-extra"])
+        self.assertIsNone(self.review(5, pr="https://github.com/o/r/pull/8"))
+
+    def test_framework_gets_four_more(self):
+        pr = "https://github.com/alvaro-freire/agent-framework/pull/7"
+        for n in range(1, 8):
+            self.assertIsNone(self.review(n, pr=pr))
+        self.assertTrue(self.denied(self.review(8, pr=pr)))
+
+    def test_t3_review_and_previous_head(self):
+        def t3(n, opening="Act as the `reviewer` agent in `x`: read-only."):
+            return self.run_hook({"tool_name": T3, "session_id": "s", "tool_input": {
+                "task": f"{opening}\n{self.PR}, previous head {'a' * 40}, head SHA: `{n:040x}`",
+                "target": {"options": {"effort": "medium"}}}})
+        for n in (1, 2, 3):
+            self.assertIsNone(t3(n))
+        self.assertTrue(self.denied(t3(4)))
+        for opening in ("You are reviewer 2 (adversarial) for a RISKY PR.", "READ-ONLY primary code review.",
+                        "Act as reviewer 1 for this PR."):
+            self.assertTrue(self.denied(t3(4, opening)), opening)
+        for opening in ("Act as the implementer.", "Act as the PM for the two final reviews.",
+                        "You are the PM who gets the two reviews."):
+            self.assertIsNone(t3(4, opening), opening)
+        self.assertTrue(self.denied(self.review(4, pr="o/r PR #7")))
+
+    def test_other_launches_pass(self):
+        for n in range(1, 4):
+            self.review(n)
+        for prompt in ("Review the plan.", f"Review {self.PR} at head abc1234",
+                       f"Review {self.PR} and https://github.com/o/r/pull/9 at head {'c' * 40}"):
+            self.assertIsNone(self.run_hook(self.agent(prompt=prompt)))
+        self.assertIsNone(self.review(9, subagent_type="implementer"))
+
+    def test_refused_effort_uses_no_round(self):
+        self.config(PAST)
+        self.assertTrue(self.denied(self.review(1, effort="high")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "state", "review-rounds")))
+
+    def test_broken_state_does_not_block(self):
+        self.review(1)
+        state = os.path.join(self.home, ".claude", "state", "review-rounds")
+        with open(os.path.join(state, os.listdir(state)[0]), "w") as f:
+            f.write("{")
+        self.assertIsNone(self.review(2))
+
+
 if __name__ == "__main__":
     unittest.main()

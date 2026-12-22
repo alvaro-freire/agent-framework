@@ -19,6 +19,8 @@ Inspect the assertion and verify the test actually ran. Investigate missing proo
 Before dispatch, verify base and current head, run cheap targeted checks and fix known failures.
 Use `~/.claude/agent-framework/tools/review-packet BASE_SHA HEAD_SHA` with full commit IDs
 when available. Inspect omitted paths before classifying. A nonzero status needs investigation.
+Exit 3 is a [size stop](../../docs/efficient-workflow.md#pr-size): send the PR back to be split, or give the reason.
+Name the PR URL and `head <full SHA>` in every reviewer brief, so the round is counted.
 One owner provides full-suite evidence per clean final SHA and environment (command, exit, count,
 location). Reviewers independently run targeted tests. Rerun the full suite where policy, risk,
 coverage gaps, changed inputs or uncertain evidence require it. Preserve all required CI.
@@ -174,7 +176,12 @@ with `evidence` and `proof_level`, and `not_checked`.
   base-branch evidence, so a follow-up issue) or dropped as a nit, and no acceptance
   criterion is unmet, the lead may record a passing post-triage disposition. It
   counts as the passing verdict on that head; no re-run is needed.
-- Follow the [fix round policy](../../docs/efficient-workflow.md#fix-rounds).
+- From the second review on, give each reviewer the round number, the previous head and the
+  earlier findings as claims to check. Quote the four things that still block from the
+  [fix round policy](../../docs/efficient-workflow.md#fix-rounds). Other real defects come back as
+  `nit` with `Follow-up:` and go to one follow-up issue. A pass on the final head is still required.
+- Follow the [fix round policy](../../docs/efficient-workflow.md#fix-rounds). After two rounds the PM
+  splits or restarts the PR.
   Normally stop after two rounds. Only agent-framework guard or hook changes
   qualify for up to four extra narrow rounds, each with a fresh implementer
   and both fresh reviewers. Never weaken a guard versus main. Stop and escalate

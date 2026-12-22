@@ -85,6 +85,8 @@ acting. The JSON describes committed changes from the unique merge base to the h
 `check_ok` covers Git's whitespace and conflict-marker check on the main range.
 Exit 0 means clean, 1 means inspect `git diff --check MERGE_BASE HEAD_SHA`, and 2
 means missing or invalid input or a Git error. Resolve errors before continuing.
+Exit 3 means over 1,000 changed lines with no `--size-reason`. `counted` leaves out
+binaries and lockfiles. `size` is `ok`, `over_target` or `over_limit`. See [PR size](#pr-size).
 
 `paths` lists at most 40 paths per range within a byte budget. Renames are pairs.
 File counts include binaries, line totals exclude them. If `omitted` is positive,
@@ -146,14 +148,60 @@ skips, echoed diagnostics, unrelated errors and flaky results. Record both SHAs,
 test overlay, command, statuses and evidence. If reproduction is unsafe or
 impossible, report the gap and alternative evidence. Keep required CI and reviews.
 
+## PR size
+
+Fix rounds grow with size. Over two weeks in December 2026, PRs under 150 changed
+lines needed about 1.3 reviews and PRs over 1,000 lines 4.6. They caused 303 of 475 fix rounds.
+
+- Plan slices before coding. Aim for at most 400 changed lines per PR, tests included.
+- Over 1,000 lines, split. `review-packet` exits 3 until the split is done or
+  `--size-reason "why it cannot be split"` is given. Good reasons are generated
+  files, a mechanical rename or a change that breaks when landed in parts.
+  Put the reason in the PR body. A deadline or finished code is not a reason.
+- Each slice must be safe to merge alone. Land unused code first and switch it on last.
+- If a PR grows past its planned slice, stop and split it before review.
+
+## Agree on done first
+
+For RISKY work the PM starts one fresh read-only reviewer before any code is
+written. The brief has the acceptance criteria, how the change can fail, the test
+that proves each one, the callers and sibling cases, and the planned slices. The
+reviewer returns what is missing or untestable. The PM corrects the issue once and
+freezes it. One pass, one page, no loop. It is not a PR review and approves nothing.
+SMALL work skips this. The implementer maps the criteria to tests as usual.
+
 ## Fix rounds
 
 One round covers one consolidated batch of fixes and its review. Normally
 allow at most two. Only for guard or hook changes in agent-framework, allow
 up to four extra narrow rounds addressing outstanding findings, each with a
 fresh implementer and both fresh independent reviewers. Never loosen protection
-relative to main. Stop and escalate immediately if the change introduces a
+relative to main. For those changes, stop and escalate immediately if the change introduces a
 real bypass, a finding previously marked fixed recurs, or the limit is reached
 with unresolved work. Send blockers to the inbox and track nonblocking follow-ups
 separately. Unresolved blockers never pass. No reset for a new commit or worker.
 Require fresh full final-head review per review-panel and all mandatory checks.
+
+From the second review on, only these block:
+
+- an earlier finding that is not fixed
+- a defect the fix introduced
+- an unmet acceptance criterion
+- a serious defect wherever it is: security, a loosened guard, lost or wrong data,
+  wrong money, or an outage
+
+Reviewers still read the whole change and report other real defects as `nit`, with
+the claim starting `Follow-up:`. The lead files them in one follow-up issue per PR.
+
+When the second fix round still leaves a blocker, stop fixing on that PR. The PM
+decides without asking the person:
+
+- Split it. Land the part that passed as its own reviewed PR and move the rest to new ones.
+- Or close it and restart once with a fresh implementer. The new brief lists every
+  finding by root cause and what was already tried.
+
+If a restarted PR also runs out of rounds, send it to the inbox. `hooks/effort-guard.py`
+counts the heads sent to review per PR and refuses one past the limit. A line
+`Extra round: <reason>` in the brief lets it through and is logged. Use it only when the
+new head holds no new fix round, such as a base update, or the person approved one.
+A brief that names no single PR URL with its full head SHA is not counted, so always name both.

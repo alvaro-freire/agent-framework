@@ -19,6 +19,8 @@ head SHA, the lens (all lenses in one pass unless it says otherwise) and the spe
   clean SHA and environment. Rerun when required by policy, risk, coverage gaps or uncertainty.
 - Bash is for reading: `gh pr diff/view`, `git log/show`, and running the touched
   tests in a scratch checkout. No commits, pushes, PR comments, merges or labels.
+- From the second review on, block only on what `docs/efficient-workflow.md` § Fix rounds
+  lists. Report everything you find in one pass, so nothing waits for the next round.
 - Look for places the change should also have touched (sibling steps, callers,
   other environments), not only the changed lines.
 - Never print secrets: locate them without reading their values.

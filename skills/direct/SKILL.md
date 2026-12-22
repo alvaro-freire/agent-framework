@@ -207,11 +207,14 @@ that line as direct work). Put these lines in it:
 - For a clear issue with acceptance criteria and a verify command, start one scoped implementer directly.
   For ambiguous problems a separate investigator first records evidence and done-when in the issue.
   Use `~/.claude/agent-framework/docs/efficient-workflow.md` for compact logs and shared test evidence.
+- Plan [PR size](../../docs/efficient-workflow.md#pr-size) before coding: at most 400 changed lines per PR as
+  the target, and a split or a written reason over 1,000. For RISKY work run
+  [Agree on done first](../../docs/efficient-workflow.md#agree-on-done-first) before the implementer starts.
 - Review each PR separately with the `review-panel` skill. Classify each PR SMALL or RISKY and record the rule that
   fired in one line (for example `RISKY: (b) hooks/`): one reviewer on SMALL, two on RISKY. Reviewer 1 (or the single reviewer) is never
   the author's vendor; the adversarial reviewer 2 may be, with a fresh context. Docs, skill text and schemas with no runtime enforcement are SMALL. Routing is in `review-panel` and `docs/model-routing.md`. A new
   commit voids the verdicts. Apply [fix round limits](../../docs/efficient-workflow.md#fix-rounds)
-  including the narrow agent-framework guard and hook exception. The PM merges when the tiers allow.
+  including the narrow agent-framework guard and hook exception. When they run out, split or restart the PR without asking the person. The PM merges when the tiers allow.
 - For pending checks/reviews return the PR URL, exact head, pending checks, evidence paths and next action
   to the top-level T3 thread and exit. Delegated workers never watch or poll. Outside T3 use the host's
   prescribed background wait. Preserve the exit code and report only new failures on resume.
