@@ -88,9 +88,17 @@ data or personal details in it. State:
   settings, deploy, use connectors or contact anyone
 - to stop and report when the issue is unclear, the work is larger than
   expected or a check cannot run
-- to read GitHub with `gh pr` and `gh issue` commands, not `gh api` with a
-  query string. A guard in the repository can ask for permission, and nobody
-  is there to answer. The session then waits without an error
+- the [GitHub rule](#github-from-a-cloud-session) below
+
+### GitHub from a cloud session
+
+Put this in every brief, for reviews too: use `gh api repos/OWNER/REPO/...`
+and never put a query string (`?`) in the path. Two things go wrong otherwise:
+
+- `gh pr view`, `gh pr comment`, `gh issue view` and other commands that use
+  GraphQL fail with a 403 error.
+- A guard in the repository can ask for permission for a path with a query
+  string. Nobody is there to answer, so the session waits without an error.
 
 The log shows such a wait as a `permission prompt` with nothing after it. The
 person can answer it at [claude.ai/code](https://claude.ai/code).
@@ -169,22 +177,26 @@ Launch as [above](#launch), with these differences:
 - Give two sources: the repository of the PR, and the public framework
   repository, so the session can read the review rules. If the PR is in the
   framework, one is enough.
+- Put the whole brief in one user event. The round counter reads one.
 - Make a random code for each launch, such as `openssl rand -hex 4`, and save
   it with the trigger ID, slot and head.
 
-Put the brief in one user message that starts like this, or the round is not
-counted:
+Start the brief like this, or the round is not counted. `SLOT` is `single`,
+`correctness` or `adversarial`, also in the marker:
 
 ```text
-You are the read-only correctness reviewer for PR_URL at head FULL_SHA (base: main).
+You are the read-only SLOT reviewer for PR_URL at head FULL_SHA (base: main).
 ```
 
 Then state:
 
 - to fetch `refs/pull/N/head`, check out that SHA and stop if the PR has moved
 - to follow `agents/reviewer.md`, `skills/review-panel/SKILL.md` and
-  `policies/review-verdict.schema.json` in the framework checkout, except
-  that this brief allows one PR comment
+  `policies/review-verdict.schema.json` from the framework's main branch, for
+  example `git show origin/main:agents/reviewer.md`. A framework PR must not
+  set the rules for its own review
+- that this brief wins over those files on three points: one PR comment is
+  allowed, a moved head means stop, and the final message is a short summary
 - the intent, the criteria, the round number, and the earlier findings from
   the second review on
 - the checks to run, and which results already exist for this head
@@ -193,20 +205,28 @@ Then state:
 - never to edit tracked files, commit, push, approve, merge, open issues, use
   connectors, print secrets or contact anyone
 - to check that the verdict parses and names the full head, then post it as
-  one comment with `gh pr comment N --body-file FILE`. The first line is
-  `<!-- cloud-review head=FULL_SHA slot=SLOT run=CODE -->`. The JSON verdict
-  follows in a fenced block
+  one comment with `gh api repos/OWNER/REPO/issues/N/comments -F body=@FILE`.
+  The first line is `<!-- cloud-review head=FULL_SHA slot=SLOT run=CODE -->`.
+  The JSON verdict follows in a fenced block
 - in a public repository, to post no private names or links. A security
   problem that is not public yet gets a verdict of `block`, one finding that
   says "details withheld", and a short description in the final message
 
-The run log shortens long messages, so the comment is the record. A new
-comment also wakes a director that watches the PR. Without a watch, set one
-wake for 10 minutes after launch.
+The run log shortens long messages, so the comment is the record. Always set
+one wake on the PM's thread for 10 minutes after launch. A PR watch does not
+report the comment, because it comes from the person's own account. If the
+session is still running at the wake, set one more. After that, treat the
+slot as failed.
 
-Before using a verdict, check that the comment comes from the account that
-launched it, that the marker has the right head, slot and code, that the JSON
-matches the schema and that the PR head has not moved. The account alone
-proves nothing, because every session uses the same one. A missing, late,
-unmatched or invalid comment is never a pass. Read the log, and if the
-session has ended, launch the slot again with a new code or run it locally.
+Use a verdict only when all of this holds:
+
+- exactly one comment has the marker with the right head, slot and code. It
+  comes from the launching account and was not edited (`created_at` equals
+  `updated_at`)
+- the JSON matches the schema, its `head_sha` is the full head and its
+  `intent` fits the slot: `single`, `correctness`, or `spec` for adversarial
+- the PR head has not moved
+
+The account alone proves nothing, because every session uses the same one. A
+missing, late, unmatched or invalid comment is never a pass. Launch the slot
+again with a new code, or run it locally.

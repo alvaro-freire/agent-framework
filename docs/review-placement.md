@@ -1,5 +1,8 @@
 # Advisory review placement
 
+This page covers only the `review_profile.py` experiment. Live reviews in
+Claude cloud follow [claude-cloud.md](claude-cloud.md#reviews).
+
 No remote integration is enabled. Run `python3 -I tools/dispatch/review_profile.py`
 from a trusted framework checkout with one UTF-8 JSON object on stdin (4096
 bytes maximum). The generator reads the local verdict schema and emits JSON.
