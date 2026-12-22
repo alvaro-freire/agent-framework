@@ -15,6 +15,11 @@ context for the model, keeps a small state directory and appends to the inbox.
         drops below the band it last announced (after a compaction). Only usage
         after the latest compact boundary counts. Skipped inside subagents,
         whose hook input carries the parent's transcript.
+    UserPromptSubmit in a director's main session
+        When an automated wake (another agent, a watched PR, a background task, a
+        schedule) started the turn, reminds the director to write to the person
+        only for a result, a problem or a decision. A prompt it does not
+        recognise counts as typed by the person and adds nothing.
     SessionStart with source "compact" (main session only)
         Tells the model the context was compacted and to re-read its handoff
         block or report file before the next step. Other sources add nothing.
@@ -187,6 +192,44 @@ def context_note(data, cfg):
     )
 
 
+# How automated wakes open. T3 Code sends them as ordinary prompts, so the text is
+# the only signal the hook gets. Each pattern runs into words only a machine writes, so a
+# typed "Pull request #12 (link) is red, why?" does not match. Anything else is treated
+# as the person typing. A wake pasted whole, with a question under it, still matches.
+WAKE = re.compile(
+    r"\s*(?:"
+    r"\[T3 Code: (?:(?:the agent in T3 thread|scheduled task) \""
+    r"|this message came through T3 Code's tools, not from the user)"
+    r"|Update on pull request #\d+ \(https://[^\s)]+\), which T3 Code is watching"
+    r"|Pull request #\d+ \(https://[^\s)]+\) was (?:merged into \S+ by \S+ as "
+    r"[0-9a-f]+|closed without merging), so T3 Code stopped watching"
+    r"|T3 Code stopped watching pull request #\d+ \(https://[^\s)]+\) because"
+    r"|Delegated tasks? node:delegated-task:"
+    r"|<task-notification>\s*<task-id>"
+    r"|\[merge-watch\] PR https://"
+    r")"
+)
+WAKE_NOTE = (
+    "An automated event started this turn, not the person. Do the work it needs. "
+    "Write to the person only for a finished result (merged, live, or something they "
+    "asked for), a problem they would want to know about (such as a failed production "
+    "deploy), or a decision only they can make and have not been asked yet. Routine "
+    "checks, reviews, launches, rotations, queues, "
+    "restarted watchers and messages between agents are not news: save what matters in "
+    "your handoff and finish with exactly `No news.`, with no text before it. If the "
+    "person writes during this turn or still waits for an answer from you, answer them "
+    "normally."
+)
+
+
+def wake_note(data, cfg):
+    """additionalContext when an automated wake starts a director's turn, or None."""
+    sid = data.get("session_id")
+    if not sid or data.get("agent_id") or not is_director(cfg, sid):
+        return None
+    return WAKE_NOTE if WAKE.match(str(data.get("prompt") or "")) else None
+
+
 def compact_note(data):
     """additionalContext after a compaction of a main session, or None."""
     if data.get("source") != "compact" or data.get("agent_id"):
@@ -346,6 +389,8 @@ def handle(data):
         inbox_limit_line(data, cfg)
     if event in ("UserPromptSubmit", "PostToolUse"):
         note = context_note(data, cfg)
+    if event == "UserPromptSubmit":
+        note = "\n\n".join(n for n in (note, wake_note(data, cfg)) if n)
     if event == "SessionStart":
         note = compact_note(data)
     if note:

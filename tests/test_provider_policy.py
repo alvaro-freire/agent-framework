@@ -103,6 +103,20 @@ class ProviderPolicy(unittest.TestCase):
         scoped = prose("docs/allocation.md").split(" ### Scoped risky work ")[1].split(" ## ")[0]
         self.assertIn("If T3 cannot create it, follow [Own worktree](#own-worktree)", scoped)
 
+    def test_director_is_quiet_and_checks_the_shortest_path(self):
+        direct = prose("skills/direct/SKILL.md")
+        for rule in ("Write to the person only for a finished result",
+                     "State each ask once",
+                     "finish with exactly `No news.`",
+                     "If the person writes during that turn or still waits for an answer, "
+                     "answer them normally",
+                     "launch one read-only PM to answer from the code and data",
+                     "more than three PRs, a data migration or a production switch",
+                     "It never removes required reviews, CI or approvals, and the fix round "
+                     "limits still apply"):
+            self.assertIn(rule, direct)
+        self.assertLess(direct.index("## Shortest safe path first"), direct.index("## PM launch"))
+
     def test_directors_relay_setup_to_authorized_host(self):
         for path in ("templates/provider-common.md", "docs/allocation.md",
                      "skills/direct/SKILL.md", "skills/resume-project/SKILL.md"):

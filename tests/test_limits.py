@@ -59,6 +59,95 @@ class Base(unittest.TestCase):
         open(os.path.join(d, sid), "w").close()
 
 
+class WakeNoteTests(Base):
+    WAKES = (
+        '[T3 Code: the agent in T3 thread "thread:x" sent this message, not the user.]\n\nDone.',
+        '[T3 Code: scheduled task "scheduled-task:1" sent this prompt, not the user typing.]\n\nWake.',
+        "Update on pull request #12 (https://github.com/o/r/pull/12), which T3 Code is watching:",
+        "Pull request #12 (https://github.com/o/r/pull/12) was merged into main by x-y as 9c68732, "
+        "so T3 Code stopped watching it.",
+        "Delegated task node:delegated-task:command%3Amcp (PM) in child thread thread:x finished.",
+        "Delegated tasks node:delegated-task:a, node:delegated-task:b reached terminal states.",
+        "Pull request #12 (https://github.com/o/r/pull/12) was closed without merging, so T3 Code "
+        "stopped watching it.",
+        "T3 Code stopped watching pull request #12 (https://github.com/o/r/pull/12) because",
+        "<task-notification>\n<task-id>b1</task-id>",
+        # merge-watch as T3 delivers it, then bare
+        "[T3 Code: this message came through T3 Code's tools, not from the user typing in this "
+        "chat.]\n\n[merge-watch] PR https://github.com/o/r/pull/12 was MERGED at 10:00",
+        "[merge-watch] PR https://github.com/o/r/pull/12 was MERGED at 10:00",
+    )
+    TYPED = (
+        "yes, go", "", "what is left?",
+        "Update on pull request 12 please",
+        "Pull request #12 looks wrong, check it",
+        "Delegated task or not, do it",
+        "Pull request #12 (https://github.com/o/r/pull/12) is red, why?",
+        "Update on pull request #12 (https://github.com/o/r/pull/12)?",
+        "Pull request #12 (https://github.com/o/r/pull/12) was merged into main, is it live yet?",
+        "Pull request #12 (https://github.com/o/r/pull/12) was closed, why?",
+        "T3 Code stopped watching pull request #12 (https://github.com/o/r/pull/12), why?",
+        "Delegated task node: why did it fail?",
+        "[merge-watch] what is this message?",
+        "<task-notification> what is this?",
+        "[T3 Code: scheduled task did not run, why?",
+        "see this:\n[T3 Code: the agent in T3 thread \"x\" sent this message, not the user.]",
+        "why did I get <task-notification> in the chat?",
+    )
+
+    def submit(self, prompt, sid="d1", event="UserPromptSubmit", **extra):
+        p = run_hook(self.env, {"hook_event_name": event, "session_id": sid, "cwd": "/x/repo",
+                                "transcript_path": self.transcript, "prompt": prompt, **extra})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"] if p.stdout else ""
+
+    def test_director_gets_note_on_every_wake(self):
+        self.director("d1")
+        for prompt in self.WAKES * 2:  # not once: on every wake
+            with self.subTest(prompt=prompt[:40]):
+                note = self.submit(prompt)
+                self.assertIn("`No news.`", note)
+                for word in ("finished result (merged, live, or something they asked for)",
+                             "a problem they would want to know about (such as a failed production deploy)",
+                             "a decision only they can make and have not been asked yet",
+                             "If the person writes during this turn or still waits for an "
+                             "answer from you, answer them normally"):
+                    self.assertIn(word, note)
+
+    def test_typed_prompt_is_silent(self):
+        self.director("d1")
+        for prompt in self.TYPED:
+            with self.subTest(prompt=prompt[:40]):
+                self.assertEqual(self.submit(prompt), "")
+
+    def test_missing_prompt_is_silent(self):
+        self.director("d1")
+        p = run_hook(self.env, {"hook_event_name": "UserPromptSubmit", "session_id": "d1"})
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+
+    def test_only_a_directors_main_session(self):
+        self.director("d1")
+        for prompt in self.WAKES:
+            self.assertEqual(self.submit(prompt, sid="other"), "")
+            self.assertEqual(self.submit(prompt, agent_id="a1"), "")
+            self.assertEqual(self.submit(prompt, event="PostToolUse"), "")
+
+    def test_keeps_the_context_note(self):
+        self.director("d1")
+        self.write_transcript(160_000)
+        both = self.submit(self.WAKES[0])
+        self.assertIn("director limit of 150k", both)
+        self.assertIn("`No news.`", both)
+        self.assertNotIn("director limit", self.submit(self.WAKES[0]))  # announced once
+
+    def test_context_note_alone_on_typed_prompt(self):
+        self.director("d1")
+        self.write_transcript(160_000)
+        note = self.submit("yes, go")
+        self.assertIn("director limit of 150k", note)
+        self.assertNotIn("No news", note)
+
+
 class CompactNoteTests(Base):
     def start(self, source, **extra):
         return run_hook(self.env, {"hook_event_name": "SessionStart", "session_id": "s1",
