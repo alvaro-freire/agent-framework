@@ -62,6 +62,7 @@ UNSET_MSG = (
     "(high for Sonnet): set target.options effort: medium (or justify higher)."
 )
 TOOLS = {"Agent", "Task", "mcp__t3-code__delegate_task"}
+CLOUD_TOOL = "RemoteTrigger"  # only its reviews are counted; the effort rule has nothing to read
 # Where the brief lives: Agent's `prompt`, delegate_task's `task`.
 BRIEF_FIELDS = ("prompt", "task", "brief", "message")
 REASON = re.compile(r"^Effort: (high|xhigh|max|ultra|" + TOP + r") because .{15,}", re.M)
@@ -222,12 +223,13 @@ def decide(data, cfg):
 
 def check_rounds(data):
     """Deny message when a review launch is past the fix-round limit, else None."""
-    tool_input = data.get("tool_input")
-    if data.get("tool_name") not in TOOLS or not isinstance(tool_input, dict):
+    tool, tool_input = data.get("tool_name"), data.get("tool_input")
+    if tool not in TOOLS | {CLOUD_TOOL} or not isinstance(tool_input, dict):
         return None
     import review_rounds
-    message, facts = review_rounds.check(tool_input, brief_text(tool_input),
-                                         os.path.join(CLAUDE, "state", "review-rounds"))
+    brief = review_rounds.cloud_brief(tool_input) if tool == CLOUD_TOOL else brief_text(tool_input)
+    message, facts = review_rounds.check(tool_input, brief, os.path.join(CLAUDE, "state", "review-rounds"),
+                                         lambda event, **extra: log(data, event, **extra))
     if facts:
         log(data, "review-round-deny" if message else "review-round-extra", **facts)
     return message
