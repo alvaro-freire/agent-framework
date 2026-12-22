@@ -64,10 +64,12 @@ class WakeNoteTests(Base):
         '[T3 Code: the agent in T3 thread "thread:x" sent this message, not the user.]\n\nDone.',
         '[T3 Code: scheduled task "scheduled-task:1" sent this prompt, not the user typing.]\n\nWake.',
         "Update on pull request #12 (https://github.com/o/r/pull/12), which T3 Code is watching:",
-        "Pull request #12 (https://github.com/o/r/pull/12) was merged into main by x.",
+        "Pull request #12 (https://github.com/o/r/pull/12) was merged into main by x-y as 9c68732, "
+        "so T3 Code stopped watching it.",
         "Delegated task node:delegated-task:command%3Amcp (PM) in child thread thread:x finished.",
         "Delegated tasks node:delegated-task:a, node:delegated-task:b reached terminal states.",
-        "Pull request #12 (https://github.com/o/r/pull/12) was closed without merging.",
+        "Pull request #12 (https://github.com/o/r/pull/12) was closed without merging, so T3 Code "
+        "stopped watching it.",
         "T3 Code stopped watching pull request #12 (https://github.com/o/r/pull/12) because",
         "<task-notification>\n<task-id>b1</task-id>",
         # merge-watch as T3 delivers it, then bare
@@ -82,6 +84,9 @@ class WakeNoteTests(Base):
         "Delegated task or not, do it",
         "Pull request #12 (https://github.com/o/r/pull/12) is red, why?",
         "Update on pull request #12 (https://github.com/o/r/pull/12)?",
+        "Pull request #12 (https://github.com/o/r/pull/12) was merged into main, is it live yet?",
+        "Pull request #12 (https://github.com/o/r/pull/12) was closed, why?",
+        "T3 Code stopped watching pull request #12 (https://github.com/o/r/pull/12), why?",
         "Delegated task node: why did it fail?",
         "[merge-watch] what is this message?",
         "<task-notification> what is this?",
