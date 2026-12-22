@@ -112,7 +112,8 @@ class ProviderPolicy(unittest.TestCase):
                      "answer them normally",
                      "launch one read-only PM to answer from the code and data",
                      "more than three PRs, a data migration or a production switch",
-                     "It never removes required reviews, CI or approvals"):
+                     "It never removes required reviews, CI or approvals, and the fix round "
+                     "limits still apply"):
             self.assertIn(rule, direct)
         self.assertLess(direct.index("## Shortest safe path first"), direct.index("## PM launch"))
 

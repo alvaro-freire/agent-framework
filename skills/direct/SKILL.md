@@ -67,7 +67,7 @@ launch one read-only PM to answer from the code and data, in one page:
 
 Park what the answer does not need. Repeat the check when a PR would enter a third
 fix round or the scope grows. Skip it if a current answer exists. It never removes
-required reviews, CI or approvals. Bring the person one recommendation, only if it
+required reviews, CI or approvals, and the fix round limits still apply. Bring the person one recommendation, only if it
 changes the scope, the order or a date they were given.
 
 ## PM launch

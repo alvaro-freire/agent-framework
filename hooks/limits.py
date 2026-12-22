@@ -193,22 +193,27 @@ def context_note(data, cfg):
 
 
 # How automated wakes open. T3 Code sends them as ordinary prompts, so the text is
-# the only signal the hook gets. Anything else is treated as the person typing.
+# the only signal the hook gets. Each pattern runs into words only a machine writes, so a
+# typed "Pull request #12 (link) is red, why?" does not match. Anything else is treated
+# as the person typing. A wake pasted whole, with a question under it, still matches.
 WAKE = re.compile(
     r"\s*(?:"
     r"\[T3 Code: (?:(?:the agent in T3 thread|scheduled task) \""
     r"|this message came through T3 Code's tools, not from the user)"
-    r"|(?:Update on pull|Pull) request #\d+ \(https://"
-    r"|Delegated task node:"
-    r"|<task-notification>"
-    r"|\[merge-watch\]"
+    r"|Update on pull request #\d+ \(https://[^\s)]+\), which T3 Code is watching"
+    r"|Pull request #\d+ \(https://[^\s)]+\) was (?:merged into|closed)\b"
+    r"|T3 Code stopped watching pull request #\d+ \(https://"
+    r"|Delegated tasks? node:delegated-task:"
+    r"|<task-notification>\s*<task-id>"
+    r"|\[merge-watch\] PR https://"
     r")"
 )
 WAKE_NOTE = (
     "An automated event started this turn, not the person. Do the work it needs. "
     "Write to the person only for a finished result (merged, live, or something they "
-    "asked for), a problem they would want to know about, or a decision only they can "
-    "make and have not been asked yet. Checks, reviews, launches, rotations, queues, "
+    "asked for), a problem they would want to know about (such as a failed production "
+    "deploy), or a decision only they can make and have not been asked yet. Routine "
+    "checks, reviews, launches, rotations, queues, "
     "restarted watchers and messages between agents are not news: save what matters in "
     "your handoff and finish with exactly `No news.`, with no text before it. If the "
     "person writes during this turn or still waits for an answer from you, answer them "

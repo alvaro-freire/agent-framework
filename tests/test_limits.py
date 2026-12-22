@@ -66,6 +66,9 @@ class WakeNoteTests(Base):
         "Update on pull request #12 (https://github.com/o/r/pull/12), which T3 Code is watching:",
         "Pull request #12 (https://github.com/o/r/pull/12) was merged into main by x.",
         "Delegated task node:delegated-task:command%3Amcp (PM) in child thread thread:x finished.",
+        "Delegated tasks node:delegated-task:a, node:delegated-task:b reached terminal states.",
+        "Pull request #12 (https://github.com/o/r/pull/12) was closed without merging.",
+        "T3 Code stopped watching pull request #12 (https://github.com/o/r/pull/12) because",
         "<task-notification>\n<task-id>b1</task-id>",
         # merge-watch as T3 delivers it, then bare
         "[T3 Code: this message came through T3 Code's tools, not from the user typing in this "
@@ -77,6 +80,12 @@ class WakeNoteTests(Base):
         "Update on pull request 12 please",
         "Pull request #12 looks wrong, check it",
         "Delegated task or not, do it",
+        "Pull request #12 (https://github.com/o/r/pull/12) is red, why?",
+        "Update on pull request #12 (https://github.com/o/r/pull/12)?",
+        "Delegated task node: why did it fail?",
+        "[merge-watch] what is this message?",
+        "<task-notification> what is this?",
+        "[T3 Code: scheduled task did not run, why?",
         "see this:\n[T3 Code: the agent in T3 thread \"x\" sent this message, not the user.]",
         "why did I get <task-notification> in the chat?",
     )
@@ -94,7 +103,7 @@ class WakeNoteTests(Base):
                 note = self.submit(prompt)
                 self.assertIn("`No news.`", note)
                 for word in ("finished result (merged, live, or something they asked for)",
-                             "a problem they would want to know about",
+                             "a problem they would want to know about (such as a failed production deploy)",
                              "a decision only they can make and have not been asked yet",
                              "If the person writes during this turn or still waits for an "
                              "answer from you, answer them normally"):
@@ -105,6 +114,11 @@ class WakeNoteTests(Base):
         for prompt in self.TYPED:
             with self.subTest(prompt=prompt[:40]):
                 self.assertEqual(self.submit(prompt), "")
+
+    def test_missing_prompt_is_silent(self):
+        self.director("d1")
+        p = run_hook(self.env, {"hook_event_name": "UserPromptSubmit", "session_id": "d1"})
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
 
     def test_only_a_directors_main_session(self):
         self.director("d1")
