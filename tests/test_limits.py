@@ -59,6 +59,69 @@ class Base(unittest.TestCase):
         open(os.path.join(d, sid), "w").close()
 
 
+class WakeNoteTests(Base):
+    WAKES = (
+        '[T3 Code: the agent in T3 thread "thread:x" sent this message, not the user.]\n\nDone.',
+        '[T3 Code: scheduled task "scheduled-task:1" sent this prompt, not the user typing.]\n\nWake.',
+        "Update on pull request #12 (https://github.com/o/r/pull/12), which T3 Code is watching:",
+        "Pull request #12 (https://github.com/o/r/pull/12) was merged into main by x.",
+        "Delegated task node:delegated-task:command%3Amcp (PM) in child thread thread:x finished.",
+        "<task-notification>\n<task-id>b1</task-id>",
+        "[merge-watch] https://github.com/o/r/pull/12 merged",
+    )
+    TYPED = (
+        "yes, go", "", "what is left?",
+        "Update on pull request 12 please",
+        "Pull request #12 looks wrong, check it",
+        "Delegated task or not, do it",
+        "see this:\n[T3 Code: the agent in T3 thread \"x\" sent this message, not the user.]",
+        "why did I get <task-notification> in the chat?",
+    )
+
+    def submit(self, prompt, sid="d1", event="UserPromptSubmit", **extra):
+        p = run_hook(self.env, {"hook_event_name": event, "session_id": sid, "cwd": "/x/repo",
+                                "transcript_path": self.transcript, "prompt": prompt, **extra})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"] if p.stdout else ""
+
+    def test_director_gets_note_on_every_wake(self):
+        self.director("d1")
+        for prompt in self.WAKES * 2:  # not once: on every wake
+            with self.subTest(prompt=prompt[:40]):
+                note = self.submit(prompt)
+                self.assertIn("`No news.`", note)
+                for word in ("finished result", "a problem", "a decision only they can make"):
+                    self.assertIn(word, note)
+
+    def test_typed_prompt_is_silent(self):
+        self.director("d1")
+        for prompt in self.TYPED:
+            with self.subTest(prompt=prompt[:40]):
+                self.assertEqual(self.submit(prompt), "")
+
+    def test_only_a_directors_main_session(self):
+        self.director("d1")
+        for prompt in self.WAKES:
+            self.assertEqual(self.submit(prompt, sid="other"), "")
+            self.assertEqual(self.submit(prompt, agent_id="a1"), "")
+            self.assertEqual(self.submit(prompt, event="PostToolUse"), "")
+
+    def test_keeps_the_context_note(self):
+        self.director("d1")
+        self.write_transcript(160_000)
+        both = self.submit(self.WAKES[0])
+        self.assertIn("director limit of 150k", both)
+        self.assertIn("`No news.`", both)
+        self.assertNotIn("director limit", self.submit(self.WAKES[0]))  # announced once
+
+    def test_context_note_alone_on_typed_prompt(self):
+        self.director("d1")
+        self.write_transcript(160_000)
+        note = self.submit("yes, go")
+        self.assertIn("director limit of 150k", note)
+        self.assertNotIn("No news", note)
+
+
 class CompactNoteTests(Base):
     def start(self, source, **extra):
         return run_hook(self.env, {"hook_event_name": "SessionStart", "session_id": "s1",

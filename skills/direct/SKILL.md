@@ -56,6 +56,20 @@ Read verdicts first. Refresh your director handoff at the 150k reminder.
 For PMs follow `docs/pm-state.md` before the later generic context reminder.
 Which provider and model fits which work: `~/.claude/agent-framework/docs/model-routing.md`.
 
+## Shortest safe path first
+
+Before a large build (more than three PRs, a data migration or a production switch),
+launch one read-only PM to answer from the code and data, in one page:
+
+- What could go live first on what already exists?
+- Which planned pieces does that need, and which can wait or be dropped?
+- What could cause wrong data, wrong money or lost work, and what is the smallest check for it?
+
+Park what the answer does not need. Repeat the check when a PR would enter a third
+fix round or the scope grows. Skip it if a current answer exists. It never removes
+required reviews, CI or approvals. Bring the person one recommendation, only if it
+changes the scope, the order or a date they were given.
+
 ## PM launch
 
 For managed T3 choices with a configured pool, apply
@@ -145,7 +159,10 @@ Follow the delegation host's returned wait instruction. Top-level T3 alone regis
 for outstanding checks or review, then ends its turn. On wake, verify the remote head and changed check
 or review before acting. Ignore duplicate notifications and discard stale verdicts.
 A `[merge-watch]` message is a normal wake: read its inbox line, then act on its `after`; ignore it if already handled.
-Never reply "Waiting." to a notification that changes nothing; end the turn silently.
+Write to the person only for a finished result (merged, live, or something they asked
+for), a problem they would want to know about, or a decision only they can make. State
+each ask once. On an automated wake with none of these, save what matters in the
+handoff and finish with exactly `No news.`
 When a choice turns out wrong (model, chunk size, brief), correct it and save the lesson to memory.
 Finish with a check of the whole result against the spec, from the PMs' verdicts.
 
