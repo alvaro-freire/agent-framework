@@ -65,7 +65,9 @@ unchanged. Only `isolation` changes. It covers no other launch setting.
    prepared and verified path, never launch an implementer as shared.
 5. The worker verifies path, remote and base before writing, works only inside
    that path (`git -C PATH`) and reads the repo's own `AGENTS.md` or
-   `CLAUDE.md`, which does not load by itself. Use one writer per worktree.
+   `CLAUDE.md`. Those and the repo's own hooks do not load by themselves, so
+   follow their rules and run the repo's checks by hand. The global guards still
+   apply. Use one writer per worktree.
 6. Record the path in the PM checkpoint. After the merge the PM removes it with
    `git worktree remove`. On rotation the next PM inherits it.
 
@@ -80,8 +82,9 @@ host edits. Route to one only if it already owns the work or the user asked for 
    active PMs, branches, PR heads and watches across both projects. Reuse
    existing ownership. Resolve ambiguous owners before assigning work.
 2. If no authorized director exists and creation was not requested, use your
-   own worktree as above. Only an authorized non-director host session may set up the project and
-   launch a reusable top-level director after an explicit user request.
+   own worktree as above. Only an authorized non-director host session may set
+   up the project and launch a reusable top-level director after an explicit
+   user request.
    Directors ask that host to perform setup and never launch a director themselves.
    For example, the original general T3 coordinating session can handle
    setup automatically if authorized. It rechecks for an existing director
