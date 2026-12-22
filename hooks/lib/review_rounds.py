@@ -6,18 +6,22 @@ After that the brief needs a line "Extra round: <reason>". A head launched with 
 line never counts, so a base update marked with it uses no fix round.
 
 Only a review brief that names one PR and its full head SHA counts. Anything else
-passes. This is a stop signal for agents, not a security boundary.
+passes. This is a stop signal for agents, not a security boundary. A review sent to
+Claude cloud with `RemoteTrigger` counts the same way (issue #122).
 """
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
+import time
 
 FIX_ROUNDS = 2
 FRAMEWORK_FIX_ROUNDS = 6
 FRAMEWORK = "alvaro-freire/agent-framework"
+LOCK_WAIT = 1.0  # seconds, well under deadline.GUARD_DEADLINE, which denies
 PRS = [re.compile(p) for p in (
     r"https://github\.com/([\w.-]{1,60}/[\w.-]{1,100})/pull/(\d+)",
     r"(?<![\w./-])([\w.-]{1,60}/[\w.-]{1,100}) PR #(\d+)",
@@ -70,24 +74,80 @@ def target(tool_input, brief):
     return (*prs.pop(), heads) if len(prs) == 1 and heads else None
 
 
-def load(path):
+def _get(value, *keys):
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value
+
+
+def cloud_brief(tool_input):
+    """The first user message that is a countable review brief in a RemoteTrigger create or update, or ""."""
+    if tool_input.get("action") not in ("create", "update"):
+        return ""
+    body = tool_input.get("body")
+    for path, holder in ((("job_config", "ccr", "events"), "data"), (("session_request", "events"), "payload")):
+        events = _get(body, *path)
+        for event in events if isinstance(events, list) else []:
+            message = _get(event, holder, "message")
+            text = _get(message, "content")
+            if isinstance(text, list):
+                text = "\n".join(b["text"] for b in text if isinstance(_get(b, "text"), str))
+            if _get(message, "role") == "user" and isinstance(text, str) and target({}, text):
+                return text
+    return ""
+
+
+def load(path, note):
     """(counted heads, uncounted heads) for one PR. Unreadable state starts again."""
     try:
         with open(path) as f:
             state = json.load(f)
         return list(state["counted"]), list(state["extra"])
-    except (OSError, ValueError, KeyError, TypeError):
+    except FileNotFoundError:
+        return [], []
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        note("review-round-state-error", why=type(error).__name__)
         return [], []
 
 
-def check(tool_input, brief, state_dir):
-    """(deny message or None, facts to log or None). Records an allowed new head."""
+def lock(path):
+    """An open, locked file. Raises TimeoutError after LOCK_WAIT."""
+    f = open(path, "w")
+    until = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            if time.monotonic() > until:
+                f.close()
+                raise TimeoutError
+            time.sleep(0.02)
+
+
+def check(tool_input, brief, state_dir, note):
+    """(deny message or None, facts to log or None). Records an allowed new head.
+
+    `note(event, **facts)` logs a state problem. Those never stop a launch.
+    """
     found = target(tool_input, brief)
     if not found:
         return None, None
     repo, number, heads = found
-    path = os.path.join(state_dir, hashlib.sha256(f"{repo}#{number}".encode()).hexdigest()[:32] + ".json")
-    counted, extra = load(path)
+    path = os.path.join(state_dir, hashlib.sha256(f"{repo}#{number}".encode()).hexdigest()[:32])
+    try:
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        # The state file is replaced on every write, so the lock needs a file of its own.
+        with lock(path + ".lock"):
+            return count(path + ".json", repo, number, heads, brief, note)
+    except OSError as error:
+        note("review-round-state-error", pr=f"{repo}#{number}", why=type(error).__name__)
+        return None, None
+
+
+def count(path, repo, number, heads, brief, note):
+    """check() for one PR, with its lock held."""
+    counted, extra = load(path, note)
     # A brief can also name a head from an earlier round. The new one is the one not seen yet.
     head = next((h for h in heads if h not in counted and h not in extra), None)
     if head is None:
@@ -103,8 +163,7 @@ def check(tool_input, brief, state_dir):
         return message % (len(counted) + 1, repo, number, fixes), facts
     else:
         counted.append(head)
-    os.makedirs(state_dir, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=state_dir)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
     with os.fdopen(fd, "w") as f:
         json.dump({"counted": counted, "extra": extra}, f)
     os.replace(tmp, path)

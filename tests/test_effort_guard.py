@@ -1,6 +1,7 @@
 """Tests for hooks/effort-guard.py. Run: python3 -m unittest discover -s tests"""
 
 import datetime
+import fcntl
 import json
 import os
 import subprocess
@@ -351,14 +352,101 @@ class ReviewRounds(Base):
         self.assertTrue(self.denied(self.review(1, effort="high")))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "state", "review-rounds")))
 
+    def state_file(self):
+        state = os.path.join(self.home, ".claude", "state", "review-rounds")
+        return os.path.join(state, next(n for n in os.listdir(state) if n.endswith(".json")))
+
+    def state_errors(self):
+        return [r["why"] for r in self.logged() if r["event"] == "review-round-state-error"]
+
     def test_broken_state_does_not_block(self):
         self.review(1)
-        state = os.path.join(self.home, ".claude", "state", "review-rounds")
+        self.assertEqual(self.state_errors(), [], "a first review has no state yet")
         for broken in ("{", "[]", "3", '{"counted": 1, "extra": 2}'):
-            with open(os.path.join(state, os.listdir(state)[0]), "w") as f:
+            with open(self.state_file(), "w") as f:
                 f.write(broken)
             self.assertIsNone(self.review(2), broken)
-            self.assertEqual(review_rounds.load(os.path.join(state, os.listdir(state)[0])), ([f"{2:040x}"], []))
+            self.assertEqual(review_rounds.load(self.state_file(), self.fail), ([f"{2:040x}"], []))
+        self.assertEqual(len(self.state_errors()), 4)
+
+    def test_unusable_state_folder_does_not_block(self):
+        os.makedirs(os.path.join(self.home, ".claude", "state"))
+        open(os.path.join(self.home, ".claude", "state", "review-rounds"), "w").close()
+        for n in range(1, 6):
+            self.assertIsNone(self.review(n))
+        self.assertEqual(self.state_errors(), ["FileExistsError"] * 5)
+
+    def test_parallel_launches_lose_no_round(self):
+        payloads = [json.dumps(self.agent(prompt=f"Review {self.PR} at head {n:040x}")) for n in range(1, 9)]
+        runs = [subprocess.Popen([sys.executable, "-I", HOOK], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 text=True, env=self.env) for _ in payloads]
+        for run, payload in zip(runs, payloads):
+            run.stdin.write(payload)
+            run.stdin.close()
+        replies = []
+        for run in runs:
+            replies.append(run.stdout.read())
+            run.stdout.close()
+            run.wait(timeout=10)
+        self.assertEqual(sum(not r.strip() for r in replies), 3, replies)
+        self.assertEqual(len(review_rounds.load(self.state_file(), self.fail)[0]), 3)
+        self.assertEqual(self.state_errors(), [])
+
+    def test_held_lock_allows_and_logs_before_the_deadline(self):
+        for n in (1, 2, 3):
+            self.review(n)
+        with open(self.state_file()[:-len(".json")] + ".lock") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertIsNone(self.review(4))
+        self.assertEqual(self.state_errors(), ["TimeoutError"])
+        self.assertNotIn("deadline", [r["event"] for r in self.logged()])
+        self.assertTrue(self.denied(self.review(4)))
+
+    @staticmethod
+    def cloud(*texts, action="create", shape="job_config", role="user"):
+        """A RemoteTrigger call, in either body shape the API accepts."""
+        messages = [{"role": role, "content": t} for t in texts]
+        body = {"name": "Cloud review", "run_once_at": "2026-12-22T17:03:30Z", "clear_mcp_connections": True}
+        if shape == "job_config":
+            body["job_config"] = {"ccr": {"environment_id": "env_x", "events": [
+                {"data": {"uuid": "u", "session_id": "", "type": "user", "message": m}} for m in messages]}}
+        else:
+            body["session_request"] = {"environment_id": "env_x", "events": [
+                {"payload": {"type": "user", "message": m}} for m in messages]}
+        return {"tool_name": "RemoteTrigger", "session_id": "s", "cwd": "/x",
+                "tool_input": {"action": action, "body": body}}
+
+    def brief(self, n, extra=""):
+        return (f"You are the single read-only reviewer for {self.PR} at head {n:040x} (base: main).\n{extra}")
+
+    def test_cloud_reviews_count_with_local_ones(self):
+        self.assertIsNone(self.run_hook(self.cloud(self.brief(1))))
+        self.assertIsNone(self.review(1), "a local reviewer of the same head")
+        self.assertIsNone(self.review(2))
+        self.assertIsNone(self.run_hook(self.cloud(self.brief(3), shape="session_request")))
+        blocks = [{"type": "text", "text": self.brief(4)}, {"type": "image"}]
+        for call in (self.cloud(self.brief(4)), self.cloud(self.brief(4), shape="session_request"),
+                     self.cloud(self.brief(4), action="update"), self.cloud(blocks),
+                     self.cloud("Read AGENTS.md first.", self.brief(4))):
+            out = self.run_hook(call)
+            self.assertTrue(self.denied(out), call)
+            self.assertIn("Split it", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertTrue(self.denied(self.review(4)))
+        self.assertIsNone(self.run_hook(self.cloud(self.brief(4, "Extra round: base update"))))
+
+    def test_other_cloud_calls_pass_and_use_no_round(self):
+        self.config(PAST)
+        implement = f"Implement one issue. {self.PR} at head {9:040x} is related. {TOP} Effort: high"
+        calls = [self.cloud(implement), self.cloud(self.brief(9), role="assistant"), self.cloud()]
+        calls += [self.cloud(self.brief(9), action=a) for a in ("run", "list", "get", None, ["create"])]
+        for body in (None, "x", [], {"job_config": []}, {"job_config": {"ccr": {"events": {}}}},
+                     {"job_config": {"ccr": {"events": [None, {"data": "x"}, {"data": {"message": []}}]}}},
+                     {"session_request": {"events": [{"payload": {"message": {"role": "user", "content": [1]}}}]}}):
+            calls.append({"tool_name": "RemoteTrigger", "tool_input": {"action": "create", "body": body}})
+        for call in calls:
+            self.assertIsNone(self.run_hook(call), call)
+        self.assertEqual(self.logged(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "state", "review-rounds")))
 
 
 if __name__ == "__main__":
