@@ -67,7 +67,10 @@ class WakeNoteTests(Base):
         "Pull request #12 (https://github.com/o/r/pull/12) was merged into main by x.",
         "Delegated task node:delegated-task:command%3Amcp (PM) in child thread thread:x finished.",
         "<task-notification>\n<task-id>b1</task-id>",
-        "[merge-watch] https://github.com/o/r/pull/12 merged",
+        # merge-watch as T3 delivers it, then bare
+        "[T3 Code: this message came through T3 Code's tools, not from the user typing in this "
+        "chat.]\n\n[merge-watch] PR https://github.com/o/r/pull/12 was MERGED at 10:00",
+        "[merge-watch] PR https://github.com/o/r/pull/12 was MERGED at 10:00",
     )
     TYPED = (
         "yes, go", "", "what is left?",
@@ -90,7 +93,11 @@ class WakeNoteTests(Base):
             with self.subTest(prompt=prompt[:40]):
                 note = self.submit(prompt)
                 self.assertIn("`No news.`", note)
-                for word in ("finished result", "a problem", "a decision only they can make"):
+                for word in ("finished result (merged, live, or something they asked for)",
+                             "a problem they would want to know about",
+                             "a decision only they can make and have not been asked yet",
+                             "If the person writes during this turn or still waits for an "
+                             "answer from you, answer them normally"):
                     self.assertIn(word, note)
 
     def test_typed_prompt_is_silent(self):

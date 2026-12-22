@@ -92,8 +92,8 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 - Slack replies: `bin/slack-wait.sh` in the background; it exits on the first
   message from someone else, or only on one from `SLACK_WAIT_FROM` / matching
   `SLACK_WAIT_MATCH` when set. No cron, no `/loop`, no watcher agents.
-- Workers: one `t3_background_wait` on all in-flight ids, or report files. A
-  notification that changes nothing gets no reply.
+- Workers: one `t3_background_wait` on all in-flight ids, or report files. On a
+  notification that changes nothing, a director finishes with exactly `No news.`
 - PRs waiting on a person's merge: a `MERGE-ASK` line (see Escalation); `merge-watch` wakes
   you. Checks and reviews: in T3 only the top-level director calls `watch_pull_request`. Children return the PR and full SHA without polling. Elsewhere use a
   background `gh` loop that exits on a change.

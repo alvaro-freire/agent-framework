@@ -108,6 +108,8 @@ class ProviderPolicy(unittest.TestCase):
         for rule in ("Write to the person only for a finished result",
                      "State each ask once",
                      "finish with exactly `No news.`",
+                     "If the person writes during that turn or still waits for an answer, "
+                     "answer them normally",
                      "launch one read-only PM to answer from the code and data",
                      "more than three PRs, a data migration or a production switch",
                      "It never removes required reviews, CI or approvals"):

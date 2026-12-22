@@ -162,7 +162,8 @@ A `[merge-watch]` message is a normal wake: read its inbox line, then act on its
 Write to the person only for a finished result (merged, live, or something they asked
 for), a problem they would want to know about, or a decision only they can make. State
 each ask once. On an automated wake with none of these, save what matters in the
-handoff and finish with exactly `No news.`
+handoff and finish with exactly `No news.` If the person writes during that turn or
+still waits for an answer, answer them normally.
 When a choice turns out wrong (model, chunk size, brief), correct it and save the lesson to memory.
 Finish with a check of the whole result against the spec, from the PMs' verdicts.
 

@@ -196,7 +196,8 @@ def context_note(data, cfg):
 # the only signal the hook gets. Anything else is treated as the person typing.
 WAKE = re.compile(
     r"\s*(?:"
-    r"\[T3 Code: (?:the agent in T3 thread|scheduled task) \""
+    r"\[T3 Code: (?:(?:the agent in T3 thread|scheduled task) \""
+    r"|this message came through T3 Code's tools, not from the user)"
     r"|(?:Update on pull|Pull) request #\d+ \(https://"
     r"|Delegated task node:"
     r"|<task-notification>"
@@ -209,7 +210,9 @@ WAKE_NOTE = (
     "asked for), a problem they would want to know about, or a decision only they can "
     "make and have not been asked yet. Checks, reviews, launches, rotations, queues, "
     "restarted watchers and messages between agents are not news: save what matters in "
-    "your handoff and finish with exactly `No news.`, with no text before it."
+    "your handoff and finish with exactly `No news.`, with no text before it. If the "
+    "person writes during this turn or still waits for an answer from you, answer them "
+    "normally."
 )
 
 
