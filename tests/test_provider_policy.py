@@ -28,7 +28,7 @@ class ProviderPolicy(unittest.TestCase):
                      "docs/principles.md"):
             with self.subTest(path=path):
                 policy = prose(path)
-                self.assertIn("120000 active context tokens", policy)
+                self.assertIn("180000 active context tokens", policy)
                 self.assertIn("pm-state.md", policy)
                 self.assertNotIn("handoff block and keeps working", policy)
 

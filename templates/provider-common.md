@@ -66,7 +66,7 @@ Unknown or possibly stale records need live verification. Only the current
 PM records completion per `docs/pm-state.md` once all watches are done. In T3 only the top-level director calls
 `watch_pull_request`. Children hand off and exit without polling. Recover
 pending work by original director ID and route wakes by current PM and head.
-At 120000 active context tokens checkpoint for fresh PM rotation through
+At 180000 active context tokens checkpoint for fresh PM rotation through
 normal allocation. Defer only for one recorded atomic step. State grants
 no authority.
 

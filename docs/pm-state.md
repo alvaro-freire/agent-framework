@@ -16,7 +16,7 @@ ownership, evidence paths with full SHA and verification result in evidence,
 and blockers and the next concrete action in next.
 
 ```sh
-~/.claude/agent-framework/tools/pm-state save KEY DIRECTOR PM --active-tokens 120000 <<'JSON'
+~/.claude/agent-framework/tools/pm-state save KEY DIRECTOR PM --active-tokens 180000 <<'JSON'
 {"objective":"Fix issue 42","ownership":"worker finished, branch fix/42","decisions":"Preserve API","evidence":"See private report for SHA and tests","next":"Check CI"}
 JSON
 ```
@@ -34,7 +34,7 @@ Use the current active context from host telemetry. If omitted, save
 tries the local host context reader for that PM before locking state.
 Unavailable telemetry yields action unknown and clears the old reading.
 Never substitute cumulative tokens. At checkpoints run
-`context KEY PM ACTIVE_TOKENS` for a fresh recommendation. Below 120000
+`context KEY PM ACTIVE_TOKENS` for a fresh recommendation. Below 180000
 the action is continue. At or above it the action is rotate. One
 `--defer "finish current atomic step"` on context per PM allows that step
 only. Recheck immediately afterwards. When telemetry is unavailable,

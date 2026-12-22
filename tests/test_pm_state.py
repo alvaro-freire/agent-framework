@@ -71,12 +71,12 @@ class PMState(unittest.TestCase):
 
     def test_rotation_threshold(self):
         prefix = ("context", "k", "p")
-        self.assertEqual(self.call(*prefix, "119999")["action"], "continue")
-        self.assertEqual(self.call(*prefix, "120000", "--defer", "finish save")["action"], "defer")
-        self.assertEqual(self.call(*prefix, "120001", "--defer", "again")["action"], "rotate")
+        self.assertEqual(self.call(*prefix, "179999")["action"], "continue")
+        self.assertEqual(self.call(*prefix, "180000", "--defer", "finish save")["action"], "defer")
+        self.assertEqual(self.call(*prefix, "180001", "--defer", "again")["action"], "rotate")
         self.call("rotate", "k", "d", "p", "new")
         self.call("rotate", "k", "d", "new", "p", fails=True)
-        self.assertEqual(self.call("context", "k", "new", "120000")["action"], "rotate")
+        self.assertEqual(self.call("context", "k", "new", "180000")["action"], "rotate")
 
     def test_delivery_generation(self):
         old = self.call("watch", "k", "p", PR, HEAD)["id"]
@@ -88,7 +88,7 @@ class PMState(unittest.TestCase):
 
     def test_save_context_and_symlink(self):
         result = self.call("save", "other", "d", "thread:delegated-task:command%3Amcp",
-                           "--active-tokens", "120001", data=DATA)
+                           "--active-tokens", "180001", data=DATA)
         self.assertEqual(result["action"], "rotate")
         db = Path(self.home) / ".claude" / "pm-state" / "state.sqlite3"
         db.rename(db.with_suffix(".original"))
@@ -99,7 +99,7 @@ class PMState(unittest.TestCase):
         reader = Path(self.home) / "pm_context.py"
         tool = Path(self.home) / "pm-state"
         tool.write_bytes(TOOL.read_bytes())
-        for value, action in [(120000, "rotate"), (None, "unknown")]:
+        for value, action in [(180000, "rotate"), (None, "unknown")]:
             revision = self.call("show", "k")["revision"]
             reader.write_text(f"def active_tokens(thread): return {value} if thread == 'p' else 0")
             result = subprocess.check_output(

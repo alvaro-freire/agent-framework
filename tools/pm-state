@@ -12,7 +12,7 @@ import sys
 import uuid
 
 FIELDS = {"objective", "ownership", "decisions", "evidence", "next"}
-LIMIT = 120000
+LIMIT = 180000
 INVALIDATED = "Invalidated by head change. Recheck all evidence and reviews."
 
 
