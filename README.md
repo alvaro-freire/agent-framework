@@ -53,7 +53,7 @@ Reviews and small implementation work off the local machine: [docs/claude-cloud.
 | `hooks/auto-merge-ask.py` | PostToolUse Bash hook that opens a watched MERGE-ASK after a successful `gh pr create` outside `internal_repos` |
 | `hooks/action-log.py` | PostToolUse: logs every outward or write action to `~/.claude/agent-actions.jsonl` |
 | `hooks/limits.py` | tells a session past its context limit (150k directors, 200k others) to refresh its handoff and keep working, and after a compaction to re-read it; reminds a director, when an automated wake starts its turn, to write to the person only for a result, a problem or a decision; marks live Claude runs; writes usage-limit deaths to the inbox under "Limits hit". Never blocks |
-| `hooks/effort-guard.py` | PreToolUse on `Agent` and `delegate_task`: denies the top effort level or `high`/`xhigh`/`max` effort (also the keyword in a brief, and an unset effort on a Claude `delegate_task`) without an `Effort: high because <reason>` line in the brief; logs every grant. Observe-only until its date. Also refuses a review round past the [fix round limit](docs/efficient-workflow.md#fix-rounds) |
+| `hooks/effort-guard.py` | PreToolUse on `Agent` and `delegate_task`: denies the top effort level or `high`/`xhigh`/`max` effort (also the keyword in a brief, and an unset effort on a Claude `delegate_task`) without an `Effort: high because <reason>` line in the brief; logs every grant. Observe-only until its date. Also refuses a review round past the [fix round limit](docs/efficient-workflow.md#fix-rounds), including reviews sent to Claude cloud with `RemoteTrigger` |
 | `hooks/ask-guard.py` | Stop: flags a final message that asks yes/no permission for Do / Do and log work (merge in an internal repo, launch an agent, push, publish a draft, "¿sigo?") or says "tell me when it's merged"; observe first, then block or write to the inbox |
 | `agents/` | pinned subagent definitions: `reviewer` (top, read-only), `implementer` (normal), `scout` (small, read-only) |
 | `bin/merge-ask` | writes the `MERGE-ASK` line for a PR that waits on a person's merge (`merge-ask <pr-url> --after "<next step>"`; thread defaults to `$T3CODE_THREAD_ID`) |
@@ -194,7 +194,7 @@ It only logs until `guards.effort_guard.enforce_from` (default 2026-12-06), then
 {
   "hooks": {
     "PreToolUse": [
-      { "matcher": "Agent|mcp__t3-code__delegate_task",
+      { "matcher": "Agent|mcp__t3-code__delegate_task|RemoteTrigger",
         "hooks": [{ "type": "command", "command": "python3 -I \"$HOME/.claude/hooks/effort-guard.py\"", "timeout": 5 }] }
     ]
   }
@@ -202,7 +202,8 @@ It only logs until `guards.effort_guard.enforce_from` (default 2026-12-06), then
 ```
 
 (Add the entry to the existing `PreToolUse` array; drop the `mcp__t3-code__delegate_task`
-alternative if you don't use T3 Code.)
+alternative if you don't use T3 Code. `RemoteTrigger` counts review rounds sent to
+Claude cloud. Without it those rounds have no limit. The effort rule ignores it.)
 
 ## Customise
 
