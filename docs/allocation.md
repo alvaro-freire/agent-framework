@@ -57,7 +57,7 @@ unchanged. Only `isolation` changes. It covers no other launch setting.
 2. Verify the main clone's remote owner/repo and `git fetch` it. Never switch,
    edit or commit in the main clone. Another session may be using it.
 3. The PM runs `git -C CLONE worktree add ~/dev/worktrees/REPO/TASK`, with
-   `-b BRANCH origin/BASE` for new work or the existing PR branch. Keep it out
+   `--no-track -b BRANCH origin/BASE` for new work or the existing PR branch. Keep it out
    of `~/.t3/worktrees`, which the cleanup hook skips. Never use `--force`. If
    the branch is checked out elsewhere, find its owner first.
 4. Launch the worker with `isolation: "shared"` instead of `worktree` and give
@@ -68,8 +68,12 @@ unchanged. Only `isolation` changes. It covers no other launch setting.
    `CLAUDE.md`. Those and the repo's own hooks do not load by themselves, so
    follow their rules and run the repo's checks by hand. The global guards still
    apply. Use one writer per worktree.
-6. Record the path in the PM checkpoint. After the merge the PM removes it with
-   `git worktree remove`. On rotation the next PM inherits it.
+6. Record the path in the PM checkpoint. It is in use while its worker is live
+   or its PR is open. Never remove it then. If the cleanup hook asks sooner, run
+   `~/.claude/bin/leftover keep ID "in use by THREAD until the PR merges"`. A
+   keep silences the hook for good, so the checkpoint is the removal reminder.
+   After the merge the PM removes it with `git worktree remove`. On rotation the
+   next PM inherits the worktree and this duty.
 
 ### Existing or requested repo director
 

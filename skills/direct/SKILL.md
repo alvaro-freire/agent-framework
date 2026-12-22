@@ -204,7 +204,8 @@ that line as direct work). Put these lines in it:
   (the director's `$T3CODE_THREAD_ID`, which you put in this brief; the PM's own thread is recorded by default),
   then finish; do not wait or poll. The same line goes in every worker brief.
 - Default to `medium` for workers. Respect allocated escalations. Claude workers need no `effort` on `Agent`, `delegate_task` does.
-- Before it reports, the PM removes what it created (worktrees, clones, containers, servers); verify cleanup
+- Before it reports, the PM removes what it created (worktrees, clones, containers, servers), except an own
+  worktree whose worker is live or whose PR is open. It records that path and removes it after the merge. Verify cleanup
   yourself. The same line goes in every worker brief. The PM answers with a verdict and the report path.
 - At 180000 active context tokens checkpoint for fresh PM rotation through
   normal allocation. Defer only for one recorded atomic step, then recheck.

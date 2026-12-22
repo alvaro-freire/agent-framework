@@ -82,6 +82,13 @@ class ProviderPolicy(unittest.TestCase):
                      "Never use `--force`",
                      "never launch an implementer as shared",
                      "Use one writer per worktree",
+                     '`isolation: "shared"` instead of `worktree`',
+                     "worktree add ~/dev/worktrees/REPO/TASK",
+                     "`--no-track -b BRANCH origin/BASE`",
+                     "Verify the main clone's remote owner/repo and `git fetch` it",
+                     "The worker verifies path, remote and base before writing",
+                     "It is in use while its worker is live or its PR is open. Never remove it then",
+                     "leftover keep ID",
                      "After the merge the PM removes it",
                      "A director in the target repo is optional"):
             self.assertIn(rule, routing)
@@ -90,8 +97,11 @@ class ProviderPolicy(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertNotIn("ask once for explicit authorization", prose(path))
                 self.assertNotIn("create manual worktrees as a workaround", prose(path))
-        self.assertIn("the PM makes its own worktree",
-                      prose("skills/direct/SKILL.md").partition("## PM brief")[2])
+        brief = prose("skills/direct/SKILL.md").partition("## PM brief")[2]
+        self.assertIn("the PM makes its own worktree", brief)
+        self.assertIn("except an own worktree whose worker is live or whose PR is open", brief)
+        scoped = prose("docs/allocation.md").split(" ### Scoped risky work ")[1].split(" ## ")[0]
+        self.assertIn("If T3 cannot create it, follow [Own worktree](#own-worktree)", scoped)
 
     def test_directors_relay_setup_to_authorized_host(self):
         for path in ("templates/provider-common.md", "docs/allocation.md",
