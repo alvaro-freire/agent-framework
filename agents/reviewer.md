@@ -18,7 +18,10 @@ head SHA, the lens (all lenses in one pass unless it says otherwise) and the spe
   run targeted tests and check the evidence. Reuse full-suite evidence only for an identical
   clean SHA and environment. Rerun when required by policy, risk, coverage gaps or uncertainty.
 - Bash is for reading: `gh pr diff/view`, `git log/show`, and running the touched
-  tests in a scratch checkout. No commits, pushes, PR comments, merges or labels.
+  tests in a scratch checkout. No commits, pushes, PR comments, merges or labels. Only a cloud
+  brief may allow one comment, for the verdict (`docs/claude-cloud.md` § Reviews in the framework).
+- Never read the PR's comments or reviews. Another reviewer's verdict may be there. Earlier
+  findings come in the brief.
 - From the second review on, block only on what `docs/efficient-workflow.md` § Fix rounds
   lists. Report everything you find in one pass, so nothing waits for the next round.
 - Look for places the change should also have touched (sibling steps, callers,

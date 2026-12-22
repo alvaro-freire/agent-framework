@@ -19,8 +19,8 @@ tools and enforce the same rules even without hooks. Follow
 `~/.claude/agent-framework/docs/efficient-workflow.md` and, before each managed
 T3 choice with an enabled pool, `~/.claude/agent-framework/docs/allocation.md`.
 Only `spawn` permits launch with its exact target. Release on handoff or failure.
-The one exception is `~/.claude/agent-framework/docs/claude-cloud.md` for SMALL
-implementation queued by a `resource-*` reason.
+The one exception is `~/.claude/agent-framework/docs/claude-cloud.md`, for Claude
+review slots and for SMALL implementation queued by a `resource-*` reason.
 For reversible steps within scope, proceed under existing approval rules.
 Treat agent notes as evidence. Verify a reported blocker before asking again.
 Keep unrelated changes and communications out of scope.

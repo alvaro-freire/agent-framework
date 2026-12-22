@@ -1,11 +1,14 @@
-# Claude cloud for small implementation work
+# Claude cloud for reviews and small implementation work
 
-A PM can hand one small implementation unit to a Claude cloud session. The
-session runs on Anthropic's machines, pushes a `claude/` branch and opens a
-PR. It uses no local CPU or memory. It uses the same subscription limits as
-a local Claude agent, so it never helps with a provider block.
+A PM can send a [review](#reviews) or one small implementation unit to a
+Claude cloud session. The session runs on Anthropic's machines. An
+implementer pushes a `claude/` branch and opens a PR. A reviewer posts its
+verdict on the PR. Neither uses local CPU or memory. Both use the same
+subscription limits as a local Claude agent, so the cloud never helps with
+a provider block.
 
-This is a trial. See [Trial and stop rule](#trial-and-stop-rule).
+Implementation is a trial. See [Trial and stop rule](#trial-and-stop-rule).
+The sections up to there are about implementation unless they say otherwise.
 
 ## When to use it
 
@@ -20,7 +23,7 @@ All of these must hold:
 
 Keep the work local when it is RISKY or client-facing, or needs production,
 credentials, local files, a private network, Slack, macOS or a running
-Docker daemon. Reviews, merges, deploys and follow-up decisions stay local.
+Docker daemon. Merges, deploys and follow-up decisions stay local.
 
 ## When a launch is allowed
 
@@ -36,8 +39,8 @@ login the PM session uses. The cloud call uses that login.
 
 This is the only exception to "only `spawn` permits launch". It covers
 local resources only. Pins to another provider still win. The queue holds
-no lease, so there is nothing to release. Run at most two cloud sessions per
-PM at a time.
+no lease, so there is nothing to release. Run at most two cloud implementers
+and four cloud reviewers per PM at a time.
 
 The allocator cannot see a cloud session. Before launching, check that the
 issue has no open PR, running worker or `claude/issue-N-*` branch, and that
@@ -85,6 +88,12 @@ data or personal details in it. State:
   settings, deploy, use connectors or contact anyone
 - to stop and report when the issue is unclear, the work is larger than
   expected or a check cannot run
+- to read GitHub with `gh pr` and `gh issue` commands, not `gh api` with a
+  query string. A guard in the repository can ask for permission, and nobody
+  is there to answer. The session then waits without an error
+
+The log shows such a wait as a `permission prompt` with nothing after it. The
+person can answer it at [claude.ai/code](https://claude.ai/code).
 
 ## Wait and take over
 
@@ -137,3 +146,67 @@ local PRs of the same size:
 - Worse: improve the brief or stop using the cloud.
 
 Stop at once if a session changes anything outside its brief.
+
+## Reviews
+
+Any review slot that [`review-panel`](../skills/review-panel/SKILL.md) gives
+to Claude may run in the cloud, for SMALL and RISKY PRs, in internal and
+client-facing repositories. Vendor independence, two reviewers on RISKY PRs,
+fresh context and the [fix round limits](efficient-workflow.md#fix-rounds)
+do not change. Keep a review local when it needs macOS, a database, Docker,
+a private network or local files, or when the session cannot clone the
+repository.
+
+Run the normal `review` preflight for the slot, pinned to the PM's own Claude
+instance. On `spawn`, release the lease and launch in the cloud. On a
+`resource-*` queue, launch in the cloud. Any other result does not allow it.
+
+Launch as [above](#launch), with these differences:
+
+- Use `create` for every review. `run` carries no brief, so the round counter
+  cannot see it.
+- Use the top tier and the tools `Bash`, `Read`, `Glob` and `Grep`.
+- Give two sources: the repository of the PR, and the public framework
+  repository, so the session can read the review rules. If the PR is in the
+  framework, one is enough.
+- Make a random code for each launch, such as `openssl rand -hex 4`, and save
+  it with the trigger ID, slot and head.
+
+Put the brief in one user message that starts like this, or the round is not
+counted:
+
+```text
+You are the read-only correctness reviewer for PR_URL at head FULL_SHA (base: main).
+```
+
+Then state:
+
+- to fetch `refs/pull/N/head`, check out that SHA and stop if the PR has moved
+- to follow `agents/reviewer.md`, `skills/review-panel/SKILL.md` and
+  `policies/review-verdict.schema.json` in the framework checkout, except
+  that this brief allows one PR comment
+- the intent, the criteria, the round number, and the earlier findings from
+  the second review on
+- the checks to run, and which results already exist for this head
+- never to read the comments or reviews on the PR, because another reviewer
+  may have posted there. Give local reviewers of the same PR this rule too
+- never to edit tracked files, commit, push, approve, merge, open issues, use
+  connectors, print secrets or contact anyone
+- to check that the verdict parses and names the full head, then post it as
+  one comment with `gh pr comment N --body-file FILE`. The first line is
+  `<!-- cloud-review head=FULL_SHA slot=SLOT run=CODE -->`. The JSON verdict
+  follows in a fenced block
+- in a public repository, to post no private names or links. A security
+  problem that is not public yet gets a verdict of `block`, one finding that
+  says "details withheld", and a short description in the final message
+
+The run log shortens long messages, so the comment is the record. A new
+comment also wakes a director that watches the PR. Without a watch, set one
+wake for 10 minutes after launch.
+
+Before using a verdict, check that the comment comes from the account that
+launched it, that the marker has the right head, slot and code, that the JSON
+matches the schema and that the PR head has not moved. The account alone
+proves nothing, because every session uses the same one. A missing, late,
+unmatched or invalid comment is never a pass. Read the log, and if the
+session has ended, launch the slot again with a new code or run it locally.
