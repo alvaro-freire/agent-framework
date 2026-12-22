@@ -21,6 +21,7 @@ and [opt in to Codex](docs/provider-portability.md) on the same machine.
 Details and credits: [docs/principles.md](docs/principles.md). How a day runs:
 [docs/daily-workflow.md](docs/daily-workflow.md). Extra Claude seats and a shared MCP gateway:
 [docs/mcp-gateway-and-seats.md](docs/mcp-gateway-and-seats.md).
+Small implementation work off the local machine: [docs/claude-cloud.md](docs/claude-cloud.md).
 
 ## What's inside
 

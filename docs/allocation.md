@@ -197,6 +197,10 @@ hand off with the pending condition. Never run `waitalloc`, polling or sleep
 loops, launch a waiter or bypass the allocator. A queue creates no scheduler.
 This supersedes older local instructions allowing direct launch after a wait.
 
+When only local resources block a SMALL implementation, a Claude Code PM may
+use [Claude cloud](claude-cloud.md#when-a-launch-is-allowed) instead of
+waiting. No other queue reason allows it.
+
 ### Model-specific saturation
 
 When provider evidence identifies saturation of one model, omit that model
