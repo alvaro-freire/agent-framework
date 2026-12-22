@@ -50,7 +50,8 @@ class ProviderPolicy(unittest.TestCase):
                 for rule in ("Before PM launch or rotation for isolated edits",
                              "Repository routing", "docs/allocation.md",
                              "T3 workspace root, Git root, remote and parent checkout",
-                             "Route mismatches through an authorized repo director",
+                             "the PM makes its own worktree as described there",
+                             "Never ask the user to create a repo director for that",
                              "acknowledgement before cutover"):
                     self.assertIn(rule, policy)
 
@@ -59,16 +60,48 @@ class ProviderPolicy(unittest.TestCase):
         self.assertIn("Repeat Repository routing before isolated worker allocation",
                       direct.partition("## PM brief")[2])
 
-        routing = prose("docs/allocation.md").split("## Repository routing")[1].split("## ")[0]
+        routing = prose("docs/allocation.md").split(" ## Repository routing ")[1].split(" ## ")[0]
         for rule in ("t3_project_list", "git rev-parse --show-toplevel",
                      "rejects a different `target.projectId`", "t3_thread_search",
                      "t3_thread_list", "t3_thread_read", "t3_thread_send",
-                     "ask once for explicit authorization", "original director IDs",
+                     "original director IDs",
                      "Never ask the user to paste a brief or create PMs",
                      "keep the current owner and watches", "one watch owner per queue",
                      "Run fresh preflight", "quiesce the old consumer", "preserve the exact target",
                      "Before editing, workers verify"):
             self.assertIn(rule, routing)
+
+    def test_own_worktree_is_the_default_and_keeps_its_limits(self):
+        routing = prose("docs/allocation.md").split(" ## Repository routing ")[1].split(" ## ")[0]
+        for rule in ("the PM makes its own worktree. This is the default",
+                     "no question to the user",
+                     "explicit exception to T3's advice against checkouts made in the shell",
+                     "Only `isolation` changes",
+                     "live director or PM that already owns this work",
+                     "Never switch, edit or commit in the main clone",
+                     "Never use `--force`",
+                     "never launch an implementer as shared",
+                     "Use one writer per worktree",
+                     '`isolation: "shared"` instead of `worktree`',
+                     "worktree add ~/dev/worktrees/REPO/TASK",
+                     "`--no-track -b BRANCH origin/BASE`",
+                     "Verify the main clone's remote owner/repo and `git fetch` it",
+                     "The worker verifies path, remote and base before writing",
+                     "It is in use while its worker is live or its PR is open. Never remove it then",
+                     "leftover keep ID",
+                     "After the merge the PM removes it",
+                     "A director in the target repo is optional"):
+            self.assertIn(rule, routing)
+        for path in ("templates/provider-common.md", "docs/allocation.md",
+                     "skills/direct/SKILL.md", "skills/resume-project/SKILL.md"):
+            with self.subTest(path=path):
+                self.assertNotIn("ask once for explicit authorization", prose(path))
+                self.assertNotIn("create manual worktrees as a workaround", prose(path))
+        brief = prose("skills/direct/SKILL.md").partition("## PM brief")[2]
+        self.assertIn("the PM makes its own worktree", brief)
+        self.assertIn("except an own worktree whose worker is live or whose PR is open", brief)
+        scoped = prose("docs/allocation.md").split(" ### Scoped risky work ")[1].split(" ## ")[0]
+        self.assertIn("If T3 cannot create it, follow [Own worktree](#own-worktree)", scoped)
 
     def test_directors_relay_setup_to_authorized_host(self):
         for path in ("templates/provider-common.md", "docs/allocation.md",

@@ -38,23 +38,57 @@ base commit. Use permitted read-only evidence or request it from the owning
 session. A matching name, a nested repo under a non-Git projects folder or
 a shell `cd` cannot establish that T3 will isolate the right checkout.
 Local `delegate_task` rejects a different `target.projectId`. Never add it,
-create manual worktrees as a workaround, weaken isolation or bypass guards.
-On unknown or wrong roots, remotes or bases, stop that launch and report
-the mismatch through the PM to the director.
+weaken isolation or bypass guards. On an unknown or wrong remote or base,
+stop that launch and report the mismatch through the PM to the director.
 
-If verified, proceed with normal nested allocation. When the current
-project cannot host the edits, the director routes the work as follows.
+If verified, proceed with normal nested allocation. When the current project
+cannot host the edits (for example its root is not a Git repo), the PM makes
+its own worktree. This is the default. It needs no repo director and no
+question to the user.
+
+### Own worktree
+
+The user authorizes this as an explicit exception to T3's advice against
+checkouts made in the shell or named in `task`, and to copying `launch`
+unchanged. Only `isolation` changes. It covers no other launch setting.
+
+1. Check for a live director or PM that already owns this work in the target
+   repo (`t3_thread_search`, `t3_thread_list`). If one does, hand off as below.
+2. Verify the main clone's remote owner/repo and `git fetch` it. Never switch,
+   edit or commit in the main clone. Another session may be using it.
+3. The PM runs `git -C CLONE worktree add ~/dev/worktrees/REPO/TASK`, with
+   `--no-track -b BRANCH origin/BASE` for new work or the existing PR branch. Keep it out
+   of `~/.t3/worktrees`, which the cleanup hook skips. Never use `--force`. If
+   the branch is checked out elsewhere, find its owner first.
+4. Launch the worker with `isolation: "shared"` instead of `worktree` and give
+   the absolute path, remote, branch and base commit in `task`. Without a
+   prepared and verified path, never launch an implementer as shared.
+5. The worker verifies path, remote and base before writing, works only inside
+   that path (`git -C PATH`) and reads the repo's own `AGENTS.md` or
+   `CLAUDE.md`. Those and the repo's own hooks do not load by themselves, so
+   follow their rules and run the repo's checks by hand. The global guards still
+   apply. Use one writer per worktree.
+6. Record the path in the PM checkpoint. It is in use while its worker is live
+   or its PR is open. Never remove it then. If the cleanup hook asks sooner, run
+   `~/.claude/bin/leftover keep ID "in use by THREAD until the PR merges"`. A
+   keep silences the hook for good, so the checkpoint is the removal reminder.
+   After the merge the PM removes it with `git worktree remove`. On rotation the
+   next PM inherits the worktree and this duty.
+
+### Existing or requested repo director
+
+A director in the target repo is optional, for a long workstream the user wants
+to follow separately. Never ask the user to create one because a project cannot
+host edits. Route to one only if it already owns the work or the user asked for it.
 
 1. Find the exact repo project. Use `t3_thread_search`, `t3_thread_list` and
    `t3_thread_read` to verify top-level director authority and reconcile
    active PMs, branches, PR heads and watches across both projects. Reuse
    existing ownership. Resolve ambiguous owners before assigning work.
-2. If no authorized director exists and creation was not requested,
-   ask once for explicit authorization
-   for a reusable top-level project director in that repo. Record the request
-   and wake condition, continue independent work and recheck before creation.
-   Only an authorized non-director host session may set up the project and
-   launch a reusable top-level director after an explicit user request.
+2. If no authorized director exists and creation was not requested, use your
+   own worktree as above. Only an authorized non-director host session may set
+   up the project and launch a reusable top-level director after an explicit
+   user request.
    Directors ask that host to perform setup and never launch a director themselves.
    For example, the original general T3 coordinating session can handle
    setup automatically if authorized. It rechecks for an existing director
@@ -240,7 +274,7 @@ work stays manual. Use a verified catalog and a new context for scoped work.
 For a catalog-backed spawn, copy `launch` directly into the T3 delegate arguments
 and add the brief as `task`. It includes the exact `target`, native `role` and
 `isolation`. Never add a local `projectId`. Even small implementations use a
-worktree. Apply `constraints` in the host and brief. Release and stop if a
+worktree. If T3 cannot create it, follow [Own worktree](#own-worktree). Apply `constraints` in the host and brief. Release and stop if a
 required boundary cannot be maintained. T3 roles alone do not enforce it.
 A spawn admits a task and grants no operation permissions. Check each action
 under [host policy](model-routing.md#action-eligibility). Keep production

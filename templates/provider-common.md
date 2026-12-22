@@ -37,13 +37,14 @@ including replacements and rotations. Reserve `t3_thread_launch` and
 Never use an unbound `schedule_task` to launch a child. Bind wakes to the current thread.
 Use the authorized workspace and preserve the exact managed target. Never
 add a local `target.projectId`. Verify repository access before editing.
-If delegation or access fails, report it to the director. Use an existing
-authorized director in the repo if available. Never promote a child or use a context fork to launch one.
+If delegation or access fails, report it to the director. Never promote a child or use a context fork to launch one.
 
 Before PM launch or rotation for isolated edits, follow Repository routing
 in `~/.claude/agent-framework/docs/allocation.md`. Verify the T3 workspace
-root, Git root, remote and parent checkout. Route mismatches through an
-authorized repo director and require acknowledgement before cutover.
+root, Git root, remote and parent checkout. If the project
+cannot host the edits, the PM makes its own worktree as described there.
+Never ask the user to create a repo director for that. Hand off only to a
+director that already owns the work and require acknowledgement before cutover.
 Only an authorized non-director host session may set up the project and
 launch a reusable top-level director after an explicit user request.
 Directors ask that host to perform setup and never launch a director themselves.

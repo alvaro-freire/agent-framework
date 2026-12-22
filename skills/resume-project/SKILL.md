@@ -20,12 +20,14 @@ Resume and rotate PMs as nested children through `delegate_task` under
 normal allocation. Never promote a PM or worker via `t3_thread_launch` or
 `create_threads`. Preserve the assigned target and require repository
 access checks before edits. If access is missing, return to the director
-for routing through an existing authorized repo director or a blocked handoff.
+with a blocked handoff.
 
 Before PM launch or rotation for isolated edits, follow Repository routing
 in `~/.claude/agent-framework/docs/allocation.md`. Verify the T3 workspace
-root, Git root, remote and parent checkout. Route mismatches through an
-authorized repo director and require acknowledgement before cutover.
+root, Git root, remote and parent checkout. If the project
+cannot host the edits, the PM makes its own worktree as described there.
+Never ask the user to create a repo director for that. Hand off only to a
+director that already owns the work and require acknowledgement before cutover.
 Only an authorized non-director host session may set up the project and
 launch a reusable top-level director after an explicit user request.
 Directors ask that host to perform setup and never launch a director themselves.
