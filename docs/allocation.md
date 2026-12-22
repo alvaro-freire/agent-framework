@@ -326,7 +326,8 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
 
 ### Launch and release for all roles
 
-3. Only `spawn` authorizes proceeding to the host's normal launch checks.
+3. Only `spawn` authorizes proceeding to the host's normal launch checks,
+   except as [Claude cloud](claude-cloud.md#when-a-launch-is-allowed) allows.
    With `--catalog` supply JSON
    `{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`
    using only choices verified for the requested effort, omitting unavailable tiers.
