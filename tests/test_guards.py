@@ -1613,6 +1613,8 @@ class R2Secrets(R2Base):
             "kubectl auth whoami -o jsonpath='{@}'", "kubectl auth whoami -o jsonpath='{\"a\" .status}'",
             "kubectl auth whoami -o jsonpath='{range .status.userInfo.groups[*]}{@}{end}{@}'",
             "kubectl auth whoami -o name -o yaml", "kubectl auth whoami -o name --template='{{.status}}'",
+            "kubectl auth whoami -n -o name -o yaml", "kubectl auth whoami -o name -v=+8",
+            "kubectl auth whoami -o name -v=8 2>&1 >/dev/null",
             "kubectl auth whoami -n --help", "kubectl auth whoami -- --help",
             "kubectl auth whoami -n -o jsonpath='{.status.userInfo.username}'",
             "kubectl auth whoami -v=8 > /dev/null", "kubectl auth whoami -v=8 2>/dev/null",
@@ -1646,6 +1648,12 @@ class R2Secrets(R2Base):
             # kubectl takes the last -v, and stdout still counts when stderr is contained
             "kubectl get secret db -v 1 -v 8 -o name", "kubectl get secret db -o name --vmodule=round_trippers=9",
             "kubectl get secret db -o yaml -v 9 2>/dev/null",
+            # one reader for the flags: groups, values that look like flags, number forms
+            "kubectl get secrets -Ao yaml", "kubectl get secrets -Aoyaml", "kubectl get -wo json secrets",
+            "kubectl get secrets -Av8 -o name", "kubectl get -L app secret db -o yaml",
+            "kubectl get secret db -n -o name -o yaml", "kubectl get secret db -o name -v=+8",
+            "kubectl get secret db -o name -v=8 2>&1 >/dev/null",
+            "kubectl get secrets -o jsonpath='{.items[?(@.metadata.labels.version==2)].metadata.name}'",
             # kubectl takes the last -o, and --template works without -o
             "kubectl get secret db -o name -o yaml", "kubectl get secret db --template='{{.data}}'",
             # a jsonpath that fails prints the whole object
@@ -1693,6 +1701,15 @@ class R2Secrets(R2Base):
             "kubectl get secrets -o jsonpath='{.items[0].metadata.name}'",
             "kubectl get secrets -o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}'",
             "kubectl get secret db -o jsonpath=\"{.metadata.labels['app']}\"",
+            "kubectl get secrets --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}'",
+            "kubectl get secrets -o jsonpath='{.items[-1].metadata.name}'",
+            "kubectl get secrets -o jsonpath='{$.items[0:].metadata.name}'",
+            "kubectl get secrets -o jsonpath='{.items[?(@.type==\"Opaque\")].metadata.name}'",
+            "kubectl get secrets -o jsonpath='{.items[?(@.metadata.labels.app)].metadata.name}'",
+            "kubectl get secrets -o jsonpath='{.items[?(@.metadata.labels.app\\.kubernetes\\.io/name==\"x\")].metadata.name}'",
+            "kubectl get secret db -o jsonpath='{.metadata.name}' --allow-missing-template-keys=true",
+            "kubectl get secrets -Ao name", "kubectl get secrets -An app", "kubectl get secrets -A -L app -o wide",
+            "kubectl get secret db -o name -v=8 >/dev/null 2>&1",
             "kubectl auth whoami -o name", "kubectl auth whoami --help", "kubectl auth whoami > /dev/null",
             "kubectl auth whoami -o json | jq 'keys'", "kubectl auth whoami | wc -c",
             "kubectl auth can-i get pods -n app", "kubectl auth can-i --list",

@@ -124,6 +124,7 @@ Fail-safe: if parsing crashes, coarse regexes still catch self-protection
 and secret patterns. Everything else is allowed, so a bug never blocks all work.
 """
 
+import copy
 import datetime
 import fnmatch
 import glob
@@ -247,6 +248,7 @@ KUBECTL_VALUE_OPTS = {
     "--client-certificate", "--client-key", "--tls-server-name", "--profile",
     "--profile-output", "--log-file", "--vmodule", "--password", "--username",
     "-p", "--pod-running-timeout", "--template", "--sort-by", "--chunk-size", "--raw",
+    "-L", "--label-columns", "--subresource",
 }
 GCLOUD_VALUE_OPTS = {
     "--project", "--account", "--configuration", "--impersonate-service-account",
@@ -343,13 +345,19 @@ JQ_SAFE = re.compile(
 )
 # Metadata fields that never hold the data. Not annotations: kubectl apply's
 # last-applied-configuration annotation is the whole Secret, data included.
-# When a jsonpath fails (an index past the end, an index on a map), kubectl
-# prints the whole object in the error. So `[0]` is the only number allowed on
-# a list (an empty list has nothing to print) and none is allowed elsewhere.
-LIST_INDEX = r"\[(?:\*|0|\?\([^\]]*\))\]"
+# When a jsonpath fails (an index past the end, an index on a map, a filter that
+# compares two types), kubectl prints the whole object in the error. So a list
+# takes only an index that fails on nothing but an empty list, which has nothing
+# to print, or a filter that compares a text field with a quoted text.
+JSON_KEY = r"(?:\.(?:\\.|[\w/-])+|\['[^'\]]*'\]|\[\"[^\"\]]*\"\])"
+LIST_FILTER = (
+    r"\?\(\s*@(?:" + JSON_KEY + r"+|\.(?:type|kind|metadata\.(?:name|namespace|uid|creationTimestamp"
+    r"|(?:labels|annotations)" + JSON_KEY + r"))\s*[=!]=\s*(?:'[^']*'|\"[^\"]*\"))\s*\)"
+)
+LIST_INDEX = r"\[(?:\*|0?:?|-1:?|" + LIST_FILTER + r")\]"
 META_PATH = re.compile(
-    r"^(\.items(" + LIST_INDEX + r")?)?(\.metadata\." + META_FIELDS
-    + r"(\.[\w\\/.-]+|\['[^'\]]*'\]|\[\"[^\"\]]*\"\])*|\.(kind|type|apiVersion))$"
+    r"^\$?(\.items(" + LIST_INDEX + r")?)?(\.metadata\." + META_FIELDS + JSON_KEY
+    + r"*|\.(kind|type|apiVersion))$"
 )
 JSONPATH_TEXT = re.compile(r"\"[^\"]*\"|'[^']*'")  # a literal and nothing after it
 # Fields of `kubectl auth whoami` that identify the caller and hold no credential.
@@ -1560,8 +1568,45 @@ def written_files(c, cwd):
     return out
 
 
+def kubectl_parse(args):
+    """([(flag, value or None)], [positional]) the way kubectl reads them: `-Ao
+    yaml` is `-A -o yaml`, the value of a flag is never a flag, and nothing
+    after `--` is one."""
+    flags, pos, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            pos.extend(args[i:])
+            break
+        if a.startswith("--"):
+            name, eq, value = a.partition("=")
+            if not eq:
+                value = None
+        elif a.startswith("-") and len(a) > 1:
+            j = 1  # in a group only the last short flag may take a value
+            while "-" + a[j] not in KUBECTL_VALUE_OPTS and a[j + 1 : j + 2] not in ("", "="):
+                flags.append(("-" + a[j], None))
+                j += 1
+            name, value = "-" + a[j], a[j + 1 :] or None
+            if value and value.startswith("="):
+                value = value[1:]
+        else:
+            pos.append(a)
+            continue
+        if value is None and name in KUBECTL_VALUE_OPTS:
+            value = args[i] if i < len(args) else ""
+            i += 1
+        flags.append((name, value))
+    return flags, pos
+
+
+def kubectl_values(args, *names):
+    return [v for f, v in kubectl_parse(args)[0] if f in names]
+
+
 def kubectl_verb(args):
-    pos = shellparse.positional(args, KUBECTL_VALUE_OPTS)
+    pos = kubectl_parse(args)[1]
     for i, p in enumerate(pos):
         if p in KUBECTL_VERBS:
             return p, pos[i + 1 :]
@@ -1585,7 +1630,7 @@ def metadata_only(fmt):
                 continue
             if s.startswith("range "):
                 s = s[6:].strip()
-                if re.fullmatch(r"\.items(" + LIST_INDEX + r")?", s):
+                if re.fullmatch(r"\$?\.items(" + LIST_INDEX + r")?", s):
                     continue
             if not META_PATH.match(s):
                 return False
@@ -1593,44 +1638,30 @@ def metadata_only(fmt):
     return False
 
 
-def kubectl_flags(args):
-    """The flags kubectl sees: not the value of another flag, nor after `--`."""
-    out, skip = [], False
-    for a in args:
-        if skip:
-            skip = False
-        elif a == "--":
-            break
-        elif a.startswith("-") and len(a) > 1:
-            out.append(a)
-            skip = a in KUBECTL_VALUE_OPTS
-    return out
-
-
-def output_flags(args):
-    return [a for a in kubectl_flags(args) if re.match(r"-o|--output(=|$)", a)]
-
-
-def has_template(args):
-    """`--template` prints with a go-template even without `-o`."""
-    return any(a.split("=", 1)[0] == "--template" for a in kubectl_flags(args))
+def output_format(args):
+    """The value of `-o`, "" without one, or None when more than one flag
+    chooses the format. `--template` prints even without `-o`."""
+    outs = kubectl_values(args, "-o", "--output")
+    if len(outs) > 1 or kubectl_values(args, "--template"):
+        return None
+    return outs[0] if outs else ""
 
 
 def missing_key_fails(args):
-    """With this flag a missing key is an error, and the error prints the object."""
-    return any(a.startswith("--allow-missing-template-keys") for a in args)
+    """With this flag off a missing key is an error, and the error prints the object."""
+    return any((v or "true").lower() not in ("true", "t", "1")
+               for v in kubectl_values(args, "--allow-missing-template-keys"))
 
 
 def whoami_safe(args):
     """True when stdout of `kubectl auth whoami` holds only the user name, UID or
     groups, or its help. The default table, json and yaml also print the `extra`
     fields, which hold identity assertions on GKE."""
-    flags = kubectl_flags(args)
-    if "-h" in flags or "--help" in flags or shellparse.positional(args, KUBECTL_VALUE_OPTS)[:1] == ["help"]:
+    if kubectl_values(args, "-h", "--help") or kubectl_parse(args)[1][:1] == ["help"]:
         return True
-    if len(output_flags(args)) != 1 or has_template(args) or missing_key_fails(args):
+    if missing_key_fails(args):
         return False
-    kind, _, expr = (shellparse.opt(args, "-o", "--output") or "").lstrip("=").partition("=")
+    kind, _, expr = (output_format(args) or "").partition("=")
     if kind.lower() == "name":
         return True
     if kind.lower() not in ("jsonpath", "jsonpath-as-json"):
@@ -3032,16 +3063,13 @@ def exec_read_only(c, shell_vars=None):
 def kubectl_verbosity(args):
     """The highest `-v` on the line: kubectl takes the last one. `--vmodule`
     raises the level of single files, so it counts as the highest."""
-    if any(a.split("=", 1)[0] == "--vmodule" for a in args):
+    if kubectl_values(args, "--vmodule"):
         return 9
     level = 0
-    for i, a in enumerate(args):
-        if a == "--":
-            break
-        m = re.fullmatch(r"(?:-v|--v)(?:=?(\d+))?", a)
+    for v in kubectl_values(args, "-v", "--v"):
+        m = re.fullmatch(r"\+?(?:0[xX]([0-9a-fA-F]+)|([0-9]+))", v)
         if m:
-            v = m.group(1) or (args[i + 1] if i + 1 < len(args) else "")
-            level = max(level, int(v) if v.isdecimal() else 0)
+            level = max(level, int(m.group(1), 16) if m.group(1) else int(m.group(2)))
     return level
 
 
@@ -3204,13 +3232,15 @@ def secret_source(c, cwd):
         if verb == "get" and "/secrets" in raw.lower():
             printed = "kubectl get --raw on secrets"
         elif verb == "get" and rest and is_secret_resource(rest[0]):
-            fmt = (shellparse.opt(args, "-o", "--output") or "").lstrip("=")
-            if (not metadata_only(fmt) or len(output_flags(args)) > 1 or has_template(args)
-                    or (fmt.startswith("jsonpath") and missing_key_fails(args))):
+            fmt = output_format(args)
+            if fmt is None:
+                printed = "kubectl get secret with --template or more than one -o"
+            elif not metadata_only(fmt) or (fmt.startswith("jsonpath") and missing_key_fails(args)):
                 printed = "kubectl get secret -o " + (fmt.split("=")[0] or "metadata")
         elif whoami and not whoami_safe(args):
             printed = ("kubectl auth whoami (prints identity assertions; use "
-                       "`kubectl auth whoami -o jsonpath='{.status.userInfo.username}'`)")
+                       "`kubectl auth whoami -o jsonpath='{.status.userInfo.username}'` "
+                       "or `{.status.userInfo.groups[*]}`)")
         if (on_secret or whoami) and kubectl_verbosity(args) >= 6 and not (
                 printed and stderr_contained(c) and not contained(c)):
             return "stderr:kubectl -v 6 or more on %s logs the response" % ("auth whoami" if whoami else "secrets")
@@ -4145,14 +4175,17 @@ def anchor_ok(anchor, today=None):
 
 def stderr_contained(c):
     """True when stderr of `c` goes to a file or /dev/null (not the terminal)."""
-    dest = None
-    for op, fd, target in c.redirects:
+    dest, at = None, 0
+    for i, (op, fd, target) in enumerate(c.redirects):
         if op in ("&>", "&>>") or (op in (">", ">>", ">|") and fd == "2"):
             dest = target
         elif op == ">&" and fd == "2":
-            dest = "&1" if target == "1" else target
+            dest, at = ("&1" if target == "1" else target), i
     if dest == "&1":
-        return contained(c)
+        # `2>&1 >/dev/null`: stderr keeps the stdout from before the later redirect
+        before = copy.copy(c)
+        before.redirects = c.redirects[:at]
+        return contained(before)
     return bool(dest) and not TTY.match(dest)
 
 
