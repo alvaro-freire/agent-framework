@@ -37,7 +37,9 @@ scope; the floor for those is server-side (a ruleset with no admin bypass).
                 more on secrets, kubectl exec … env|printenv|set|/environ,
                 gcloud secrets versions access, token printers (gh auth token,
                 gh auth status -t, gcloud auth print-*-token, security
-                find-*-password -w|-g, kubectl config view --raw), git show /
+                find-*-password -w|-g, kubectl config view --raw,
+                kubectl auth whoami unless it prints only the user
+                name, UID or groups), git show /
                 cat-file of a secret path, and reading .env*, .envrc, *.env, *.key,
                 private-key *.pem, *credentials*.json, *key.json,
                 *service-account*.json, ~/.aws/credentials, ~/.git-credentials,
@@ -344,6 +346,8 @@ JQ_SAFE = re.compile(
 META_PATH = re.compile(
     r"^(\.items(\[[^\]]*\])?)?(\.metadata\." + META_FIELDS + r"(\.[\w\\/.-]+|\[[^\]]*\])*|\.(kind|type|apiVersion))$"
 )
+# Fields of `kubectl auth whoami` that identify the caller and hold no credential.
+WHOAMI_PATH = re.compile(r"\.status\.userInfo\.(username|uid|groups(\[[\d*:]*\])?)")
 
 SECRET_HINT = (
     "Locate it without printing it: name, keys, length or hash "
@@ -1581,6 +1585,24 @@ def metadata_only(fmt):
                 return False
         return True
     return False
+
+
+def whoami_safe(args):
+    """True when `kubectl auth whoami` prints only the user name, UID or groups,
+    or its help. The default table, json and yaml also print the `extra` fields,
+    which hold identity assertions on GKE."""
+    if any(a in ("-h", "--help") for a in args):
+        return True
+    outputs = [a for a in args if re.match(r"-o|--output(=|$)", a)]
+    if len(outputs) != 1 or kubectl_verbosity(args) >= 6:
+        return False
+    kind, _, expr = (shellparse.opt(args, "-o", "--output") or "").lstrip("=").partition("=")
+    if kind.lower() == "name":
+        return True
+    if kind.lower() not in ("jsonpath", "jsonpath-as-json"):
+        return False
+    inner = [s.strip() for s in re.findall(r"\{([^{}]*)\}", expr)]
+    return bool(inner) and all(s[:1] in ("'", '"') or WHOAMI_PATH.fullmatch(s) for s in inner)
 
 
 def is_secret_resource(word):
@@ -3112,6 +3134,9 @@ def token_printer(c):
         if verb == "config" and rest[:1] == ["view"] and any(
                 a == "--raw" or (a.startswith("--raw=") and a[6:].lower() != "false") for a in args):
             return "kubectl config view --raw"
+        if verb == "auth" and rest[:1] == ["whoami"] and not whoami_safe(args):
+            return ("kubectl auth whoami (prints identity assertions; use "
+                    "`kubectl auth whoami -o jsonpath='{.status.userInfo.username}'`)")
     return None
 
 
