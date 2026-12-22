@@ -226,11 +226,11 @@ def check_rounds(data):
     if data.get("tool_name") not in TOOLS or not isinstance(tool_input, dict):
         return None
     import review_rounds
-    reason, extra = review_rounds.check(tool_input, brief_text(tool_input),
-                                        os.path.join(CLAUDE, "state", "review-rounds"))
-    if reason or extra:
-        log(data, "review-round-deny" if reason else "review-round-extra", reason=(extra or "")[:300])
-    return reason
+    message, facts = review_rounds.check(tool_input, brief_text(tool_input),
+                                         os.path.join(CLAUDE, "state", "review-rounds"))
+    if facts:
+        log(data, "review-round-deny" if message else "review-round-extra", **facts)
+    return message
 
 
 def main():

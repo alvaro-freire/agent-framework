@@ -157,11 +157,11 @@ with `evidence` and `proof_level`, and `not_checked`.
   block. File it as a follow-up issue and add one line to the merged list per
   demotion, with the base-branch evidence (file:line or command + output there).
   Check this for every `block`/`fix` finding, most of all Astra's (it over-rates
-  severity). Nits are dropped and listed as "noted" in the merged list; only
-  pre-existing real defects become follow-up issues. Exception: a finding that is
+  severity). Nits are dropped and listed as "noted" in the merged list, except the ones
+  marked `Follow-up:`. Those and pre-existing real defects become follow-up issues. Exception: a finding that is
   what the PR's issue asks to fix stays an unmet criterion.
 - You are the lead: merge duplicates (findings two reviewers raised independently go
-  first), drop nits, and bucket the rest as act on / consider / noted / dismissed,
+  first), drop nits not marked `Follow-up:`, and bucket the rest as act on / consider / noted / dismissed,
   one-line reason each.
 - Consolidate related findings by root cause into one fix brief with affected
   callers, sibling cases, acceptance criteria and regression tests.
@@ -181,7 +181,7 @@ with `evidence` and `proof_level`, and `not_checked`.
   [fix round policy](../../docs/efficient-workflow.md#fix-rounds). Other real defects come back as
   `nit` with `Follow-up:` and go to one follow-up issue. A pass on the final head is still required.
 - Follow the [fix round policy](../../docs/efficient-workflow.md#fix-rounds). After two rounds the PM
-  splits or restarts the PR.
+  splits or restarts the PR. The guard and hook exception below ends in the inbox instead.
   Normally stop after two rounds. Only agent-framework guard or hook changes
   qualify for up to four extra narrow rounds, each with a fresh implementer
   and both fresh reviewers. Never weaken a guard versus main. Stop and escalate

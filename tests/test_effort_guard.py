@@ -6,9 +6,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "hooks", "lib"))
+import review_rounds  # noqa: E402
 HOOK = os.path.join(HERE, "..", "hooks", "effort-guard.py")
 T3 = "mcp__t3-code__delegate_task"
 TOP = "ultra" + "think"  # the literal keyword raises effort when it appears in a prompt
@@ -257,21 +260,63 @@ class ReviewRounds(Base):
             self.assertIsNone(self.review(n))
         out = self.review(4)
         self.assertTrue(self.denied(out))
-        self.assertIn("Split it", out["hookSpecificOutput"]["permissionDecisionReason"])
+        message = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("Split it", message)
+        self.assertIn("already a restart, send the blockers to the inbox", message)
         self.assertTrue(self.denied(self.review(4)), "a refused head is not recorded")
         self.assertTrue(self.denied(self.review(4, extra="Extra round: ok")))
         self.assertIsNone(self.review(3))
-        self.assertIsNone(self.review(4, extra="Extra round: only merges the new base"))
+        self.assertIsNone(self.review(4, extra="Extra round: base update"))
         self.assertIsNone(self.review(4), "the second reviewer of an allowed head")
-        self.assertEqual([r["event"] for r in self.logged() if r["event"].startswith("review-round")],
-                         ["review-round-deny"] * 3 + ["review-round-extra"])
+        rows = [r for r in self.logged() if r["event"].startswith("review-round")]
+        self.assertEqual([r["event"] for r in rows], ["review-round-deny"] * 3 + ["review-round-extra"])
+        self.assertEqual([rows[-1][k] for k in ("pr", "head", "round", "reason")],
+                         ["o/r#7", f"{4:040x}", 4, "base update"])
+        self.assertTrue(self.denied(self.review(5, extra="- text")))
+        self.assertIsNone(self.review(5, extra="- **Extra round:** person approved one more"))
         self.assertIsNone(self.review(5, pr="https://github.com/o/r/pull/8"))
 
-    def test_framework_gets_four_more(self):
-        pr = "https://github.com/alvaro-freire/agent-framework/pull/7"
+    def test_marked_base_updates_use_no_round(self):
+        self.assertIsNone(self.review(1))
+        for n in (2, 3):
+            self.assertIsNone(self.review(n, extra="Extra round: base update"))
+        for n in (4, 5):
+            self.assertIsNone(self.review(n), "a real fix round is still free")
+        self.assertTrue(self.denied(self.review(6)))
+
+    def test_framework_gets_four_more_then_the_inbox(self):
+        pr = "https://github.com/Alvaro-Freire/agent-framework/pull/7"
         for n in range(1, 8):
             self.assertIsNone(self.review(n, pr=pr))
-        self.assertTrue(self.denied(self.review(8, pr=pr)))
+        message = self.review(8, pr=pr)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("send the open blockers to the inbox", message)
+        self.assertNotIn("Split it", message)
+
+    def test_reads_the_right_head(self):
+        old, new = "a" * 40, "c" * 40
+        for brief in (f"at head {new} (base {old})", f"base {old}, head {new}", f"Base main, head {new}",
+                      f"at its current head. Base {old}, head {new}.",
+                      f"Check the head did not move. Base SHA {old}. Head SHA {new}",
+                      f"New head; the previous head was {old}. Head: {new}", f"head_sha: {new}", f"Head:\n{new}",
+                      f"earlier head {old}, now head {new.upper()}"):
+            self.assertEqual(review_rounds.head_shas(brief), [new], brief)
+        for brief in (f"head moved from {old} to {new}", f"base/head: {old} / {new}",
+                      f"Verify the head and base {old}. Commit {new}", f"head {new}0", f"ahead {new}"):
+            self.assertEqual(review_rounds.head_shas(brief), [], brief)
+
+    def test_an_earlier_head_in_the_brief_is_not_the_new_round(self):
+        def recheck(n):
+            return self.run_hook(self.agent(prompt=f"{self.PR} round 1 head {1:040x}: fix. Now at head {n:040x}"))
+        for n in (1, 2, 3):
+            self.assertIsNone(recheck(n))
+        self.assertTrue(self.denied(recheck(4)))
+
+    def test_huge_brief_is_fast(self):
+        start = time.monotonic()
+        for text in ("a." * 200000, "head " * 80000, "o/r" * 100000, "read-only, " * 40000, "c" * 400000):
+            review_rounds.target({"subagent_type": "reviewer"}, text)
+            review_rounds.target({}, text)
+        self.assertLess(time.monotonic() - start, 5)
 
     def test_t3_review_and_previous_head(self):
         def t3(n, opening="Act as the `reviewer` agent in `x`: read-only."):
@@ -282,12 +327,16 @@ class ReviewRounds(Base):
             self.assertIsNone(t3(n))
         self.assertTrue(self.denied(t3(4)))
         for opening in ("You are reviewer 2 (adversarial) for a RISKY PR.", "READ-ONLY primary code review.",
-                        "Act as reviewer 1 for this PR."):
+                        "Act as reviewer 1 for this PR.", "You are a fresh, read-only PRIMARY reviewer.",
+                        "You are an independent reviewer.", "Read-only PR reviewer, one pass.",
+                        "Read-only, fresh-context primary review."):
             self.assertTrue(self.denied(t3(4, opening)), opening)
         for opening in ("Act as the implementer.", "Act as the PM for the two final reviews.",
-                        "You are the PM who gets the two reviews."):
+                        "You are the PM who gets the two reviews.", "Fix the review findings.",
+                        "Review and merge this PR."):
             self.assertIsNone(t3(4, opening), opening)
-        self.assertTrue(self.denied(self.review(4, pr="o/r PR #7")))
+        self.assertTrue(self.denied(self.review(4, pr="o/r PR #7 (issue o/r#5)")))
+        self.assertTrue(self.denied(self.review(4, pr="O/R#7")))
 
     def test_other_launches_pass(self):
         for n in range(1, 4):
@@ -305,9 +354,11 @@ class ReviewRounds(Base):
     def test_broken_state_does_not_block(self):
         self.review(1)
         state = os.path.join(self.home, ".claude", "state", "review-rounds")
-        with open(os.path.join(state, os.listdir(state)[0]), "w") as f:
-            f.write("{")
-        self.assertIsNone(self.review(2))
+        for broken in ("{", "[]", "3", '{"counted": 1, "extra": 2}'):
+            with open(os.path.join(state, os.listdir(state)[0]), "w") as f:
+                f.write(broken)
+            self.assertIsNone(self.review(2), broken)
+            self.assertEqual(review_rounds.load(os.path.join(state, os.listdir(state)[0])), ([f"{2:040x}"], []))
 
 
 if __name__ == "__main__":

@@ -168,6 +168,7 @@ written. The brief has the acceptance criteria, how the change can fail, the tes
 that proves each one, the callers and sibling cases, and the planned slices. The
 reviewer returns what is missing or untestable. The PM corrects the issue once and
 freezes it. One pass, one page, no loop. It is not a PR review and approves nothing.
+Launch it with the `design` role or as a plain read-only agent, since the review role needs a PR.
 SMALL work skips this. The implementer maps the criteria to tests as usual.
 
 ## Fix rounds
@@ -187,21 +188,29 @@ From the second review on, only these block:
 - an earlier finding that is not fixed
 - a defect the fix introduced
 - an unmet acceptance criterion
-- a serious defect wherever it is: security, a loosened guard, lost or wrong data,
+- a serious defect anywhere in the change: security, a loosened guard, lost or wrong data,
   wrong money, or an outage
 
 Reviewers still read the whole change and report other real defects as `nit`, with
 the claim starting `Follow-up:`. The lead files them in one follow-up issue per PR.
+A defect that already exists on the base branch never blocks. It goes to a follow-up issue,
+and a serious one is reported at once.
 
-When the second fix round still leaves a blocker, stop fixing on that PR. The PM
-decides without asking the person:
+When the second fix round still leaves a blocker, stop fixing on that PR. Guard and hook
+changes in agent-framework use their own limit and the inbox, as above. For every other PR
+the PM decides without asking the person:
 
 - Split it. Land the part that passed as its own reviewed PR and move the rest to new ones.
 - Or close it and restart once with a fresh implementer. The new brief lists every
   finding by root cause and what was already tried.
 
 If a restarted PR also runs out of rounds, send it to the inbox. `hooks/effort-guard.py`
-counts the heads sent to review per PR and refuses one past the limit. A line
-`Extra round: <reason>` in the brief lets it through and is logged. Use it only when the
-new head holds no new fix round, such as a base update, or the person approved one.
-A brief that names no single PR URL with its full head SHA is not counted, so always name both.
+counts the heads sent to review per PR and refuses one past the limit. It cannot see what
+changed, so when a new head holds no fix, such as a base update, add a line of its own to
+every reviewer brief: `Extra round: <reason, at least 10 characters>`. That head is logged
+and uses no round. Past the limit the line is also valid when earlier heads were base updates
+without it, or when the person approved another round. The hook gives every agent-framework PR
+the larger limit. PMs apply the limit of two to changes there that touch no guard or hook.
+
+Only a brief that opens as a reviewer ("You are the primary reviewer", "Act as the `reviewer`
+agent") and names one PR URL and `head <full SHA>` is counted. Always write all three.

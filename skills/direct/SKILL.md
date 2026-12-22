@@ -214,7 +214,7 @@ that line as direct work). Put these lines in it:
   fired in one line (for example `RISKY: (b) hooks/`): one reviewer on SMALL, two on RISKY. Reviewer 1 (or the single reviewer) is never
   the author's vendor; the adversarial reviewer 2 may be, with a fresh context. Docs, skill text and schemas with no runtime enforcement are SMALL. Routing is in `review-panel` and `docs/model-routing.md`. A new
   commit voids the verdicts. Apply [fix round limits](../../docs/efficient-workflow.md#fix-rounds)
-  including the narrow agent-framework guard and hook exception. When they run out, split or restart the PR without asking the person. The PM merges when the tiers allow.
+  including the narrow agent-framework guard and hook exception. When two rounds run out, split or restart the PR without asking the person. That exception ends in the inbox instead. The PM merges when the tiers allow.
 - For pending checks/reviews return the PR URL, exact head, pending checks, evidence paths and next action
   to the top-level T3 thread and exit. Delegated workers never watch or poll. Outside T3 use the host's
   prescribed background wait. Preserve the exit code and report only new failures on resume.

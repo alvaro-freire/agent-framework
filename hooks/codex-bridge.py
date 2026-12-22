@@ -35,16 +35,23 @@ def guard(name, data):
         input=json.dumps(data).encode(), capture_output=True, check=True,
         env=dict(os.environ, AGENT_FRAMEWORK_OBSERVE_LOG="/dev/stderr"),
         timeout=min(6, DEADLINE - time.monotonic()))
+    round_limit = False
     for line in result.stderr.splitlines():
         try:
             row = json.loads(line)
         except ValueError:
             continue
         if isinstance(row, dict) and row.get("hook") == name:
+            round_limit = round_limit or row.get("event") == "review-round-deny"
             audit("hook-observe.jsonl", {k: row[k] for k in (
-                "ts", "hook", "session", "event", "kind", "enforced", "effort") if k in row})
+                "ts", "hook", "session", "event", "kind", "enforced", "effort", "pr", "head", "round")
+                if k in row})
     if result.stdout.strip():
-        decision = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"]
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        decision = output["permissionDecision"]
+        if decision == "deny" and round_limit:
+            # Fixed text plus the PR name. It holds the next step, and nothing else from the brief.
+            return output["permissionDecisionReason"]
         if decision == "ask":
             return (name + ": approval required only for Ask-tier actions. "
                     "Never-tier actions remain forbidden.")
