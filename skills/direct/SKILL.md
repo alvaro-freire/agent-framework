@@ -24,14 +24,14 @@ Keep all T3 PM and worker threads nested via `delegate_task`, including
 rotations. Never fall back to `t3_thread_launch` or `create_threads`.
 Never use an unbound `schedule_task` to launch a child. Bind wakes to the current thread.
 Keep the assigned target unchanged. Require workers to verify repository
-access before edits and report missing access through the PM. Route to an
-existing authorized director in that repo if available, otherwise record
-the missing workspace and wake condition.
+access before edits and report missing access through the PM.
 
 Before PM launch or rotation for isolated edits, follow Repository routing
 in `~/.claude/agent-framework/docs/allocation.md`. Verify the T3 workspace
-root, Git root, remote and parent checkout. Route mismatches through an
-authorized repo director and require acknowledgement before cutover.
+root, Git root, remote and parent checkout. If the project
+cannot host the edits, the PM makes its own worktree as described there.
+Never ask the user to create a repo director for that. Hand off only to a
+director that already owns the work and require acknowledgement before cutover.
 Only an authorized non-director host session may set up the project and
 launch a reusable top-level director after an explicit user request.
 Directors ask that host to perform setup and never launch a director themselves.
@@ -155,7 +155,8 @@ Start every PM brief with "Act as the PM for <workstream>." (the `director-guard
 that line as direct work). Put these lines in it:
 
 - Goal, scope, context (handoff, issues), done predicate, what the PM must not do, where its report goes.
-- Repeat Repository routing before isolated worker allocation. Require workers
+- Repeat Repository routing before isolated worker allocation. If T3 cannot
+  isolate the target repo, the PM makes its own worktree. Require workers
   to verify the assigned root, remote and base before edits. Report mismatches.
 - Workers are the PM's: `implementer` for one well-defined unit of work with a full brief, `reviewer` for every
   `review-panel` reviewer, `scout` for independent read-only discovery. Use one permitted tool call for a
