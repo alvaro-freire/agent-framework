@@ -196,7 +196,8 @@ that line as direct work). Put these lines in it:
   `queue`. With `resource_admission` enabled, local counts are advisory for
   every role. Follow the single-wake queue protocol in allocation.md.
   When a `resource-*` queue blocks a SMALL implementation in an internal repo, a Claude Code PM may use
-  `~/.claude/agent-framework/docs/claude-cloud.md` instead of waiting.
+  `~/.claude/agent-framework/docs/claude-cloud.md` instead of waiting. Claude review slots may run there on
+  `spawn` or a `resource-*` queue, and should when the local machine is busy.
   Release on handoff, abandonment or failure. Follow the same opt-in
   sampling, skip and outcome protocol for every child, including reviews.
   Save a random opaque task key per scoped task in private local notes.

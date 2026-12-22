@@ -117,7 +117,9 @@ brief with "skip style; report real defects that do not block as `nit`, starting
 Where supported, pinned native Claude reviewers start with `Agent` and `subagent_type: reviewer`: it is pinned to
 the top tier and can't edit. Don't pass `model`; it overrides the pin (and an
 unpinned subagent falls back to the session's default subagent model, which may be a
-lower tier). For managed T3 reviews of either vendor use `delegate_task` (no subagent
+lower tier). A Claude slot may also run in Claude cloud, which keeps it off the local machine:
+follow `~/.claude/agent-framework/docs/claude-cloud.md` § Reviews.
+For managed T3 reviews of either vendor use `delegate_task` (no subagent
 type): open the brief with "Act as the `reviewer` agent in
 `~/.claude/agents/reviewer.md`: read-only, return only the JSON verdict", and set
 the exact allocated target or, outside the pool, verify the target in
@@ -187,4 +189,4 @@ with `evidence` and `proof_level`, and `not_checked`.
   and both fresh reviewers. Never weaken a guard versus main. Stop and escalate
   on an introduced real bypass, a recurring fixed finding or exhausted rounds.
   Unresolved blockers never pass, including after triage.
-- This skill never applies fixes, posts comments or merges; it returns the list.
+- This skill never applies fixes, posts comments or merges; it returns the list. A cloud reviewer posts its own verdict.

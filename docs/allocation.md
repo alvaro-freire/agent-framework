@@ -199,7 +199,8 @@ This supersedes older local instructions allowing direct launch after a wait.
 
 When only local resources block a SMALL implementation, a Claude Code PM may
 use [Claude cloud](claude-cloud.md#when-a-launch-is-allowed) instead of
-waiting. No other queue reason allows it.
+waiting. No other queue reason allows it. Claude review slots may use the
+cloud [with or without a resource queue](claude-cloud.md#reviews).
 
 ### Model-specific saturation
 
