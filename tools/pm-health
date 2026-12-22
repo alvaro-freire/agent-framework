@@ -100,7 +100,7 @@ def assignments(db, statuses):
         active = task.get("context", {}).get("active_tokens")
         if type(active) is not int or active < 0:
             findings["context_unknown"].append(token)
-        elif active >= 120000:
+        elif active >= 180000:
             findings["rotation_due"].append(token)
             if task["context"]["action"] == "defer":
                 findings["deferred"].append(token)

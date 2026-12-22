@@ -15,7 +15,7 @@ cross-repository coordination. Once in director mode the PM-only rule applies.
 | Role | Lifetime | Model tier | Does |
 |---|---|---|---|
 | Director | one day | top | Reads PM status lines and the inbox. Owns the person's inbox. Its only children are PMs (via `delegate_task`); it never starts workers, merges, runs gh writes, git commit/push, kubectl or curl, and never reads diffs or writes code. |
-| PM (one per workstream) | until its workstream is done; rotates at 120000 active context tokens | top | Brief starts "Act as the PM". Decomposes the work, writes briefs, dispatches workers (scouts for independent discovery, one implementer for clear work, investigator for ambiguity, `review-panel` reviewers), synthesises reviews, merges when the tiers allow, runs CI and cleanup. |
+| PM (one per workstream) | until its workstream is done; rotates at 180000 active context tokens | top | Brief starts "Act as the PM". Decomposes the work, writes briefs, dispatches workers (scouts for independent discovery, one implementer for clear work, investigator for ambiguity, `review-panel` reviewers), synthesises reviews, merges when the tiers allow, runs CI and cleanup. |
 | Worker | one unit of work | chosen by the PM per unit: top for ill-defined work, normal for well-defined work, small for search | One issue, one branch, one worktree, one report file. |
 | Reviewer | one PR at one head SHA | see `review-panel` | Returns the JSON verdict. Read-only. |
 
@@ -102,7 +102,7 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 
 - Director: restart daily (end of day), not for token count.
 - Follow [PM state](pm-state.md) to save checkpoints before waiting or
-  handing off. At 120000 active context tokens arrange a fresh PM via
+  handing off. At 180000 active context tokens arrange a fresh PM via
   allocation. A documented atomic step can defer once. On compaction reread
   the saved checkpoint. Carry active keys and original director queue IDs
   across sessions, recover pending events and reconcile waiting watches.

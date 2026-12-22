@@ -205,6 +205,6 @@ that line as direct work). Put these lines in it:
 - Default to `medium` for workers. Respect allocated escalations. Claude workers need no `effort` on `Agent`, `delegate_task` does.
 - Before it reports, the PM removes what it created (worktrees, clones, containers, servers); verify cleanup
   yourself. The same line goes in every worker brief. The PM answers with a verdict and the report path.
-- At 120000 active context tokens checkpoint for fresh PM rotation through
+- At 180000 active context tokens checkpoint for fresh PM rotation through
   normal allocation. Defer only for one recorded atomic step, then recheck.
   If telemetry is missing, checkpoint before compaction and verify state on resume.

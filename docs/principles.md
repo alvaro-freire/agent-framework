@@ -29,7 +29,7 @@ the end.
 - Every workstream gets a PM between the director and the workers: a director's
   only children are PMs, started through `delegate_task` (own session, own
   context, survives the director). The PM does the rest: scouts, workers,
-  reviews, merges, CI. At 120000 active context tokens the PM checkpoints
+  reviews, merges, CI. At 180000 active context tokens the PM checkpoints
   for [rotation](pm-state.md#checkpoint-and-rotate). The `director-guard` hook
   logs direct work (observe mode).
 - Workers are disposable: one issue, one worktree, one report file, on the

@@ -70,7 +70,7 @@ class Health(unittest.TestCase):
         for key in ("private-one", "private-two"):
             self.state("save", key, "d", key, "--task-key", "private-scope")
             self.state("watch", key, key, PR if key.endswith("one") else PR.replace("acme", "Acme"), HEAD)
-        self.state("context", "private-one", "private-one", "120000", "--defer", "secret")
+        self.state("context", "private-one", "private-one", "180000", "--defer", "secret")
         report = self.report()["assignments"]
         self.assertEqual([x["kind"] for x in report["duplicate_ownership"]], ["pr", "task"])
         for name, count in (("rotation_due", 1), ("deferred", 1), ("unregistered", 2),
