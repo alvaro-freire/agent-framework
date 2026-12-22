@@ -26,6 +26,9 @@ For routine diagnosis within the brief, trace the failing path to a
 reproduction and stop expanding once the cause is verified. Leave unrelated
 findings in the report. Keep independent verification and required tests.
 
+Estimate the changed lines. If the unit will pass 1,000, or clearly passes 400 and
+can be split, stop and return the split to the PM before coding.
+
 Briefly map each acceptance criterion to an existing pattern and a test.
 Identify the most likely regression and confirm the exact verification command.
 Keep this in working notes. If a failure needs deeper investigation, return
@@ -43,6 +46,9 @@ cases of the same root cause in one fix. Keep unrelated work separate.
   Push the branch and open the PR when the brief says so. Never merge, never review
   your own or anyone else's PR.
 - Work from the issue and the brief; if the issue is not enough to implement, report that instead of re-investigating at length.
+- Before you push, read your own diff once as a reviewer would: each criterion, each
+  failure case in the issue, every caller and sibling. Fix what you find first. In a fix round,
+  fix the root cause everywhere it occurs, add its test, and change nothing else.
 - Run the verify command. For noisy non-sensitive output use Bash or Zsh
   `(set -o pipefail; CHECK 2>&1 | ~/.claude/agent-framework/tools/compact-log --save)` with the actual check.
   Resolve ambiguous output from private logs. Report the exact command, clean head SHA, environment,

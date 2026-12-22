@@ -10,6 +10,12 @@ import sys
 DIFF = ["diff", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none"]
 
 
+# Rounds grow with size (issue #117): under 400 lines is the target, over 1,000 needs a reason.
+TARGET, LIMIT = 400, 1000
+LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Cargo.lock",
+             "go.sum", "pubspec.lock", "Podfile.lock", "composer.lock", "Gemfile.lock"}
+
+
 def git(*args, check_diff=False):
     p = subprocess.run(["git", "--no-pager", "--no-replace-objects", *args],
                        stdout=subprocess.DEVNULL if check_diff else subprocess.PIPE,
@@ -35,7 +41,7 @@ def commit(sha):
 def changes(start, head):
     data = git(*DIFF, "--numstat", "-z", "--find-renames", start, head, "--")
     fields = iter(data.decode("utf8", "surrogateescape").split("\0"))
-    files = binary = added = deleted = used = 0
+    files = binary = added = deleted = used = locked = 0
     paths = []
     for row in fields:
         if not row:
@@ -49,12 +55,15 @@ def changes(start, head):
         else:
             added += int(plus)
             deleted += int(minus)
+            if os.path.basename(path if isinstance(path, str) else path[1]) in LOCKFILES:
+                locked += int(plus) + int(minus)
         size = len(json.dumps(path)) + 2
         if used + size <= 3200 and len(paths) < 40:
             paths.append(path)
             used += size
     return dict(files=files, binary=binary, added=added, deleted=deleted,
-                paths=paths, omitted=files - len(paths))
+                paths=paths, omitted=files - len(paths),
+                counted=added + deleted - locked)
 
 
 def main():
@@ -62,17 +71,25 @@ def main():
     parser.add_argument("base")
     parser.add_argument("head")
     parser.add_argument("--previous")
+    parser.add_argument("--size-reason", help="why a change over %d lines cannot be split" % LIMIT)
     args = parser.parse_args()
     base, head = commit(args.base), commit(args.head)
     common = commit(git("merge-base", "--all", base, head).decode().strip())
     clean = git(*DIFF, "--check", common, head, "--", check_diff=True)
     packet = dict(base=base, head=head, merge_base=common, check_ok=clean,
                   change=changes(common, head))
+    lines = packet["change"]["counted"]
+    reason = (args.size_reason or "").strip()
+    packet["size"] = "over_limit" if lines > LIMIT else "over_target" if lines > TARGET else "ok"
+    if reason:
+        packet["size_reason"] = reason[:300]
     if args.previous is not None:
         packet["previous"] = commit(args.previous)
         packet["delta"] = changes(packet["previous"], head)
     print(json.dumps(packet, separators=(",", ":")))
-    return 0 if clean else 1
+    if not clean:
+        return 1
+    return 3 if packet["size"] == "over_limit" and not reason else 0
 
 
 if __name__ == "__main__":

@@ -117,6 +117,23 @@ class ProviderPolicy(unittest.TestCase):
             self.assertIn(rule, direct)
         self.assertLess(direct.index("## Shortest safe path first"), direct.index("## PM launch"))
 
+    def test_fewer_fix_rounds(self):
+        flow = prose("docs/efficient-workflow.md")
+        for rule in ("Aim for at most 400 changed lines per PR, tests included",
+                     "starts one fresh read-only reviewer before any code is written",
+                     "From the second review on, only these block",
+                     "the PM decides without asking the person",
+                     "Require fresh full final-head review"):
+            self.assertIn(rule, flow)
+        for path in ("skills/direct/SKILL.md", "skills/review-panel/SKILL.md"):
+            self.assertIn("efficient-workflow.md#pr-size", prose(path))
+        self.assertIn("block only on what", prose("agents/reviewer.md"))
+        panel = prose("skills/review-panel/SKILL.md")
+        self.assertIn("except the ones marked `Follow-up:`", panel)
+        self.assertIn("drop nits not marked `Follow-up:`", panel)
+        self.assertNotIn("skip nits", panel)
+        self.assertIn("drops nits not marked `Follow-up:`", prose("docs/model-routing.md"))
+
     def test_directors_relay_setup_to_authorized_host(self):
         for path in ("templates/provider-common.md", "docs/allocation.md",
                      "skills/direct/SKILL.md", "skills/resume-project/SKILL.md"):

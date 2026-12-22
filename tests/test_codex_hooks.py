@@ -112,6 +112,21 @@ class CodexHooks(unittest.TestCase):
         for name in ("hook-observe", "agent-actions"):
             self.assertNotIn("private-text", (self.home / (".claude/" + name + ".jsonl")).read_text())
 
+    def test_round_limit_tells_codex_what_to_do(self):
+        def review(n):
+            return self.hook(tool=DELEGATE, inp={
+                "task": f"You are the primary reviewer. private-text https://github.com/o/r/pull/7 head {n:040x}",
+                "target": {"options": {"effort": "medium"}}})
+        for n in (1, 2, 3):
+            self.assertIsNone(review(n))
+        reason = review(4)
+        self.assertIn("Split it", reason)
+        self.assertIn("'Extra round: <reason", reason)
+        self.assertNotIn("private-text", reason)
+        log = (self.home / ".claude/hook-observe.jsonl").read_text()
+        self.assertIn('"pr": "o/r#7"', log)
+        self.assertNotIn("private-text", log)
+
     def test_top_level_child_launch(self):
         self.assertIn("director-guard", self.hook(tool="mcp__t3_code__t3_thread_launch",
                                                 inp={"message": "Act as the PM, taking over X"}))

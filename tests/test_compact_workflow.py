@@ -130,6 +130,25 @@ class ReviewPacket(unittest.TestCase):
         self.assertIn(["before", "after\t\n"], obj["change"]["paths"])
         self.assertEqual(obj["delta"]["paths"], ["image"])
 
+    def test_size_limit(self):
+        for lines, size, status in ((400, "ok", 0), (401, "over_target", 0),
+                                    (1000, "over_target", 0), (1001, "over_limit", 3)):
+            # "before" loses its one line, so it counts too.
+            (self.root / "before").write_text("x\n" * (lines - 1))
+            head = self.commit()
+            packet = self.packet(head, status=status)
+            self.assertEqual((packet["change"]["counted"], packet["size"]), (lines, size))
+        packet = self.packet(head, "--size-reason", "generated client")
+        self.assertEqual(packet["size_reason"], "generated client")
+        self.packet(head, "--size-reason", " ", status=3)
+        (self.root / "before").write_text("x \n" * 1001)
+        self.assertEqual(self.packet(self.commit(), status=1)["size"], "over_limit")
+        self.git("reset", "-q", "--hard", head)
+        self.git("mv", "before", "yarn.lock")
+        self.git("commit", "-qm", "test")
+        packet = self.packet(self.git("rev-parse", "HEAD"))
+        self.assertEqual((packet["change"]["counted"], packet["size"]), (1, "ok"))
+
     def test_diverged_base_and_subdirectory(self):
         ancestor = self.base
         (self.root / "other").write_text("elsewhere\n")

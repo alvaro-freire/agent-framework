@@ -31,6 +31,9 @@ Rollout: until `guards.effort_guard.enforce_from` (a date in
 ~/.claude/agent-framework.local.json, default 2026-12-06) a missing reason is only
 logged as "effort-would-deny". A malformed date keeps observing and logs a warning.
 
+It also stops a review round past the limit (lib/review_rounds.py, issue #117). That
+check has no observe period and needs no config.
+
 Fail-safe: any internal error, a malformed payload or an unknown tool exits 0 and
 prints nothing. The guard never blocks other work.
 """
@@ -217,6 +220,19 @@ def decide(data, cfg):
     return None
 
 
+def check_rounds(data):
+    """Deny message when a review launch is past the fix-round limit, else None."""
+    tool_input = data.get("tool_input")
+    if data.get("tool_name") not in TOOLS or not isinstance(tool_input, dict):
+        return None
+    import review_rounds
+    message, facts = review_rounds.check(tool_input, brief_text(tool_input),
+                                         os.path.join(CLAUDE, "state", "review-rounds"))
+    if facts:
+        log(data, "review-round-deny" if message else "review-round-extra", **facts)
+    return message
+
+
 def main():
     try:
         deadline.start("effort-guard", OBSERVE_LOG)
@@ -231,7 +247,7 @@ def main():
         data = json.loads(sys.stdin.read())
         if not isinstance(data, dict):
             return
-        reason = decide(data, load_config())
+        reason = decide(data, load_config()) or check_rounds(data)
     except Exception:
         return
     if reason:
