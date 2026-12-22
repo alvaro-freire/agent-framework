@@ -112,7 +112,7 @@ brief uses question 2 above verbatim.
 
 One PR per reviewer, never several. Reviewers are fresh subagents with read-only
 tools; they see the diff and the spec, never the author's conversation. End each
-brief with "skip style; skip nits".
+brief with "skip style; report real defects that do not block as `nit`, starting the claim with `Follow-up:`".
 
 Where supported, pinned native Claude reviewers start with `Agent` and `subagent_type: reviewer`: it is pinned to
 the top tier and can't edit. Don't pass `model`; it overrides the pin (and an

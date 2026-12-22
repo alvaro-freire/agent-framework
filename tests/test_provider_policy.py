@@ -131,6 +131,8 @@ class ProviderPolicy(unittest.TestCase):
         panel = prose("skills/review-panel/SKILL.md")
         self.assertIn("except the ones marked `Follow-up:`", panel)
         self.assertIn("drop nits not marked `Follow-up:`", panel)
+        self.assertNotIn("skip nits", panel)
+        self.assertIn("drops nits not marked `Follow-up:`", prose("docs/model-routing.md"))
 
     def test_directors_relay_setup_to_authorized_host(self):
         for path in ("templates/provider-common.md", "docs/allocation.md",
