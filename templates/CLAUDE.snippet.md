@@ -32,7 +32,8 @@ with a verified tier map on stdin
 Omit unavailable tiers. Never pass raw providers. Use `--risk risky` for risky work.
 Use director only for an authorized director launch. Directors launch only pm.
 PMs use implement, extract, design, debug or review. Keep host and user pins
-and review constraints. Only `spawn` permits launch. Never bypass `manual` or
+and review constraints. Only `spawn` permits launch, except as
+`~/.claude/agent-framework/docs/claude-cloud.md` allows. Never bypass `manual` or
 `queue`. Release on handoff, abandonment or failure.
 Follow allocation.md for each non-sensitive handoff with the opt-in
 `clef-shadow` wrapper, including pins and PMs. Keep each request ID for
