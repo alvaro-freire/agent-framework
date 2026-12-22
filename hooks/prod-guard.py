@@ -37,7 +37,9 @@ scope; the floor for those is server-side (a ruleset with no admin bypass).
                 more on secrets, kubectl exec … env|printenv|set|/environ,
                 gcloud secrets versions access, token printers (gh auth token,
                 gh auth status -t, gcloud auth print-*-token, security
-                find-*-password -w|-g, kubectl config view --raw), git show /
+                find-*-password -w|-g, kubectl config view --raw,
+                kubectl auth whoami unless it prints only the user
+                name, UID or groups), git show /
                 cat-file of a secret path, and reading .env*, .envrc, *.env, *.key,
                 private-key *.pem, *credentials*.json, *key.json,
                 *service-account*.json, ~/.aws/credentials, ~/.git-credentials,
@@ -122,6 +124,7 @@ Fail-safe: if parsing crashes, coarse regexes still catch self-protection
 and secret patterns. Everything else is allowed, so a bug never blocks all work.
 """
 
+import copy
 import datetime
 import fnmatch
 import glob
@@ -245,6 +248,7 @@ KUBECTL_VALUE_OPTS = {
     "--client-certificate", "--client-key", "--tls-server-name", "--profile",
     "--profile-output", "--log-file", "--vmodule", "--password", "--username",
     "-p", "--pod-running-timeout", "--template", "--sort-by", "--chunk-size", "--raw",
+    "-L", "--label-columns", "--subresource",
 }
 GCLOUD_VALUE_OPTS = {
     "--project", "--account", "--configuration", "--impersonate-service-account",
@@ -341,9 +345,23 @@ JQ_SAFE = re.compile(
 )
 # Metadata fields that never hold the data. Not annotations: kubectl apply's
 # last-applied-configuration annotation is the whole Secret, data included.
-META_PATH = re.compile(
-    r"^(\.items(\[[^\]]*\])?)?(\.metadata\." + META_FIELDS + r"(\.[\w\\/.-]+|\[[^\]]*\])*|\.(kind|type|apiVersion))$"
+# When a jsonpath fails (an index past the end, an index on a map, a filter that
+# compares two types), kubectl prints the whole object in the error. So a list
+# takes only an index that fails on nothing but an empty list, which has nothing
+# to print, or a filter that compares a text field with a quoted text.
+JSON_KEY = r"(?:\.(?:\\.|[\w/-])+|\['[^'\]]*'\]|\[\"[^\"\]]*\"\])"
+LIST_FILTER = (
+    r"\?\(\s*@(?:" + JSON_KEY + r"+|\.(?:type|kind|metadata\.(?:name|namespace|uid|creationTimestamp"
+    r"|(?:labels|annotations)" + JSON_KEY + r"))\s*[=!]=\s*(?:'[^']*'|\"[^\"]*\"))\s*\)"
 )
+LIST_INDEX = r"\[(?:\*|0?:?|-1:?|" + LIST_FILTER + r")\]"
+META_PATH = re.compile(
+    r"^\$?(\.items(" + LIST_INDEX + r")?)?(\.metadata\." + META_FIELDS + JSON_KEY
+    + r"*|\.(kind|type|apiVersion))$"
+)
+JSONPATH_TEXT = re.compile(r"\"[^\"]*\"|'[^']*'")  # a literal and nothing after it
+# Fields of `kubectl auth whoami` that identify the caller and hold no credential.
+WHOAMI_PATH = re.compile(r"\$?\.status\.userInfo\.(username|uid|groups(\[\*\])?)")
 
 SECRET_HINT = (
     "Locate it without printing it: name, keys, length or hash "
@@ -1550,8 +1568,45 @@ def written_files(c, cwd):
     return out
 
 
+def kubectl_parse(args):
+    """([(flag, value or None)], [positional]) the way kubectl reads them: `-Ao
+    yaml` is `-A -o yaml`, the value of a flag is never a flag, and nothing
+    after `--` is one."""
+    flags, pos, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            pos.extend(args[i:])
+            break
+        if a.startswith("--"):
+            name, eq, value = a.partition("=")
+            if not eq:
+                value = None
+        elif a.startswith("-") and len(a) > 1:
+            j = 1  # in a group only the last short flag may take a value
+            while "-" + a[j] not in KUBECTL_VALUE_OPTS and a[j + 1 : j + 2] not in ("", "="):
+                flags.append(("-" + a[j], None))
+                j += 1
+            name, value = "-" + a[j], a[j + 1 :] or None
+            if value and value.startswith("="):
+                value = value[1:]
+        else:
+            pos.append(a)
+            continue
+        if value is None and name in KUBECTL_VALUE_OPTS:
+            value = args[i] if i < len(args) else ""
+            i += 1
+        flags.append((name, value))
+    return flags, pos
+
+
+def kubectl_values(args, *names):
+    return [v for f, v in kubectl_parse(args)[0] if f in names]
+
+
 def kubectl_verb(args):
-    pos = shellparse.positional(args, KUBECTL_VALUE_OPTS)
+    pos = kubectl_parse(args)[1]
     for i, p in enumerate(pos):
         if p in KUBECTL_VERBS:
             return p, pos[i + 1 :]
@@ -1571,16 +1626,57 @@ def metadata_only(fmt):
             return False
         for inner in re.findall(r"\{([^{}]*)\}", expr):
             s = inner.strip()
-            if s == "end" or s[:1] in ("'", '"'):
+            if s == "end" or JSONPATH_TEXT.fullmatch(s):
                 continue
             if s.startswith("range "):
                 s = s[6:].strip()
-                if re.fullmatch(r"\.items(\[[^\]]*\])?", s):
+                if re.fullmatch(r"\$?\.items(" + LIST_INDEX + r")?", s):
                     continue
             if not META_PATH.match(s):
                 return False
         return True
     return False
+
+
+def output_format(args):
+    """The value of `-o`, "" without one, or None when more than one flag
+    chooses the format. `--template` prints even without `-o`."""
+    outs = kubectl_values(args, "-o", "--output")
+    if len(outs) > 1 or kubectl_values(args, "--template"):
+        return None
+    return outs[0] if outs else ""
+
+
+def missing_key_fails(args):
+    """With this flag off a missing key is an error, and the error prints the object."""
+    return any((v or "true").lower() not in ("true", "t", "1")
+               for v in kubectl_values(args, "--allow-missing-template-keys"))
+
+
+def whoami_safe(args):
+    """True when stdout of `kubectl auth whoami` holds only the user name, UID or
+    groups, or its help. The default table, json and yaml also print the `extra`
+    fields, which hold identity assertions on GKE."""
+    if kubectl_values(args, "-h", "--help") or kubectl_parse(args)[1][:1] == ["help"]:
+        return True
+    if missing_key_fails(args):
+        return False
+    kind, _, expr = (output_format(args) or "").partition("=")
+    if kind.lower() == "name":
+        return True
+    if kind.lower() not in ("jsonpath", "jsonpath-as-json"):
+        return False
+    in_groups, seen = False, False
+    for s in re.findall(r"\{([^{}]*)\}", expr):
+        s = s.strip()
+        if re.fullmatch(r"range \s*\$?\.status\.userInfo\.groups\[\*\]", s):
+            in_groups = True
+        elif s == "end":
+            in_groups = False
+        elif not (JSONPATH_TEXT.fullmatch(s) or WHOAMI_PATH.fullmatch(s) or (in_groups and s in ("@", "."))):
+            return False
+        seen = True
+    return seen
 
 
 def is_secret_resource(word):
@@ -2965,11 +3061,16 @@ def exec_read_only(c, shell_vars=None):
 
 
 def kubectl_verbosity(args):
-    v = shellparse.opt(args, "-v", "--v")
-    try:
-        return int(v) if v is not None else 0
-    except ValueError:
-        return 0
+    """The highest `-v` on the line: kubectl takes the last one. `--vmodule`
+    raises the level of single files, so it counts as the highest."""
+    if kubectl_values(args, "--vmodule"):
+        return 9
+    level = 0
+    for v in kubectl_values(args, "-v", "--v"):
+        m = re.fullmatch(r"\+?(?:0[xX]([0-9a-fA-F]+)|([0-9]+))", v)
+        if m:
+            level = max(level, int(m.group(1), 16) if m.group(1) else int(m.group(2)))
+    return level
 
 
 def secret_path(f, cwd):
@@ -3126,14 +3227,25 @@ def secret_source(c, cwd):
         verb, rest = kubectl_verb(args)
         raw = shellparse.opt(args, "--raw") or ""
         on_secret = (rest and is_secret_resource(rest[0])) or "/secrets" in raw.lower()
-        if on_secret and kubectl_verbosity(args) >= 6:
-            return "stderr:kubectl -v %d on secrets logs the response" % kubectl_verbosity(args)
+        whoami = verb == "auth" and rest[:1] == ["whoami"]
+        printed = None
         if verb == "get" and "/secrets" in raw.lower():
-            return "kubectl get --raw on secrets"
-        if verb == "get" and rest and is_secret_resource(rest[0]):
-            fmt = (shellparse.opt(args, "-o", "--output") or "").lstrip("=")
-            if not metadata_only(fmt):
-                return "kubectl get secret -o " + (fmt.split("=")[0] or "metadata")
+            printed = "kubectl get --raw on secrets"
+        elif verb == "get" and rest and is_secret_resource(rest[0]):
+            fmt = output_format(args)
+            if fmt is None:
+                printed = "kubectl get secret with --template or more than one -o"
+            elif not metadata_only(fmt) or (fmt.startswith("jsonpath") and missing_key_fails(args)):
+                printed = "kubectl get secret -o " + (fmt.split("=")[0] or "metadata")
+        elif whoami and not whoami_safe(args):
+            printed = ("kubectl auth whoami (prints identity assertions; use "
+                       "`kubectl auth whoami -o jsonpath='{.status.userInfo.username}'` "
+                       "or `{.status.userInfo.groups[*]}`)")
+        if (on_secret or whoami) and kubectl_verbosity(args) >= 6 and not (
+                printed and stderr_contained(c) and not contained(c)):
+            return "stderr:kubectl -v 6 or more on %s logs the response" % ("auth whoami" if whoami else "secrets")
+        if printed:
+            return printed
         if verb == "view-secret":
             return "kubectl view-secret"
         if verb == "exec" and "--" in args and exec_leak(args[args.index("--") + 1 :]):
@@ -4063,14 +4175,17 @@ def anchor_ok(anchor, today=None):
 
 def stderr_contained(c):
     """True when stderr of `c` goes to a file or /dev/null (not the terminal)."""
-    dest = None
-    for op, fd, target in c.redirects:
+    dest, at = None, 0
+    for i, (op, fd, target) in enumerate(c.redirects):
         if op in ("&>", "&>>") or (op in (">", ">>", ">|") and fd == "2"):
             dest = target
         elif op == ">&" and fd == "2":
-            dest = "&1" if target == "1" else target
+            dest, at = ("&1" if target == "1" else target), i
     if dest == "&1":
-        return contained(c)
+        # `2>&1 >/dev/null`: stderr keeps the stdout from before the later redirect
+        before = copy.copy(c)
+        before.redirects = c.redirects[:at]
+        return contained(before)
     return bool(dest) and not TTY.match(dest)
 
 
