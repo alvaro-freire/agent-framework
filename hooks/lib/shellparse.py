@@ -1271,16 +1271,23 @@ def _prefix(s, chars):
     return out
 
 
+_DQUOTED = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
+
+
 def _single_quoted(s):
-    """The spans of the single-quoted strings in `s`, when reading them is
-    trivially safe; else None. Single quotes are literal in bash and zsh, but
-    `s` must hold nothing that changes where they start or end for some shell
-    or for this scanner: a backtick, `$'`, a backslash before a quote, a
-    heredoc operator, a double quote outside single quotes, a `#` that could
-    start a comment outside single quotes, or an unterminated quote."""
-    if "`" in s or "$'" in s or "<<" in s or re.search(r"\\['\"]", s):
+    """The spans of the single-quoted strings, and of the double-quoted strings
+    that hold no substitution, in `s`, when reading them is trivially safe;
+    else None. Their `(`, `)` and `#` are literal in bash and zsh, but `s` must
+    hold nothing that changes where a string starts or ends for some shell or
+    for this scanner: a backtick, `$'`, a backslash before a quote, a heredoc
+    operator, `$(`, `${` or `$[` inside double quotes, a `#` that could start a
+    comment outside quotes, or an unterminated quote. Double quotes next to a
+    `${` anywhere also give None: quotes in `${…}` are read differently. A
+    backslash before a `"` is read in one case each: data inside single quotes,
+    an escaped quote inside double quotes; outside quotes it gives None."""
+    if "`" in s or "$'" in s or "<<" in s or "\\'" in s:
         return None
-    spans, i, n = [], 0, len(s)
+    brace, spans, i, n = "${" in s, [], 0, len(s)
     while i < n:
         c = s[i]
         if c == "'":
@@ -1290,7 +1297,15 @@ def _single_quoted(s):
             spans.append((i, j + 1))
             i = j + 1
             continue
-        if c == '"' or (c == "#" and (i == 0 or s[i - 1] in _WORD_START)):
+        if c == '"':
+            m = _DQUOTED.match(s, i)
+            if not m or brace or re.search(r"\$[(\[]", m.group()):
+                return None
+            j = m.end() - 1
+            spans.append((i, j + 1))
+            i = j + 1
+            continue
+        if (c == "#" and (i == 0 or s[i - 1] in _WORD_START)) or s.startswith('\\"', i):
             return None
         i += 1
     return spans
@@ -1326,8 +1341,7 @@ def _rare_shapes1(s, skip_quotes=True):
 
     Braces and parentheses are matched without regard to quotes or comments:
     that is what makes it a floor whichever way a shell reads them. The one
-    exception: when `_single_quoted` finds the single-quoted strings safe to
-    read, a `((`, `)#`, `>#` or `<#` inside one is literal text and skipped
+    exception: when `_single_quoted` finds the quoted strings safe to read, a `((`, `)#`, `>#` or `<#` inside one is literal text and skipped
     (`jq '((.a // 0) + 1)'`); `((` spans that start outside quotes are still
     matched quote-blind (zsh looks for `))` without regard to them). `${…}`
     is always checked on the raw text: quotes inside it are read differently
@@ -1339,9 +1353,9 @@ def _rare_shapes1(s, skip_quotes=True):
     if not (has_paren or has_brace or "#" in s):
         return
     n = len(s)
-    # `t` is `s` with the contents of single-quoted strings blanked out, when
+    # `t` is `s` with the contents of literal quoted strings blanked out, when
     # reading them is trivially safe (`_single_quoted`); else `t` is `s`.
-    spans = _single_quoted(s) if skip_quotes and "'" in s else None
+    spans = _single_quoted(s) if skip_quotes and ("'" in s or '"' in s) else None
     t = s
     if spans:
         parts, last = [], 0
@@ -1387,7 +1401,7 @@ def _rare_shapes1(s, skip_quotes=True):
         for m in re.finditer(r"(?=\(\()", s):
             i = m.start()
             if t[i] != "(":
-                continue  # inside a single-quoted string: literal in bash and zsh
+                continue  # inside a literal quoted string: data in bash and zsh
             k = pmatch.get(i + 1)
             if k is None or s[k + 1 : k + 2] != ")" or pmatch.get(i) != k + 1:
                 _rare("`((` not closed by `))` (subshells for some shells, arithmetic for others)")
