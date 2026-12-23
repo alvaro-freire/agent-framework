@@ -1554,6 +1554,12 @@ QUOTE_OK = [
     "python3 -c 'x = ((1, 2), (3, 4))'",
     "sed -E 's/(a)#/\\1/'",
     "echo 'a>#b' '((a)'",
+    # double quotes with no substitution are data too, escaped quotes included
+    "echo \"x\" '((a)'",
+    'grep -rnE "(add|drop)\\((Table|Index)\\b|(x|y)" src',
+    "jq '.[]|select((.a//.b)!=\"X\")|\"\\(.n) \\((.c//\"\")+\"z\")\"'",
+    'jq ".[]|select((.a//.b)!=\\"X\\" and $n)"',
+    'echo "it\'s ((a" \'say "((b"\' "c)#"',
 ]
 # The same shapes outside quotes, or next to a construct that turns the skip
 # off, still deny.
@@ -1561,14 +1567,19 @@ QUOTE_STILL_RARE = [
     "jq ((.a // 0) + 1)", "python3 -c x = ((1, 2), (3, 4))", "sed -E s/(a)#/\\1/", "echo ${x:-(}",
     "echo a>#b", "x=((1, 2), (3, 4))",
     "jq '((.a)' ; ((cat .env) )",                      # a quote and an unquoted rare shape
-    "echo `x` '((a)'", "echo $'a' '((a)'", "echo \"x\" '((a)'", "echo \\' '((a)'",
+    "echo `x` '((a)'", "echo $'a' '((a)'", "echo \\' '((a)'",
     "echo 'a' # c ((x) )", "echo `date` 'x = ((1, 2), (3, 4))'", "echo $'a' 's/(a)#/'",
     "echo '((a)' 'b", "cat <<E '((a)'\nx\nE",
+    'echo "((a" "b', 'echo "$(x) ((a"', 'echo "${x} ((a"', 'echo "$[1] ((a"', 'echo "`x` ((a"',
+    'echo "((a" ; ((cat .env) )', 'echo \\" ((cat .env) ) "', 'echo "a\\\\" ((cat .env) ) ""',
+    'echo ${x:-"}"} "((a"', 'echo "x" # " ((cat .env) )', 'echo "a" ; (( "b" ) )',
+    "echo '\"' ((cat .env) ) '\"'", """echo "'" ((cat .env) ) "'" """,
 ]
 
 
 class QuotedRareShapes(unittest.TestCase):
-    """Mutation: `_single_quoted` always None (QUOTE_OK denied again)."""
+    """Mutation: `_single_quoted` always None (QUOTE_OK denied again), or its
+    double-quote reading cut at the first `"` (the escaped-quote lines fail)."""
 
     def test_single_quoted_shapes_parse(self):
         for cmd in QUOTE_OK:
