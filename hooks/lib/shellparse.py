@@ -1287,7 +1287,7 @@ def _single_quoted(s):
     an escaped quote inside double quotes; outside quotes it gives None."""
     if "`" in s or "$'" in s or "<<" in s or "\\'" in s:
         return None
-    spans, i, n = [], 0, len(s)
+    brace, spans, i, n = "${" in s, [], 0, len(s)
     while i < n:
         c = s[i]
         if c == "'":
@@ -1299,7 +1299,7 @@ def _single_quoted(s):
             continue
         if c == '"':
             m = _DQUOTED.match(s, i)
-            if not m or "${" in s or re.search(r"\$[(\[]", m.group()):
+            if not m or brace or re.search(r"\$[(\[]", m.group()):
                 return None
             j = m.end() - 1
             spans.append((i, j + 1))

@@ -1573,6 +1573,7 @@ QUOTE_STILL_RARE = [
     'echo "((a" "b', 'echo "$(x) ((a"', 'echo "${x} ((a"', 'echo "$[1] ((a"', 'echo "`x` ((a"',
     'echo "((a" ; ((cat .env) )', 'echo \\" ((cat .env) ) "', 'echo "a\\\\" ((cat .env) ) ""',
     'echo ${x:-"}"} "((a"', 'echo "x" # " ((cat .env) )', 'echo "a" ; (( "b" ) )',
+    'echo \\" ; ((cat .env) ) ; echo "a b\\" c"',         # a backslash before a quote, outside quotes
     "echo '\"' ((cat .env) ) '\"'", """echo "'" ((cat .env) ) "'" """,
 ]
 
@@ -1606,6 +1607,9 @@ class QuotedRareShapesHooks(R2Base):
                 self.assertNoDeny(self.sh(cmd, hook=hook), "%s %r" % (hook, cmd))
 
     def test_still_denied_in_hooks(self):
+        for hook in ("guard-git.py", "prod-guard.py"):
+            for cmd in QUOTE_STILL_RARE:
+                self.assertDeny(self.sh(cmd, hook=hook), "%s %r" % (hook, cmd))
         for cmd in ("jq '((.a)' ; ((git add -A) )", "echo `x` '((a)'; git add -A"):
             out = self.sh(cmd, hook="guard-git.py")
             self.assertDeny(out, cmd)
