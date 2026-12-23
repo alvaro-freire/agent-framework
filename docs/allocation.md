@@ -346,14 +346,21 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
    and omit it from the live map. Keep any required pin
    and tier. Such a failure alone cannot justify blocking a subscription or
    using a review exception. Log confirmed instance limits with [capacity](dispatch.md).
-   Send `{"instance":"INSTANCE_ID","state":"exhausted"}` on stdin to
-   `~/.claude/agent-framework/tools/dispatch/agent-dispatch capacity`, replacing
-   the ID. Send state `available` only after verified recovery.
+   Send `{"instance":"INSTANCE_ID","state":"exhausted","until":UNIX_SECONDS}` on
+   stdin to `~/.claude/agent-framework/tools/dispatch/agent-dispatch capacity`,
+   replacing the ID. Take `until` from the reset time in the notice: the seat
+   takes work again at that time without another step. Leave `until` out only
+   when the notice gives no time. Then the seat stays blocked until someone sends
+   state `available` after verified recovery.
    A launch lease expires in 120 seconds. It covers concurrent dispatch, not
    the whole task. Check existing work before allocating again. For `join`,
    locate the in-flight task, verify scope and follow host wait instructions.
    A conflicting pin, filter or catalog on the same live lease gives
    `manual` with `existing-lease`. Reconcile that launch before doing more work.
+   When the other vendor is out of quota, reviewer 1 of a PR still uses
+   `--slot primary`, with `--no-second-vendor`. The allocator accepts it only
+   while every pool seat of that vendor has a recorded `exhausted` limit. Try
+   any other authorized vendor first. Never ask for the adversarial slot twice.
    `manual` with `pin-conflict` means a pin contradicts the panel, another
    pin or the configured pool. Resolve that conflict without relaxing the
    constraint. For `queue`, save a handoff and wake condition. For `manual` or an error,

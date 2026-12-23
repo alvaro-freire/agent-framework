@@ -46,12 +46,14 @@ for examples so they stay out of real measurements.
   saturated model from the launch catalog without marking its entire instance
   unavailable. Local CPU and RAM queues also stay out of `capacity`. Use `throttled`
   with `until` as Unix seconds from retry guidance (60 seconds by default),
-  or `exhausted` for a hard limit. Both recommend queueing. At expiry
+  or `exhausted` for a hard limit, with `until` when the notice gives a reset
+  time. Both recommend queueing. At expiry
   `probe-due` still queues while one designated owner checks recovery. Record
   `available` only after confirmation. With [resource admission](allocation.md#resource-admission-on-macos),
   the allocator can confirm an elapsed throttle from a newer successful T3
-  run on that instance. Only explicit `available` clears exhaustion. A later
-  throttle advances the signal timestamp while keeping the instance exhausted.
+  run on that instance, and it frees an exhausted instance once its `until`
+  has passed. Without `until` only explicit `available` clears exhaustion. A
+  later report without `until` keeps a known reset time. A later throttle advances the signal timestamp while keeping the instance exhausted.
   A wrapper that pins `dispatch.py` must be re-pinned to the reviewed file
   digest when deploying this change.
   The capacity CLI allows a bounded wait for concurrent allocations at

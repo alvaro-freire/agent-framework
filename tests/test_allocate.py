@@ -673,7 +673,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                               "completed_at='1970-01-01T00:00:17Z' WHERE status='failed'")
         blocked()
         self.sql(self.source, "DELETE FROM orchestration_v2_projection_runs WHERE status='unknown'")
-        self.sql(self.state, "UPDATE limits SET state='exhausted'")
+        self.sql(self.state, "UPDATE limits SET state='exhausted',until_ts=NULL")
         blocked()
         self.sql(self.state, "UPDATE limits SET state='throttled',until_ts=4102444800")
         self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
@@ -690,6 +690,41 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         with db:
             db.execute("UPDATE limits SET state='exhausted', ts=30 WHERE ts<=30")
         self.assertEqual(self.sampled("pm", "other", *args[2:])["reason"], "provider-blocked")
+
+    def test_exhausted_seat_returns_at_its_announced_reset(self):
+        self.resources()
+        args = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
+        def record(**signal):
+            proc = subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
+                                  input=json.dumps(dict(instance="codex_private", state="exhausted", **signal)),
+                                  env=self.env, text=True, capture_output=True, check=True)
+            return json.loads(proc.stdout)
+        self.assertIn("until", record()["hint"])
+        row = self.sampled(*args)
+        self.assertEqual((row["reason"], "retry_after_s" in row), ("provider-blocked", False))
+        self.assertNotIn("hint", record(until=4102444800))
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+        record()  # A second report without the time keeps the known reset.
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+        self.sql(self.state, "UPDATE limits SET until_ts=10")
+        self.assertEqual(self.sampled(*args)["action"], "spawn")
+
+    def test_primary_review_without_a_second_vendor(self):
+        self.resources()
+        flags = ["--risk", "risky", "--author", "claude", "--fresh", "--head", "a"*40]
+        first = ["review", "job", *flags, "--slot", "primary", "--no-second-vendor"]
+        self.assertEqual(self.sampled(*first)["reason"], "second-vendor-not-blocked")
+        key = hashlib.sha256(b"codex_private").hexdigest()[:32]
+        for state, until in (("throttled", 4102444800), ("available", "NULL"), ("exhausted", 10)):
+            self.sql(self.state, f"INSERT OR REPLACE INTO limits VALUES('{key}',1,'{state}',{until})")
+            self.assertEqual(self.sampled(*first)["reason"], "second-vendor-not-blocked", state)
+        self.sql(self.state, f"INSERT OR REPLACE INTO limits VALUES('{key}',1,'exhausted',NULL)")
+        self.assertEqual(self.sampled(*first[:-1])["reason"], "provider-blocked")
+        self.assertEqual(self.sampled(*first)["vendor"], "claude")
+        self.assertEqual(self.sampled("review", "job", *flags, "--slot", "adversarial")["vendor"], "claude")
+        self.assertEqual(self.sampled("review", "x", *flags, "--slot", "adversarial", "--no-second-vendor")["reason"],
+                         "no-second-vendor-is-for-primary")
+        self.assertEqual(self.sampled("pm", "x", "--risk", "small", "--no-second-vendor")["reason"], "review-only-flags")
 
     def test_scoped_model_throttle(self):
         instance = "codex_private"
@@ -749,7 +784,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     db.execute("UPDATE limits SET ts=200")
                 db.commit()
                 self.assertEqual(proc.wait(timeout=10), 0)
-                self.assertEqual(json.load(proc.stdout), {"updated": state == "exhausted"})
+                self.assertEqual(json.load(proc.stdout)["updated"], state == "exhausted")
             result = self.sampled("implement", "job", "--risk", "small", "--instance", "codex_private")
             self.assertEqual(result["reason"], "provider-blocked")
 

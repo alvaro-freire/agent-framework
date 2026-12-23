@@ -130,8 +130,14 @@ def capacity(db, req, now=None):
             return {"updated": False}
         elif prior == "exhausted":
             state, until = prior, expiry
+        if state == prior == "exhausted" and until is None and expiry is not None and expiry > now:
+            until = expiry  # A second report without the reset time must not erase it.
         db.execute("INSERT OR REPLACE INTO limits VALUES(?,?,?,?)",
                    (key, max(latest, now), state, until))
+    if state == "exhausted" and until is None:
+        return {"updated": True, "hint": "No reset time: this seat stays blocked until someone records "
+                                         "available. If the notice gives a reset time, resend with until "
+                                         "(Unix seconds)."}
     return {"updated": True}
 
 

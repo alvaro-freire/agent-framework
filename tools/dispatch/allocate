@@ -171,6 +171,17 @@ def successful_probe(name, since, now):
     return latest_success > latest_failure
 
 
+def vendor_blocked(db, pool, vendor, now):
+    """Every seat of `vendor` in the pool has a recorded limit that still holds."""
+    for name, (kind, _) in pool.items():
+        if kind != vendor:
+            continue
+        row = db.execute("SELECT state,until_ts FROM limits WHERE instance=?", (dispatch._id(name),)).fetchone()
+        if not row or row[0] != "exhausted" or (row[1] is not None and row[1] <= now):
+            return False
+    return True
+
+
 def live_load():
     try:
         return query_load()
@@ -288,7 +299,12 @@ def allocate(db, args):
         primary = "claude" if args.author == "codex" else "codex"
         if args.slot == "adversarial" and args.risk != "risky":
             return manual("adversarial-requires-risky")
-        panel = primary if args.slot == "primary" else ("codex" if primary == "claude" else "claude")
+        other = "codex" if primary == "claude" else "claude"
+        panel = primary if args.slot == "primary" else other
+        if args.no_second_vendor:
+            if args.slot != "primary":
+                return manual("no-second-vendor-is-for-primary")
+            panel = other
         if vendor and vendor != panel:
             return PIN_CONFLICT
         vendor = panel
@@ -296,7 +312,7 @@ def allocate(db, args):
         return manual("risk-policy")
     elif args.work_mode and (args.catalog is None or args.warm):
         return manual("work-mode-requires-new-launch-and-catalog")
-    elif args.author or args.slot or args.fresh:
+    elif args.author or args.slot or args.fresh or args.no_second_vendor:
         return manual("review-only-flags")
     elif args.warm and not args.instance:
         return manual("warm-requires-instance")
@@ -316,11 +332,14 @@ def allocate(db, args):
     db.execute("DELETE FROM leases WHERE expires<=?", (now,))
     if not args.key.strip():
         return manual("invalid-key")
+    if review and args.no_second_vendor and not vendor_blocked(db, pool, primary, now):
+        return manual("second-vendor-not-blocked")
     work = dispatch._id(json.dumps([args.key, args.role, (args.head or "").lower(), args.slot]))
     # Keep existing medium leases compatible. High leases never match them.
     scope = json.dumps([args.risk, args.work_mode, args.author] +
                        ([effort, args.escalate] if args.escalate else []) +
-                       (["pilot", assignment["study"], tier, effort] if assignment else []))
+                       (["pilot", assignment["study"], tier, effort] if assignment else []) +
+                       (["no-second-vendor"] if args.no_second_vendor else []))
     previous = None
     if assignment:
         db.execute("""CREATE TABLE IF NOT EXISTS pilot_routes(
@@ -366,9 +385,13 @@ def allocate(db, args):
                 # Keep the last explicit signal time. A newer exhaustion report
                 # may already be waiting behind this transaction.
                 db.execute("UPDATE limits SET state='available', until_ts=NULL WHERE instance=?", (key,))
+            elif resources and state == "exhausted" and type(until) is int and until <= now:
+                # The provider announced this reset time. A seat that is still
+                # out of quota fails once more and is recorded again.
+                db.execute("UPDATE limits SET state='available', until_ts=NULL WHERE instance=?", (key,))
             else:
                 blocked = True
-                if state == "throttled" and type(until) is int and until > now:
+                if state in ("throttled", "exhausted") and type(until) is int and until > now:
                     retries.append(until - now)
                 continue
         if resources:
@@ -537,7 +560,7 @@ allocate release LEASE""")
     parser.add_argument("--effort-pin", action=Singleton, choices=("medium", "high"))
     parser.add_argument("--escalate", action=Singleton, choices=ESCALATIONS,
                         help="verified high-capable catalog and justified high effort brief required")
-    for flag in ["warm", "fresh", "catalog", "security-review", "pilot"]:
+    for flag in ["warm", "fresh", "catalog", "security-review", "pilot", "no-second-vendor"]:
         parser.add_argument("--" + flag, action=Singleton, nargs=0)
     args = argparse.Namespace()
     try:
