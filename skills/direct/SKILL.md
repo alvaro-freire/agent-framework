@@ -174,7 +174,8 @@ Start every PM brief with "Act as the PM for <workstream>." (the `director-guard
 that line as direct work). Put these lines in it:
 
 - "Read `~/.claude/agent-framework/docs/pm-card.md`, not the long guides it links." Add the live model
-  IDs per tier, so the PM can skip `orchestrator_capabilities`.
+  IDs per tier, so the PM can skip `orchestrator_capabilities`. Don't copy the allocation, sampling
+  and review rules below into the brief: the card has them or links them.
 - Goal, scope, context (handoff, issues), done predicate, what the PM must not do, where its report goes.
   Name only the notes this PR needs.
 - Repeat Repository routing before isolated worker allocation. If T3 cannot

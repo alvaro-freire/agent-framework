@@ -25,7 +25,8 @@ Checks and reviews: T3 `watch_pull_request` in a top-level thread; elsewhere a b
 ## Managed T3 launches
 
 With a configured pool and host choice, follow
-`~/.claude/agent-framework/docs/allocation.md` before each child. Run
+`~/.claude/agent-framework/docs/allocation.md` before each child. A PM follows
+`~/.claude/agent-framework/docs/pm-card.md` instead. Run
 `~/.claude/agent-framework/tools/dispatch/allocate ROLE KEY --risk small --catalog`
 with a verified tier map on stdin
 `{"INSTANCE_ID":{"small":"LIVE_ID","normal":"LIVE_ID","top":"LIVE_ID"}}`.

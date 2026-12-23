@@ -35,7 +35,8 @@ Directors ask that host to perform setup and never launch a director themselves.
 For each managed T3 choice with a configured pool, apply
 `~/.claude/agent-framework/docs/allocation.md`. Use the [direct PM launch
 instructions](../direct/SKILL.md#pm-launch) for pins, the Claude check, release
-and `tools/dispatch/sample` requests, outcomes and skips. These standalone calls remain
+and `tools/dispatch/sample` requests, outcomes and skips. The PM itself starts
+from `~/.claude/agent-framework/docs/pm-card.md`. These standalone calls remain
 available after three own-work calls. Substitute verified live top choices and
 an opaque key. Never pass raw providers. Choose one command according to risk.
 
