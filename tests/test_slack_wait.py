@@ -109,6 +109,33 @@ class SlackWaitTests(unittest.TestCase):
         self.assertEqual(p.stdout.strip(), "UBOSS · 200.0 · ship it")
         self.assertEqual(p.returncode, 0)
 
+    def test_token_is_never_an_argument(self):
+        # Arguments show up in any process listing; the token goes in on stdin.
+        real = os.path.join(self.dir, "curl")
+        os.rename(real, os.path.join(self.dir, "curl-stub"))
+        with open(real, "w") as f:
+            f.write('#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$DIR/args"\n'
+                    '[[ " $* " != *" --config - "* ]] || cat >> "$DIR/stdin"\nexec "$DIR/curl-stub" "$@"\n')
+        os.chmod(real, 0o755)
+        self.polls(msgs(("UMANU", "102.0", "lunch?")))
+        p = self.run_wait()
+        self.assertEqual(p.returncode, 0)
+        with open(os.path.join(self.dir, "args")) as f:
+            args = f.read()
+        self.assertIn("auth.test", args)
+        self.assertIn("conversations.history", args)
+        self.assertNotIn("xoxp-test", args)
+        with open(os.path.join(self.dir, "stdin")) as f:
+            self.assertEqual(f.read(), 'header = "Authorization: Bearer xoxp-test"\n' * 2)
+
+    def test_malformed_token_is_a_clear_error(self):
+        self.polls(msgs(("UMANU", "102.0", "x")))
+        for tok in ('xoxp-a"b', "xoxp-a\\tb", "xoxp-a\nb", "xoxp-a b"):
+            p = self.run_wait(SLACK_WAIT_TOKEN=tok)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("unexpected characters", p.stdout)
+            self.assertNotIn(tok, p.stdout + p.stderr)
+
     def test_bad_regex_is_an_error(self):
         self.polls(msgs(("UMANU", "102.0", "x")))
         p = self.run_wait(SLACK_WAIT_MATCH="(")
