@@ -379,19 +379,26 @@ def allocate(db, args):
         row = db.execute("SELECT state,ts,until_ts FROM limits WHERE instance=?", (key,)).fetchone()
         if row and row[0] != "available":
             state, ts, until = row
+            wait = until
+            if state == "exhausted" and type(until) is int:
+                hold = db.execute("SELECT until_ts FROM throttles WHERE instance=?", (key,)).fetchone()
+                wait = max(until, hold[0]) if hold else until
+                if until <= now:
+                    # The provider announced this reset time. A seat that is still
+                    # out of quota fails once more and is recorded again. A
+                    # throttle that outlives the reset still has to pass.
+                    state, until = ("throttled", wait) if wait > now else ("available", None)
+                    db.execute("UPDATE limits SET state=?, until_ts=? WHERE instance=?", (state, until, key))
+                    db.execute("DELETE FROM throttles WHERE instance=?", (key,))
             if (resources and state == "throttled" and type(ts) is int and type(until) is int
                     and max(ts, until) < now and successful_probe(name, max(ts, until), now)):
                 # Keep the last explicit signal time. A newer exhaustion report
                 # may already be waiting behind this transaction.
                 db.execute("UPDATE limits SET state='available', until_ts=NULL WHERE instance=?", (key,))
-            elif state == "exhausted" and type(until) is int and until <= now:
-                # The provider announced this reset time. A seat that is still
-                # out of quota fails once more and is recorded again.
-                db.execute("UPDATE limits SET state='available', until_ts=NULL WHERE instance=?", (key,))
-            else:
+            elif state != "available":
                 blocked = True
-                if state in ("throttled", "exhausted") and type(until) is int and until > now:
-                    retries.append(until - now)
+                if state in ("throttled", "exhausted") and type(wait) is int and wait > now:
+                    retries.append(wait - now)
                 continue
         if resources:
             # Unknown model cannot establish eligibility while a pair is blocked.

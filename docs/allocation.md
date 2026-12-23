@@ -360,7 +360,8 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
    When the other vendor is out of quota, reviewer 1 of a PR still uses
    `--slot primary`, with `--no-second-vendor`. The allocator accepts it only
    while every pool seat of that vendor has a recorded `exhausted` limit. Try
-   any other authorized vendor first. Never ask for the adversarial slot twice.
+   any other authorized vendor first. For an author of a third vendor the
+   returned seat is still a non-author one, so `not_checked` needs no entry. Never ask for the adversarial slot twice.
    `manual` with `pin-conflict` means a pin contradicts the panel, another
    pin or the configured pool. Resolve that conflict without relaxing the
    constraint. For `queue`, save a handoff and wake condition. For `manual` or an error,

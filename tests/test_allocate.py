@@ -719,13 +719,51 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.sql(self.state, "UPDATE limits SET state='exhausted',until_ts=10")
         record(state="throttled", until=4102444800)
         self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
-        # Before the reset the seat stays exhausted, up to the later of both times.
-        for reset, wait in ((4102444800, 4102444900), (4102444900, 4102444800)):
-            record(until=reset)
-            record(state="throttled", until=wait)
+
+    def test_throttle_and_exhaustion_are_kept_apart(self):
+        far, reset = 4102444800, 4102444000
+        review = ["review", "job", "--risk", "risky", "--author", "claude", "--fresh", "--head", "a"*40,
+                  "--slot", "primary", "--no-second-vendor"]
+        pm = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
+        def record(state, until=None):
+            subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
+                           input=json.dumps(dict(instance="codex_private", state=state, until=until)),
+                           env=self.env, text=True, capture_output=True, check=True)
+        def rows(table):
             with sqlite3.connect(self.state) as db:
-                self.assertEqual(db.execute("SELECT state,until_ts FROM limits").fetchall(),
-                                 [("exhausted", 4102444900)])
+                return db.execute(f"SELECT * FROM {table}").fetchall()
+        orders = {"throttle last": [("exhausted", reset), ("throttled", far)],
+                  "throttle first": [("throttled", far), ("exhausted", reset)],
+                  "reset repeated": [("throttled", far), ("exhausted", reset), ("exhausted", None)]}
+        for enabled in (True, False):
+            for name, signals in orders.items():
+                with self.subTest(name, resources=enabled):
+                    self.resources(enabled)
+                    record("available")
+                    for signal in signals:
+                        record(*signal)
+                    # Only the quota reset is in the row that the review exception reads.
+                    self.assertEqual(rows("limits")[0][2:], ("exhausted", reset))
+                    if enabled:
+                        self.assertGreater(self.sampled(*pm)["retry_after_s"], reset - time.time() + 700)
+                    self.assertEqual(self.sampled(*review)["vendor"], "claude")
+                    self.sql(self.state, "DELETE FROM leases; UPDATE limits SET until_ts=10")
+                    # Quota is back but the throttle holds: no exception, and no launch.
+                    self.assertEqual(self.sampled(*review)["reason"], "second-vendor-not-blocked")
+                    self.assertEqual(self.sampled(*pm)["action"], "queue")
+                    self.assertEqual((rows("limits")[0][2:], rows("throttles")), (("throttled", far), []))
+                    self.assertEqual(self.sampled(*pm)["action"], "queue")
+            # A throttle that ends before the reset adds nothing, and `available` clears both.
+            for finish in ("reset", "available"):
+                record("exhausted", reset)
+                record("throttled", int(time.time()) + 60)
+                if finish == "available":
+                    record("available")
+                    self.assertEqual(rows("throttles"), [])
+                else:
+                    self.sql(self.state, "UPDATE limits SET until_ts=10; UPDATE throttles SET until_ts=5")
+                self.assertEqual(self.sampled(*pm)["action"], "spawn", finish)
+                self.sql(self.state, "DELETE FROM leases")
 
     def test_primary_review_without_a_second_vendor(self):
         self.resources()
