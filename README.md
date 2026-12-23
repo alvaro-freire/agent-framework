@@ -31,6 +31,7 @@ Reviews and small implementation work off the local machine: [docs/claude-cloud.
 | [`tools/dispatch/task-outcomes`](docs/delivery-report.md#task-outcomes) | Private implementation and closure counts |
 | [`tools/dev-check`](docs/efficient-workflow.md#local-dev-servers) | Supervised frontend checks with automatic shutdown |
 | [`tools/compact-log` and `tools/review-packet`](docs/efficient-workflow.md) | Bounded test diagnostics and commit-pinned review summaries |
+| [`docs/pm-card.md`](docs/pm-card.md) | One page with what a PM needs, instead of the long guides |
 | [`tools/pm-state`](docs/pm-state.md) and [`tools/pm-health`](tools/pm-health) | PR events, PM rotation and read-only recovery diagnostics |
 | [`tools/dispatch/measure`](docs/measurement.md) and [`tools/dispatch/delivery-report`](docs/delivery-report.md) | Local child usage and daily implementation outcomes with coverage |
 | [`tools/dispatch/pilot.py`](tools/dispatch/pilot.py) | [Feasibility pilot](docs/pilot.md), disabled by default |

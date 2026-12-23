@@ -101,7 +101,7 @@ in about five lines. The PM opens the report only when the verdict is not `pass`
 ## Handoff rules
 
 - Director: restart daily (end of day), not for token count.
-- Follow [PM state](pm-state.md) to save checkpoints before waiting or
+- PMs start from the [PM card](pm-card.md). Follow [PM state](pm-state.md) to save checkpoints before waiting or
   handing off. At 180000 active context tokens arrange a fresh PM via
   allocation. A documented atomic step can defer once. On compaction reread
   the saved checkpoint. Carry active keys and original director queue IDs

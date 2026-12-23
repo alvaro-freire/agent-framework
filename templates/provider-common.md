@@ -18,6 +18,8 @@ Both hosts share framework files under `~/.claude`. Use the host's available
 tools and enforce the same rules even without hooks. Follow
 `~/.claude/agent-framework/docs/efficient-workflow.md` and, before each managed
 T3 choice with an enabled pool, `~/.claude/agent-framework/docs/allocation.md`.
+PMs read `~/.claude/agent-framework/docs/pm-card.md` first. It replaces a full
+read of the guides named here: open one only for the case the card links.
 Only `spawn` permits launch with its exact target. Release on handoff or failure.
 The one exception is `~/.claude/agent-framework/docs/claude-cloud.md`, for Claude
 review slots and SMALL implementation queued by a `resource-*` reason.

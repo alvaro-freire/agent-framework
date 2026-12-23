@@ -10,7 +10,8 @@ Make sure every workstream reaches completion, or escalate the blocker through t
 
 ## Your only children are PMs
 
-Start one PM per workstream with T3 `delegate_task`: a separate session with its own context window and
+Give each PM one PR, or two that depend on each other: a PM with more spends its context on
+handoffs. Start it with T3 `delegate_task`: a separate session with its own context window and
 thread, restartable from its handoff, alive when you are gone. Never start workers yourself: no `Agent`
 subagent of any type (`implementer`, `reviewer`, `scout`, `general-purpose`), no worker `delegate_task`.
 If T3 is unavailable, record the missing PM capability and wake condition.
@@ -172,7 +173,10 @@ Finish with a check of the whole result against the spec, from the PMs' verdicts
 Start every PM brief with "Act as the PM for <workstream>." (the `director-guard` hook treats a launch without
 that line as direct work). Put these lines in it:
 
+- "Read `~/.claude/agent-framework/docs/pm-card.md`, not the long guides it links." Add the live model
+  IDs per tier, so the PM can skip `orchestrator_capabilities`.
 - Goal, scope, context (handoff, issues), done predicate, what the PM must not do, where its report goes.
+  Name only the notes this PR needs.
 - Repeat Repository routing before isolated worker allocation. If T3 cannot
   isolate the target repo, the PM makes its own worktree. Require workers
   to verify the assigned root, remote and base before edits. Report mismatches.
