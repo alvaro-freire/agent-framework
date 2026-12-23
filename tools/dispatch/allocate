@@ -172,14 +172,13 @@ def successful_probe(name, since, now):
 
 
 def vendor_blocked(db, pool, vendor, now):
-    """Every seat of `vendor` in the pool has a recorded limit that still holds."""
-    for name, (kind, _) in pool.items():
-        if kind != vendor:
-            continue
+    """The pool has seats of `vendor` and each has a recorded limit that still holds."""
+    seats = [name for name, (kind, _) in pool.items() if kind == vendor]
+    for name in seats:
         row = db.execute("SELECT state,until_ts FROM limits WHERE instance=?", (dispatch._id(name),)).fetchone()
         if not row or row[0] != "exhausted" or (row[1] is not None and row[1] <= now):
             return False
-    return True
+    return bool(seats)
 
 
 def live_load():
@@ -385,7 +384,7 @@ def allocate(db, args):
                 # Keep the last explicit signal time. A newer exhaustion report
                 # may already be waiting behind this transaction.
                 db.execute("UPDATE limits SET state='available', until_ts=NULL WHERE instance=?", (key,))
-            elif resources and state == "exhausted" and type(until) is int and until <= now:
+            elif state == "exhausted" and type(until) is int and until <= now:
                 # The provider announced this reset time. A seat that is still
                 # out of quota fails once more and is recorded again.
                 db.execute("UPDATE limits SET state='available', until_ts=NULL WHERE instance=?", (key,))

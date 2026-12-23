@@ -452,7 +452,7 @@ class Allocate(unittest.TestCase):
             return json.loads(subprocess.check_output(args, input=json.dumps(catalog).encode(), env=self.env))
         for state in ("exhausted", "throttled", "available"):
             subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
-                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=1)),
+                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=None if state == "exhausted" else 1)),
                            env=self.env, text=True, capture_output=True, check=True)
             self.assertEqual(choose("normal")["action"], "queue")
             self.assertEqual(choose("top")["action"], "spawn" if state == "available" else "queue")
@@ -461,7 +461,7 @@ class Allocate(unittest.TestCase):
         opts = ["--risk", "small", "--instance", "claudeAgent_2"]
         for state in ("exhausted", "throttled", "available"):
             subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
-                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=1)),
+                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=None if state == "exhausted" else 1)),
                            env=self.env, text=True, capture_output=True, check=True)
             result = self.cli("design", "a", *opts)
             self.assertEqual(result["action"], "spawn" if state == "available" else "queue")
@@ -696,7 +696,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         args = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
         def record(**signal):
             proc = subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
-                                  input=json.dumps(dict(instance="codex_private", state="exhausted", **signal)),
+                                  input=json.dumps({"instance": "codex_private", "state": "exhausted", **signal}),
                                   env=self.env, text=True, capture_output=True, check=True)
             return json.loads(proc.stdout)
         self.assertIn("until", record()["hint"])
@@ -706,8 +706,23 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
         record()  # A second report without the time keeps the known reset.
         self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
-        self.sql(self.state, "UPDATE limits SET until_ts=10")
-        self.assertEqual(self.sampled(*args)["action"], "spawn")
+        for enabled in (True, False):
+            self.resources(enabled)
+            self.sql(self.state, "UPDATE limits SET state='exhausted',until_ts=10")
+            self.assertEqual(self.sampled(*args)["action"], "spawn", enabled)
+            self.sql(self.state, "DELETE FROM leases")
+        self.resources()
+        # A throttle after the elapsed reset is a new wait, not part of the old limit.
+        self.sql(self.state, "UPDATE limits SET state='exhausted',until_ts=10")
+        record(state="throttled", until=4102444800)
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+        # Before the reset the seat stays exhausted, up to the later of both times.
+        for reset, wait in ((4102444800, 4102444900), (4102444900, 4102444800)):
+            record(until=reset)
+            record(state="throttled", until=wait)
+            with sqlite3.connect(self.state) as db:
+                self.assertEqual(db.execute("SELECT state,until_ts FROM limits").fetchall(),
+                                 [("exhausted", 4102444900)])
 
     def test_primary_review_without_a_second_vendor(self):
         self.resources()
@@ -725,6 +740,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self.sampled("review", "x", *flags, "--slot", "adversarial", "--no-second-vendor")["reason"],
                          "no-second-vendor-is-for-primary")
         self.assertEqual(self.sampled("pm", "x", "--risk", "small", "--no-second-vendor")["reason"], "review-only-flags")
+        # A pool without the required vendor shows no limit, so it is no exception.
+        self.sql(self.state, "DELETE FROM limits")
+        config = json.loads(self.pool.read_text())
+        config["instances"] = [seat for seat in config["instances"] if seat["vendor"] == "claude"]
+        self.pool.write_text(json.dumps(config))
+        self.assertEqual(self.sampled(*first)["reason"], "second-vendor-not-blocked")
 
     def test_scoped_model_throttle(self):
         instance = "codex_private"

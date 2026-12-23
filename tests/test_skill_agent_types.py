@@ -99,7 +99,7 @@ class ReviewRouting(unittest.TestCase):
                 self.assertRegex(
                     fallback,
                     r"next available non-author vendor.*?Only when every non-author vendor is "
-                    r"exhausted.*?fresh adversarial reviewer of the author's vendor.*?"
+                    r"exhausted.*?fresh reviewer of the author's vendor.*?"
                     r"reviewer 1.*?only then.*?\"no second vendor\".*?`not_checked`",
                 )
 

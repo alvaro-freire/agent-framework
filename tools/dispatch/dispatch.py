@@ -128,8 +128,10 @@ def capacity(db, req, now=None):
                 return {"updated": False}
         elif now < latest:
             return {"updated": False}
-        elif prior == "exhausted":
-            state, until = prior, expiry
+        elif prior == "exhausted" and (expiry is None or expiry > now):
+            # Still out of quota: keep it, up to the later of both times. After
+            # the announced reset the throttle is news and is stored as sent.
+            state, until = prior, expiry and max(expiry, until)
         if state == prior == "exhausted" and until is None and expiry is not None and expiry > now:
             until = expiry  # A second report without the reset time must not erase it.
         db.execute("INSERT OR REPLACE INTO limits VALUES(?,?,?,?)",
