@@ -20,6 +20,8 @@ if [ -z "$tok" ]; then
   svc="${svc:-slack-wait-token}"
   tok=$(security find-generic-password -s "$svc" -w 2>/dev/null) || { echo "error: no Slack token (set SLACK_WAIT_TOKEN or Keychain service $svc)"; exit 2; }
 fi
+# A quote, backslash or newline would change the curl config below.
+case "$tok" in *[!A-Za-z0-9._-]*) echo "error: the Slack token has unexpected characters"; exit 2;; esac
 # The header goes in on stdin: any process listing shows the arguments of curl,
 # and printf is a shell builtin, so it never becomes a process.
 api() { printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -s --max-time 20 --config - "https://slack.com/api/$1"; }

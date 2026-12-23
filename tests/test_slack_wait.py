@@ -128,6 +128,14 @@ class SlackWaitTests(unittest.TestCase):
         with open(os.path.join(self.dir, "stdin")) as f:
             self.assertEqual(f.read(), 'header = "Authorization: Bearer xoxp-test"\n' * 2)
 
+    def test_malformed_token_is_a_clear_error(self):
+        self.polls(msgs(("UMANU", "102.0", "x")))
+        for tok in ('xoxp-a"b', "xoxp-a\\tb", "xoxp-a\nb", "xoxp-a b"):
+            p = self.run_wait(SLACK_WAIT_TOKEN=tok)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("unexpected characters", p.stdout)
+            self.assertNotIn(tok, p.stdout + p.stderr)
+
     def test_bad_regex_is_an_error(self):
         self.polls(msgs(("UMANU", "102.0", "x")))
         p = self.run_wait(SLACK_WAIT_MATCH="(")
