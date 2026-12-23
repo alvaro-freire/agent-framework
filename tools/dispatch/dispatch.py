@@ -69,6 +69,8 @@ def open_db():
             instance TEXT PRIMARY KEY, ts INTEGER, state TEXT, until_ts INTEGER);
         CREATE TABLE IF NOT EXISTS explicit_limits(
             instance TEXT PRIMARY KEY, exhausted_ts INTEGER, available_ts INTEGER);
+        CREATE TABLE IF NOT EXISTS throttles(
+            instance TEXT PRIMARY KEY, ts INTEGER, until_ts INTEGER);
         CREATE TABLE IF NOT EXISTS outcomes(
             id TEXT, ts INTEGER, result TEXT, fresh INTEGER, elapsed INTEGER,
             PRIMARY KEY(id, result));
@@ -105,7 +107,10 @@ def capacity(db, req, now=None):
     until = _number(req.get("until"))
     if state == "throttled" and until is None:
         until = now + 60
+    if state == "exhausted" and until is not None and until <= now:
+        until = None  # Not a reset time still to come, such as a number of seconds to wait.
     key = _id(req["instance"])
+    hold = None  # A throttle on an exhausted seat, kept apart from the quota reset.
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT ts,state,until_ts FROM limits WHERE instance=?", (key,)).fetchone()
@@ -127,11 +132,33 @@ def capacity(db, req, now=None):
             if now < previous or (state == "available" and now < latest):
                 return {"updated": False}
         elif now < latest:
-            return {"updated": False}
-        elif prior == "exhausted":
-            state, until = prior, expiry
+            # A throttle reported just before the exhaustion still counts,
+            # whichever of the two was written first.
+            if prior != "exhausted" or available >= now or (expiry is not None and expiry <= now):
+                return {"updated": False}
+            return {"updated": bool(db.execute(
+                "INSERT INTO throttles VALUES(?,?,?) ON CONFLICT(instance) DO UPDATE SET "
+                "ts=excluded.ts, until_ts=excluded.until_ts WHERE excluded.ts>=throttles.ts",
+                (key, now, until)).rowcount)}
+        elif prior == "exhausted" and (expiry is None or expiry > now):
+            # Still out of quota. After the announced reset, the throttle
+            # replaces the elapsed limit instead.
+            hold, state, until = until, prior, expiry
+        if state == prior == "exhausted" and until is None and expiry is not None and expiry > now:
+            until = expiry  # A second report without the reset time must not erase it.
+        if state == "exhausted" and prior == "throttled":
+            hold = expiry
+        if hold is not None:
+            db.execute("INSERT OR REPLACE INTO throttles VALUES(?,?,?)",
+                       (key, latest if prior == "throttled" else now, hold))
+        elif state != "exhausted":
+            db.execute("DELETE FROM throttles WHERE instance=?", (key,))
         db.execute("INSERT OR REPLACE INTO limits VALUES(?,?,?,?)",
                    (key, max(latest, now), state, until))
+    if state == "exhausted" and until is None:
+        return {"updated": True, "hint": "No future reset time: this seat stays blocked until someone records "
+                                         "available. If the notice gives a reset time, resend with until "
+                                         "(Unix seconds)."}
     return {"updated": True}
 
 

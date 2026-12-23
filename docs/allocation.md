@@ -188,8 +188,8 @@ the host and measurement availability before trying again.
 Persist the work key, constraints, reason and wake condition. Use one wake
 on capacity change or child completion, or one bounded host wake if supported.
 Respect provider timing and any `retry_after_s` (15 seconds for resource
-queues). With resource admission, `provider-blocked` calls for verified
-recovery and `no-eligible-instance` calls for a change in eligible choices.
+queues). With resource admission, `provider-blocked` without `retry_after_s`
+calls for verified recovery and `no-eligible-instance` calls for a change in eligible choices.
 On wake reconcile existing work, refresh eligibility and retry preflight
 once. The next eligible attempt
 automatically reassesses resources. If still blocked or no wake is available,
@@ -341,14 +341,17 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
    no exact approved mapping exists, release and queue. Never guess a model.
 4. Launch once before `expires` (Unix seconds), release with the returned
    lease when T3 records the launch or it is abandoned. Release also on error.
-   Never retry an exhausted seat automatically. For confirmed model-specific
+   Never retry an exhausted seat before its recorded reset time. For confirmed model-specific
    saturation, [record the affected model](#model-specific-saturation)
    and omit it from the live map. Keep any required pin
    and tier. Such a failure alone cannot justify blocking a subscription or
    using a review exception. Log confirmed instance limits with [capacity](dispatch.md).
-   Send `{"instance":"INSTANCE_ID","state":"exhausted"}` on stdin to
-   `~/.claude/agent-framework/tools/dispatch/agent-dispatch capacity`, replacing
-   the ID. Send state `available` only after verified recovery.
+   Send `{"instance":"INSTANCE_ID","state":"exhausted","until":UNIX_SECONDS}` on
+   stdin to `~/.claude/agent-framework/tools/dispatch/agent-dispatch capacity`,
+   replacing the ID. Take `until` from the reset time in the notice: the seat
+   takes work again at that time without another step. Leave `until` out only
+   when the notice gives no time. Then the seat stays blocked until someone sends
+   state `available` after verified recovery.
    A launch lease expires in 120 seconds. It covers concurrent dispatch, not
    the whole task. Check existing work before allocating again. For `join`,
    locate the in-flight task, verify scope and follow host wait instructions.
@@ -395,14 +398,16 @@ Repeated flags (except `--available`) and duplicate JSON keys are rejected.
 A missing active instance ID makes accounting unreliable and returns manual.
 Queued jobs count until reconciled. This snapshot cannot account for
 external clients or measure quota. Unknown
-headroom remains unknown. Normally blocked instances require a confirmed
-`available` signal. With resource admission enabled, the allocator can also
+headroom remains unknown. An exhausted instance recorded with `until` takes
+work again at that time, with or without resource admission, unless a throttle on it
+ends later. Then it is a throttled instance from the reset on. Other blocked
+instances normally require a confirmed `available` signal. With resource admission enabled, the allocator can also
 clear an elapsed throttle after verifying a completed T3 run on the same
 instance that started after the throttle deadline and any newer failure.
 Cancelled and rolled-back runs supply no evidence either way. Missing or
-ambiguous terminal evidence keeps the throttle in place. Time alone is
-insufficient. Explicit exhaustion remains in effect through subsequent
-throttles and successful runs until confirmed `available`. The private
+ambiguous terminal evidence keeps the throttle in place. Time alone never
+clears a throttle. Exhaustion recorded without `until` remains in effect
+through later throttles and successful runs until confirmed `available`. The private
 shadow database holds temporary hashed lease,
 model, instance and work IDs, vendor and expiry. Expired records clear on allocation.
 

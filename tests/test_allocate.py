@@ -444,6 +444,94 @@ class Allocate(unittest.TestCase):
         self.assertEqual(self.cli("review", "pr", "--risk", "small", "--author", "claude",
                                   "--fresh", "--slot", "primary", "--head", "a"*40)["action"], "queue")
 
+    def test_exhausted_seat_returns_at_its_announced_reset(self):
+        self.resources()
+        args = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
+        def record(**signal):
+            proc = subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
+                                  input=json.dumps({"instance": "codex_private", "state": "exhausted", **signal}),
+                                  env=self.env, text=True, capture_output=True, check=True)
+            return json.loads(proc.stdout)
+        self.assertIn("until", record()["hint"])
+        self.assertIn("until", record(until=3600)["hint"])
+        row = self.sampled(*args)
+        self.assertEqual((row["reason"], "retry_after_s" in row), ("provider-blocked", False))
+        self.assertNotIn("hint", record(until=4102444800))
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+        self.assertNotIn("hint", record(until=3600))  # Seconds to wait, not a time: the known reset stays.
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+        record()  # A second report without the time keeps the known reset.
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+        for enabled in (True, False):
+            self.resources(enabled)
+            self.sql(self.state, "UPDATE limits SET state='exhausted',until_ts=10")
+            self.assertEqual(self.sampled(*args)["action"], "spawn", enabled)
+            self.sql(self.state, "DELETE FROM leases")
+        self.resources()
+        # A throttle after the elapsed reset is a new wait, not part of the old limit.
+        self.sql(self.state, "UPDATE limits SET state='exhausted',until_ts=10")
+        record(state="throttled", until=4102444800)
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+
+    def test_throttle_and_exhaustion_are_kept_apart(self):
+        far, reset = 4102444800, 4102444000
+        pm = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
+        def record(state, until=None):
+            subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
+                           input=json.dumps(dict(instance="codex_private", state=state, until=until)),
+                           env=self.env, text=True, capture_output=True, check=True)
+        def rows(table):
+            with sqlite3.connect(self.state) as db:
+                return db.execute(f"SELECT * FROM {table}").fetchall()
+        orders = {"throttle last": [("exhausted", reset), ("throttled", far)],
+                  "throttle first": [("throttled", far), ("exhausted", reset)],
+                  "reset repeated": [("throttled", far), ("exhausted", reset), ("exhausted", None)]}
+        for enabled in (True, False):
+            for name, signals in orders.items():
+                with self.subTest(name, resources=enabled):
+                    self.resources(enabled)
+                    record("available")
+                    for signal in signals:
+                        record(*signal)
+                    # The row holds only the quota reset.
+                    self.assertEqual(rows("limits")[0][2:], ("exhausted", reset))
+                    if enabled:
+                        self.assertGreater(self.sampled(*pm)["retry_after_s"], reset - time.time() + 700)
+                    self.sql(self.state, "UPDATE limits SET until_ts=10")
+                    # Quota is back but the throttle holds: no launch.
+                    self.assertEqual(self.sampled(*pm)["action"], "queue")
+                    self.assertEqual((rows("limits")[0][2:], rows("throttles")), (("throttled", far), []))
+                    self.assertEqual(self.sampled(*pm)["action"], "queue")
+            # A throttle that ends before the reset adds nothing, and `available` clears both.
+            for finish in ("reset", "available"):
+                record("exhausted", reset)
+                record("throttled", int(time.time()) + 60)
+                if finish == "available":
+                    record("available")
+                    self.assertEqual(rows("throttles"), [])
+                else:
+                    self.sql(self.state, "UPDATE limits SET until_ts=10; UPDATE throttles SET until_ts=5")
+                self.assertEqual(self.sampled(*pm)["action"], "spawn", finish)
+                self.sql(self.state, "DELETE FROM leases")
+
+    def test_elapsed_throttle_after_the_reset_needs_recovery(self):
+        # The answer must not depend on a call that landed between both times.
+        pm = ["pm", "job", "--risk", "small", "--instance", "codex_private"]
+        key = hashlib.sha256(b"codex_private").hexdigest()[:32]
+        for enabled in (True, False):
+            self.resources(enabled)
+            for between in (True, False):
+                with self.subTest(resources=enabled, between=between):
+                    self.sampled(*pm[:1], "other", *pm[2:])  # Creates the tables.
+                    self.sql(self.state, f"""DELETE FROM leases;
+                        INSERT OR REPLACE INTO limits VALUES('{key}',5,'exhausted',10);
+                        INSERT OR REPLACE INTO throttles VALUES('{key}',5,{4102444800 if between else 20})""")
+                    if between:
+                        self.assertEqual(self.sampled(*pm)["action"], "queue")
+                        self.sql(self.state, "UPDATE limits SET until_ts=20")
+                    self.assertEqual(self.sampled(*pm)["action"], "queue")
+                    self.sql(self.state, "UPDATE limits SET state='available'")
+
     def test_advisory_pm_still_requires_capacity_recovery_and_live_tier(self):
         self.set_advisory(True)
         args = [sys.executable, "-IB", TOOL, "pm", "job", "--risk", "small", "--catalog"]
@@ -452,7 +540,7 @@ class Allocate(unittest.TestCase):
             return json.loads(subprocess.check_output(args, input=json.dumps(catalog).encode(), env=self.env))
         for state in ("exhausted", "throttled", "available"):
             subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
-                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=1)),
+                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=None if state == "exhausted" else 1)),
                            env=self.env, text=True, capture_output=True, check=True)
             self.assertEqual(choose("normal")["action"], "queue")
             self.assertEqual(choose("top")["action"], "spawn" if state == "available" else "queue")
@@ -461,7 +549,7 @@ class Allocate(unittest.TestCase):
         opts = ["--risk", "small", "--instance", "claudeAgent_2"]
         for state in ("exhausted", "throttled", "available"):
             subprocess.run([sys.executable, TOOL.with_name("agent-dispatch"), "capacity"],
-                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=1)),
+                           input=json.dumps(dict(instance="claudeAgent_2", state=state, until=None if state == "exhausted" else 1)),
                            env=self.env, text=True, capture_output=True, check=True)
             result = self.cli("design", "a", *opts)
             self.assertEqual(result["action"], "spawn" if state == "available" else "queue")
@@ -673,7 +761,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                               "completed_at='1970-01-01T00:00:17Z' WHERE status='failed'")
         blocked()
         self.sql(self.source, "DELETE FROM orchestration_v2_projection_runs WHERE status='unknown'")
-        self.sql(self.state, "UPDATE limits SET state='exhausted'")
+        self.sql(self.state, "UPDATE limits SET state='exhausted',until_ts=NULL")
         blocked()
         self.sql(self.state, "UPDATE limits SET state='throttled',until_ts=4102444800")
         self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
@@ -749,7 +837,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     db.execute("UPDATE limits SET ts=200")
                 db.commit()
                 self.assertEqual(proc.wait(timeout=10), 0)
-                self.assertEqual(json.load(proc.stdout), {"updated": state == "exhausted"})
+                self.assertEqual(json.load(proc.stdout)["updated"], state == "exhausted")
             result = self.sampled("implement", "job", "--risk", "small", "--instance", "codex_private")
             self.assertEqual(result["reason"], "provider-blocked")
 

@@ -103,6 +103,24 @@ class Dispatch(unittest.TestCase):
         self.assertFalse(signal("exhausted", 130))
         self.assertEqual(current(), ("throttled", 140, 200))
 
+    def test_delayed_throttle_behind_an_exhaustion_is_kept(self):
+        def play(name, *signals):
+            got = [dispatch.capacity(self.db, dict(instance=name, state=s, until=u), t)["updated"]
+                   for s, t, u in signals]
+            key = (dispatch._id(name),)
+            return (got, self.db.execute("SELECT state,until_ts FROM limits WHERE instance=?", key).fetchone(),
+                    self.db.execute("SELECT ts,until_ts FROM throttles WHERE instance=?", key).fetchall())
+        quota, wait = ("exhausted", 110, 500), ("throttled", 100, 2000)
+        end = (("exhausted", 500), [(100, 2000)])
+        self.assertEqual(play("a", quota, wait), ([True, True], *end))
+        self.assertEqual(play("b", wait, quota), ([True, True], *end))
+        # An older throttle never replaces a newer one, nor comes back after a newer release.
+        self.assertEqual(play("c", ("throttled", 120, 3000), quota, wait),
+                         ([True, True, False], ("exhausted", 500), [(120, 3000)]))
+        self.assertEqual(play("d", ("available", 105, None), quota, wait),
+                         ([True, True, False], ("exhausted", 500), []))
+        self.assertEqual(play("e", quota, wait, ("available", 130, None)), ([True] * 3, ("available", None), []))
+
     def test_legacy_capacity_without_explicit_history(self):
         for state in ("available", "throttled", "exhausted"):
             key = dispatch._id(state)
