@@ -700,9 +700,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                   env=self.env, text=True, capture_output=True, check=True)
             return json.loads(proc.stdout)
         self.assertIn("until", record()["hint"])
+        self.assertIn("until", record(until=3600)["hint"])
         row = self.sampled(*args)
         self.assertEqual((row["reason"], "retry_after_s" in row), ("provider-blocked", False))
         self.assertNotIn("hint", record(until=4102444800))
+        self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
+        self.assertNotIn("hint", record(until=3600))  # Seconds to wait, not a time: the known reset stays.
         self.assertGreater(self.sampled(*args)["retry_after_s"], 0)
         record()  # A second report without the time keeps the known reset.
         self.assertGreater(self.sampled(*args)["retry_after_s"], 0)

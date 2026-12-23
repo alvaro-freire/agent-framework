@@ -53,7 +53,8 @@ for examples so they stay out of real measurements.
   the allocator can confirm an elapsed throttle from a newer successful T3
   run on that instance, and it frees an exhausted instance once its `until`
   has passed. Without `until` only explicit `available` clears exhaustion. A
-  later report without `until` keeps a known reset time. A later throttle advances the signal timestamp while keeping the instance exhausted.
+  later report without `until` keeps a known reset time. An `until` that is not
+  in the future counts as missing. A later throttle advances the signal timestamp while keeping the instance exhausted.
   A wrapper that pins `dispatch.py` must be re-pinned to the reviewed file
   digest when deploying this change.
   The capacity CLI allows a bounded wait for concurrent allocations at

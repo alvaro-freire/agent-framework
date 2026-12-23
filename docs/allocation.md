@@ -380,8 +380,8 @@ medium effort. `implementer` is accepted as `implement` with the same lease
 identity. Use `extract` for scoped scout work and `review` for reviewers. Unknown work stays manual. Review
 requires a full head, known author, fresh context and a named slot. Primary
 always crosses vendors. Adversarial requires risky and uses the other vendor
-from primary. Run both required slots independently. Quota exceptions need
-separate panel adjudication. An allocation is never a review verdict.
+from primary. Run both required slots independently. The only quota exception
+is `--no-second-vendor` on the primary slot, described in the caller protocol. An allocation is never a review verdict.
 
 The allocator prefers spare capacity, then the lowest occupied fraction of
 slots. For a PM tie, the lowest hash of the stable opaque work key paired

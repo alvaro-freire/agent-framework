@@ -66,7 +66,7 @@ Classify the PR first and record it in one line (for example `RISKY: (b) hooks/`
   context and the adversarial brief. That is a documented exception, not a quota
   fallback: it adds nothing to `not_checked`.
   - Claude author: Astra + a fresh adversarial Claude (`Agent`, `subagent_type: reviewer`).
-  - Codex author: Claude Opus + a fresh adversarial Astra if available, else a second fresh adversarial Claude.
+  - Codex author: Claude Opus + a fresh adversarial Astra if available, else a second fresh Claude with the adversarial brief.
   - Other author vendor: Astra + a fresh adversarial Claude.
   - Reviewer 1 uses the `correctness` brief: inputs or states that give wrong output,
     crash, lose data or leak secrets; the rollback path; run the touched tests; and

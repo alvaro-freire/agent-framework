@@ -105,6 +105,8 @@ def capacity(db, req, now=None):
     until = _number(req.get("until"))
     if state == "throttled" and until is None:
         until = now + 60
+    if state == "exhausted" and until is not None and until <= now:
+        until = None  # Not a reset time still to come, such as a number of seconds to wait.
     key = _id(req["instance"])
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -137,7 +139,7 @@ def capacity(db, req, now=None):
         db.execute("INSERT OR REPLACE INTO limits VALUES(?,?,?,?)",
                    (key, max(latest, now), state, until))
     if state == "exhausted" and until is None:
-        return {"updated": True, "hint": "No reset time: this seat stays blocked until someone records "
+        return {"updated": True, "hint": "No future reset time: this seat stays blocked until someone records "
                                          "available. If the notice gives a reset time, resend with until "
                                          "(Unix seconds)."}
     return {"updated": True}
