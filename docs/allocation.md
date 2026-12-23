@@ -357,6 +357,11 @@ echo '{"INSTANCE_ID":{"top":"LIVE_ID"}}' | ~/.claude/agent-framework/tools/dispa
    locate the in-flight task, verify scope and follow host wait instructions.
    A conflicting pin, filter or catalog on the same live lease gives
    `manual` with `existing-lease`. Reconcile that launch before doing more work.
+   When the other vendor is out of quota, reviewer 1 of a PR still uses
+   `--slot primary`, with `--no-second-vendor`. The allocator accepts it only
+   while every pool seat of that vendor has a recorded `exhausted` limit. Try
+   any other authorized vendor first. For an author of a third vendor the
+   returned seat is still a non-author one, so `not_checked` needs no entry. Never ask for the adversarial slot twice.
    `manual` with `pin-conflict` means a pin contradicts the panel, another
    pin or the configured pool. Resolve that conflict without relaxing the
    constraint. For `queue`, save a handoff and wake condition. For `manual` or an error,
@@ -376,8 +381,8 @@ medium effort. `implementer` is accepted as `implement` with the same lease
 identity. Use `extract` for scoped scout work and `review` for reviewers. Unknown work stays manual. Review
 requires a full head, known author, fresh context and a named slot. Primary
 always crosses vendors. Adversarial requires risky and uses the other vendor
-from primary. Run both required slots independently. Quota exceptions need
-separate panel adjudication. An allocation is never a review verdict.
+from primary. Run both required slots independently. The only quota exception
+is `--no-second-vendor` on the primary slot, described in the caller protocol. An allocation is never a review verdict.
 
 The allocator prefers spare capacity, then the lowest occupied fraction of
 slots. For a PM tie, the lowest hash of the stable opaque work key paired

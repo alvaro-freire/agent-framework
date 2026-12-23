@@ -79,8 +79,8 @@ class ReviewRouting(unittest.TestCase):
                 )
         self.assertIn("Other author vendor (Cursor, Grok, ...): Astra.", small)
         self.assertIn("Other author vendor: Astra + a fresh adversarial Claude.", risky)
-        self.assertIn("else a second fresh adversarial Claude", risky)
-        self.assertIn("A second fresh adversarial Claude (documented exception", self.routing)
+        self.assertIn("else a second fresh Claude with the adversarial brief", risky)
+        self.assertIn("A second fresh Claude with the adversarial brief (documented exception", self.routing)
         self.assertIn("Reviewer 1: Astra. RISKY adds a fresh adversarial Claude", self.routing)
 
     def test_risky_exception_and_quota_fallback_are_distinct(self):
@@ -99,7 +99,7 @@ class ReviewRouting(unittest.TestCase):
                 self.assertRegex(
                     fallback,
                     r"next available non-author vendor.*?Only when every non-author vendor is "
-                    r"exhausted.*?fresh adversarial reviewer of the author's vendor.*?"
+                    r"exhausted.*?fresh reviewer of the author's vendor.*?"
                     r"reviewer 1.*?only then.*?\"no second vendor\".*?`not_checked`",
                 )
 

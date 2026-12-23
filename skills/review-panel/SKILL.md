@@ -66,7 +66,7 @@ Classify the PR first and record it in one line (for example `RISKY: (b) hooks/`
   context and the adversarial brief. That is a documented exception, not a quota
   fallback: it adds nothing to `not_checked`.
   - Claude author: Astra + a fresh adversarial Claude (`Agent`, `subagent_type: reviewer`).
-  - Codex author: Claude Opus + a fresh adversarial Astra if available, else a second fresh adversarial Claude.
+  - Codex author: Claude Opus + a fresh adversarial Astra if available, else a second fresh Claude with the adversarial brief.
   - Other author vendor: Astra + a fresh adversarial Claude.
   - Reviewer 1 uses the `correctness` brief: inputs or states that give wrong output,
     crash, lose data or leak secrets; the rollback path; run the touched tests; and
@@ -139,9 +139,9 @@ Effort: reviewers run at medium. Ask for high only on a hard security or design 
 A reviewer's provider at its limit (Codex or Claude): apply host, user and spend constraints to every alternative.
 First try the next available non-author vendor for reviewer 1, per
 `docs/model-routing.md`. Only when every non-author vendor is exhausted, run a fresh
-adversarial reviewer of the author's vendor ("find what the first review missed") as
-reviewer 1, and only then add "no second vendor" to the verdict's `not_checked`. Every switch gets a "Limits hit" inbox line.
+reviewer of the author's vendor as reviewer 1 (`--slot primary --no-second-vendor`), and only then add "no second vendor" to the verdict's `not_checked`. Every switch gets a "Limits hit" inbox line.
 If no permitted route remains, queue with a wake condition. A missing review never counts as a pass.
+Reviewer 1 keeps the correctness brief and reviewer 2 the adversarial one. Never launch two adversarial reviewers: two copies of one brief find the same things.
 
 ## Output contract
 

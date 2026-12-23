@@ -779,6 +779,29 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             db.execute("UPDATE limits SET state='exhausted', ts=30 WHERE ts<=30")
         self.assertEqual(self.sampled("pm", "other", *args[2:])["reason"], "provider-blocked")
 
+    def test_primary_review_without_a_second_vendor(self):
+        self.resources()
+        flags = ["--risk", "risky", "--author", "claude", "--fresh", "--head", "a"*40]
+        first = ["review", "job", *flags, "--slot", "primary", "--no-second-vendor"]
+        self.assertEqual(self.sampled(*first)["reason"], "second-vendor-not-blocked")
+        key = hashlib.sha256(b"codex_private").hexdigest()[:32]
+        for state, until in (("throttled", 4102444800), ("available", "NULL"), ("exhausted", 10)):
+            self.sql(self.state, f"INSERT OR REPLACE INTO limits VALUES('{key}',1,'{state}',{until})")
+            self.assertEqual(self.sampled(*first)["reason"], "second-vendor-not-blocked", state)
+        self.sql(self.state, f"INSERT OR REPLACE INTO limits VALUES('{key}',1,'exhausted',NULL)")
+        self.assertEqual(self.sampled(*first[:-1])["reason"], "provider-blocked")
+        self.assertEqual(self.sampled(*first)["vendor"], "claude")
+        self.assertEqual(self.sampled("review", "job", *flags, "--slot", "adversarial")["vendor"], "claude")
+        self.assertEqual(self.sampled("review", "x", *flags, "--slot", "adversarial", "--no-second-vendor")["reason"],
+                         "no-second-vendor-is-for-primary")
+        self.assertEqual(self.sampled("pm", "x", "--risk", "small", "--no-second-vendor")["reason"], "review-only-flags")
+        # A pool without the required vendor shows no limit, so it is no exception.
+        self.sql(self.state, "DELETE FROM limits")
+        config = json.loads(self.pool.read_text())
+        config["instances"] = [seat for seat in config["instances"] if seat["vendor"] == "claude"]
+        self.pool.write_text(json.dumps(config))
+        self.assertEqual(self.sampled(*first)["reason"], "second-vendor-not-blocked")
+
     def test_scoped_model_throttle(self):
         instance = "codex_private"
         model = "private-model"
