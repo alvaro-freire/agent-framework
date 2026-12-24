@@ -1,4 +1,6 @@
 """Offline app-check tests with fake commands and a fake memory reading."""
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 TOOL = Path(__file__).resolve().parents[1] / "tools/app-check"
 # Starts a child in its own session and an orphan already reparented to PID 1.
@@ -40,6 +43,42 @@ while out.exists() and not (out / "go").exists():
     time.sleep(0.05)
 '''
 
+# Runs the tool with one thing broken, chosen by the environment.
+BROKEN = '''
+import os, runpy, shutil, subprocess, sys
+real, calls = subprocess.run, [0]
+def run(args, **kw):
+    flag = os.environ.get("FAKE_PS_FAILS")
+    if args[0] == "ps" and flag and os.path.exists(flag):
+        calls[0] += 1
+        with open(flag) as mode:
+            if mode.read() == "all" or calls[0] % 2:
+                raise subprocess.TimeoutExpired(args, 1)
+    return real(args, **kw)
+subprocess.run = run
+if os.environ.get("FAKE_NO_RMTREE"):
+    shutil.rmtree = lambda *args, **kw: None
+if os.environ.get("FAKE_NO_WAITID") and hasattr(os, "waitid"):
+    del os.waitid
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+SLEEP = "import time; time.sleep(60)"
+# A group whose leader exits, leaving two members that hide their environment.
+GROUP = f'''
+import subprocess, sys
+print(*[subprocess.Popen([sys.executable, "-c", {SLEEP!r}], env={{}},
+                         stdout=subprocess.DEVNULL).pid for _ in range(2)])
+'''
+
+
+def load_tool():
+    loader = SourceFileLoader("app_check", str(TOOL))
+    module = module_from_spec(spec_from_loader("app_check", loader))
+    with mock.patch.object(sys, "dont_write_bytecode", True):
+        loader.exec_module(module)
+    return module
+
 
 def alive(pid):
     try:
@@ -69,15 +108,16 @@ class AppCheck(unittest.TestCase):
             if alive(pid):
                 os.kill(pid, signal.SIGKILL)
 
-    def launch(self, *options, mode="hold", name="a", free=10000, command=None):
+    def launch(self, *options, mode="hold", name="a", free=10000, command=None, broken=None):
         out = self.root / name
         out.mkdir(exist_ok=True)
         command = command or [sys.executable, self.root / "fake.py", out, mode]
         env = dict(os.environ, APP_CHECK_STATE=str(self.root / "state"),
-                   APP_CHECK_FREE_MB=str(free), TMPDIR=str(self.root / "tmp"))
+                   APP_CHECK_FREE_MB=str(free), TMPDIR=str(self.root / "tmp"), **(broken or {}))
+        tool = [TOOL] if broken is None else ["-c", BROKEN, TOOL]
         # A file, not a pipe: processes that outlive a killed wrapper hold it open.
         with open(out / "stderr", "w") as err:
-            proc = subprocess.Popen([sys.executable, "-B", TOOL, *options, "--", *command],
+            proc = subprocess.Popen([sys.executable, "-B", *tool, *options, "--", *command],
                                     cwd=self.work, env=env, stderr=err)
         proc.err = out / "stderr"
         self.procs.append(proc)
@@ -155,13 +195,221 @@ class AppCheck(unittest.TestCase):
                     self.assertTrue((self.root / mode / "closed").exists())
 
     def test_recovery_after_kill(self):
-        proc = self.launch(name="a")
+        proc = self.launch("--remove", "results", name="a")
         pids, _, tmp = self.info("a")
         proc.kill()
         proc.wait()
         self.assertTrue(all(map(alive, pids)))
+        err = self.finish(self.launch(mode="ok", name="b"), 0)
+        self.assert_gone(pids, tmp)
+        self.assertEqual(self.state(), {})
+        # Listed, not deleted: nobody can tell who created it.
+        self.assertIn(str(self.work / "results"), err)
+        self.assertTrue((self.work / "results").is_dir())
+
+    def start(self, *argv, **kwargs):
+        proc = subprocess.Popen(list(map(str, argv)), **kwargs)
+        self.procs.append(proc)
+        return proc
+
+    def test_mentioning_a_run_does_not_make_a_process_part_of_it(self):
+        for end in ("normal", "recovery"):
+            with self.subTest(end):
+                proc = self.launch(name=end)
+                pids, _, tmp = self.info(end)
+                run_id, = self.state()
+                (tmp / "log").touch()
+                words = [tmp, f"APP_CHECK_RUN={run_id}", run_id,
+                         f"see --user-data-dir={tmp}/profile", f"--log={tmp}/log"]
+                outsiders = [
+                    self.start("tail", "-f", tmp / "log", stdout=subprocess.DEVNULL),
+                    self.start(sys.executable, "-c", SLEEP, *words, cwd=tmp,
+                               env=dict(os.environ, PWD=str(tmp), NOTE=f"APP_CHECK_RUN={run_id} "))]
+                # A browser that lost its parent and hides its environment.
+                browser = self.start(sys.executable, "-c", SLEEP, f"--user-data-dir={tmp}/profile",
+                                     env={}, start_new_session=True)
+                if end == "normal":
+                    (self.root / end / "go").touch()
+                    self.finish(proc, 0)
+                else:
+                    proc.kill()
+                    proc.wait()
+                    self.finish(self.launch(mode="ok", name="next"), 0)
+                browser.wait(timeout=5)
+                self.assert_gone(pids, tmp)
+                self.assertEqual([other.poll() for other in outsiders], [None, None])
+
+    def test_read_only_folders_are_removed(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        outside.chmod(0o500)
+        self.addCleanup(outside.chmod, 0o700)
+        code = f'''
+import os
+from pathlib import Path
+for base in (Path(os.environ["TMPDIR"]), Path("results")):
+    (base / "locked/deeper").mkdir(parents=True)
+    (base / "locked/deeper/file").touch()
+    (base / "locked/link").symlink_to({str(outside)!r})
+    (base / "locked/deeper").chmod(0)
+    (base / "locked").chmod(0o500)
+'''
+        self.finish(self.launch("--remove", "results", command=[sys.executable, "-c", code]), 0)
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])
+        self.assertFalse((self.work / "results").exists())
+        self.assertEqual(self.state(), {})
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o500)
+
+    def test_files_left_behind_hold_no_memory(self):
+        broken = {"FAKE_NO_RMTREE": "1"}
+        command = [sys.executable, "-c", "import os; open(os.environ['TMPDIR'] + '/f', 'w')"]
+        options = ("--ram-mb", "100", "--wait", "0")
+        first = self.launch(*options, command=command, free=2200, broken=broken)
+        self.assertIn("cleanup incomplete", self.finish(first, 1))
+        self.assertEqual([run["ram"] for run in self.state().values()], [0])
+        # Admitted (not 75): the files of the first run reserve nothing.
+        err = self.finish(self.launch(*options, command=["true"], free=2200, broken=broken), 1)
+        self.assertIn("files of a dead run remain", err)
+
+    def test_damaged_state(self):
+        (self.root / "state").mkdir()
+        for number, content in enumerate((b"", b"{half", b"\xff", b"[1]", b'{"x": 1}'), 1):
+            with self.subTest(content):
+                (self.root / "state/state.json").write_bytes(content)
+                err = self.finish(self.launch(command=["true"]), 0)
+                self.assertIn("damaged state moved", err)
+                self.assertEqual(self.state(), {})
+                self.assertEqual(len(list((self.root / "state").glob("state.damaged-*"))), number)
+
+    def test_live_run_restores_its_record_after_damage(self):
+        first = self.launch("--ram-mb", "100", free=2200)
+        self.info()
+        before = self.state()
+        (self.root / "state/state.json").write_text("")
+        # The next run finds the damage and must still count the first one.
+        second = self.launch("--ram-mb", "100", "--wait", "0", name="b", free=2200)
+        self.finish(second, 75)
+        self.assertEqual(list(self.state()), list(before))
+        (self.root / "a/go").touch()
+        self.finish(first, 0)
+
+    def test_failed_samples_do_not_end_a_run(self):
+        flag = self.root / "flag"
+        proc = self.launch(broken={"FAKE_PS_FAILS": str(flag)})
+        pids, _, tmp = self.info()
+        flag.write_text("every other")
+        time.sleep(1.5)
+        self.assertIsNone(proc.poll(), proc.err.read_text())
+        (self.root / "a/go").touch()
+        self.finish(proc, 0)
+        self.assert_gone(pids, tmp)
+        self.assertEqual(self.state(), {})
+
+    def test_cleanup_without_any_sample(self):
+        flag = self.root / "flag"
+        proc = self.launch(broken={"FAKE_PS_FAILS": str(flag)})
+        pids, _, tmp = self.info()
+        time.sleep(1)
+        flag.write_text("all")
+        proc.terminate()
+        self.assertIn("cannot confirm", self.finish(proc, 143))
+        deadline = time.monotonic() + 3
+        while any(map(alive, pids)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([pid for pid in pids if alive(pid)], [])
+        # Not confirmed, so the record stays for the next run.
+        self.assertEqual(len(self.state()), 1)
         self.finish(self.launch(mode="ok", name="b"), 0)
         self.assert_gone(pids, tmp)
+        self.assertEqual(self.state(), {})
+
+    def test_probes_run_in_their_own_session(self):
+        tool, seen = load_tool(), []
+
+        def fake(out):
+            def call(args, **kwargs):
+                seen.append((args[0], kwargs.get("start_new_session")))
+                return out(args)
+            return call
+
+        row = f"{os.getpid()} 1 1 1 S Thu Jan  1 00:00:00 1970\n"
+        with mock.patch.object(tool.subprocess, "run",
+                               fake(lambda args: subprocess.CompletedProcess(args, 0, row))), \
+             mock.patch.object(tool.subprocess, "check_output", fake(lambda args: "1 2")), \
+             mock.patch.dict(os.environ, clear=True):
+            tool.snapshot()
+            tool.free_mb()
+        self.assertEqual(seen, [("ps", True), ("/usr/sbin/sysctl", True)])
+
+    def test_sampling_is_faster_at_first(self):
+        tool = load_tool()
+        self.assertLess(tool.pause(0.5), tool.pause(2))
+
+    def test_python_without_waitid(self):
+        proc = self.launch(broken={"FAKE_NO_WAITID": "1"})
+        self.assertIn("os.waitid", self.finish(proc, 2))
+        self.assertFalse((self.root / "state").exists())
+        self.assertFalse((self.root / "a/info").exists())
+
+    def test_recovery_uses_the_command_group(self):
+        code = f'''
+import subprocess, sys, time
+from pathlib import Path
+middle = subprocess.run([sys.executable, "-c",
+    "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', {SLEEP!r}], env={{}}, "
+    "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)"], stdout=subprocess.PIPE, text=True)
+out = Path({str(self.root / "a")!r})
+import os
+(out / "new").write_text(f"{{os.getpid()}} {{int(middle.stdout)}} 0 0 {{os.environ['TMPDIR']}}")
+os.replace(out / "new", out / "info")
+time.sleep(60)
+'''
+        proc = self.launch(command=[sys.executable, "-c", code])
+        while not (self.root / "a/info").exists():
+            self.assertIsNone(proc.poll(), proc.err.read_text())
+            time.sleep(0.05)
+        leader, orphan = map(int, (self.root / "a/info").read_text().split()[:2])
+        self.pids += [leader, orphan]
+        time.sleep(0.5)
+        proc.kill()
+        proc.wait()
+        state = self.state()
+        run, = state.values()
+        self.assertEqual(run["leader"][0], leader)
+        run["procs"] = {}  # As if the orphan had never been sampled.
+        (self.root / "state/state.json").write_text(json.dumps(state))
+        self.finish(self.launch(mode="ok", name="b"), 0)
+        self.assert_gone([leader, orphan], Path(run["tmp"]))
+
+    def leaderless_group(self):
+        leader = self.start(sys.executable, "-c", GROUP, start_new_session=True,
+                            stdout=subprocess.PIPE, text=True)
+        pids = [int(pid) for pid in leader.communicate(timeout=10)[0].split()]
+        self.pids += pids
+        return leader.pid, pids
+
+    def write_dead_run(self, leader, procs):
+        (self.root / "state").mkdir(exist_ok=True)
+        (self.root / "state/state.json").write_text(json.dumps({"deadbeef0000": {
+            "wrapper": [os.getpid(), "earlier"], "ram": 100, "port": 1, "remove": [],
+            "leader": [leader, "earlier"], "procs": procs,
+            "tmp": str(self.root / "tmp/ac-deadbeef0000")}}))
+
+    def test_group_is_proven_by_a_recorded_member(self):
+        leader, pids = self.leaderless_group()
+        start = load_tool().snapshot()[pids[0]][4]
+        self.write_dead_run(leader, {str(pids[0]): start})
+        self.finish(self.launch(mode="ok"), 0)
+        self.assert_gone(pids, self.root / "tmp/ac-deadbeef0000")
+        self.assertEqual(self.state(), {})
+
+    def test_unproven_group_is_reported_not_ended(self):
+        leader, pids = self.leaderless_group()
+        self.write_dead_run(leader, {})
+        err = self.finish(self.launch(mode="ok"), 0)
+        self.assertIn("possible leftover", err)
+        self.assertIn(str(sorted(pids)), err)
+        self.assertTrue(all(map(alive, pids)))
         self.assertEqual(self.state(), {})
 
     def test_reused_pid_is_not_touched(self):
