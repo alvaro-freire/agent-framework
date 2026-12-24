@@ -125,6 +125,21 @@ Only retain a server on explicit user request using the existing
 `leftover keep` procedure where available. Record the request and
 shutdown instructions in the handoff.
 
+For an app check (Playwright or similar) on a Mac, use `tools/app-check`. It runs
+as many at once as free memory allows, each with its own `PORT` and `TMPDIR`,
+then ends the processes and removes the temporary folder, also after a timeout
+or signal. `--remove PATH` also deletes output the run creates in the working folder.
+
+```sh
+~/.claude/agent-framework/tools/app-check --remove test-results -- npx playwright test --workers=1
+```
+
+Defaults: `--ram-mb 1500`, `--timeout 600`, `--wait 120` (seconds). Exit 75 means
+no room: run the check in CI or the cloud instead. A timeout exits 124 and a
+refused `--remove` exits 2. After `kill -9`, the next run cleans up.
+Gap: a process that leaves its parent and process group within 0.25 s, hides its
+environment (Apple system binaries do) and never names the temp folder is missed.
+
 ## Bug fixes
 
 Freeze the acceptance criteria, base SHA and expected failure before editing.

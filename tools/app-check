@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Run an app check when memory allows, then remove everything it started."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "dispatch"))
+from resource_gate import _ram  # noqa: E402
+
+NO_ROOM = 75
+MARGIN_MB = 2048
+GRACE = 5
+ROW = re.compile(r"\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+"
+                 r"(\w{3} \w{3} +\d+ [\d:]{8} \d{4})(.*)")
+
+
+def say(message):
+    try:
+        print(f"app-check: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        pass  # A closed terminal must not interrupt cleanup.
+
+
+def snapshot():
+    """pid -> (ppid, pgid, rss KB, state, start, command with environment)."""
+    flags = "-axEww" if sys.platform == "darwin" else "axeww"
+    out = subprocess.run(
+        ["ps", flags, "-o", "pid=,ppid=,pgid=,rss=,stat=,lstart=,command="],
+        capture_output=True, text=True, errors="replace", check=True, timeout=10,
+        env={"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"}).stdout
+    table = {}
+    for line in out.splitlines():
+        row = ROW.match(line)
+        if row:
+            pid, ppid, pgid, rss, stat, start, command = row.groups()
+            table[int(pid)] = (int(ppid), int(pgid), int(rss), stat, start, command)
+    return table
+
+
+def members(table, run_id, run, group=None):
+    """Processes of a run: recorded identity, marker, temp folder, group or parent."""
+    marks = (f"APP_CHECK_RUN={run_id}", Path(run["tmp"]).name)
+    found = {pid for pid, row in table.items()
+             if run["procs"].get(str(pid)) == row[4] or row[1] == group
+             or any(mark in row[5] for mark in marks)}
+    while True:
+        more = {pid for pid, row in table.items() if row[0] in found} - found
+        if not more:
+            return found - {0, 1, os.getpid()}
+        found |= more
+
+
+def scan(run_id, run, group=None):
+    table = snapshot()
+    found = members(table, run_id, run, group)
+    run["procs"] = {str(pid): table[pid][4] for pid in found}
+    return {pid for pid in found if not table[pid][3].startswith("Z")}
+
+
+def send(pid, sig, group=False):
+    try:
+        (os.killpg if group else os.kill)(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def end_all(run_id, run, group=None):
+    """TERM, then KILL. True only when a fresh sample shows nothing left."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        sent, deadline = set(), time.monotonic() + 2
+        while True:
+            alive = scan(run_id, run, group)
+            if not alive:
+                return True
+            for pid in alive - sent if sig == signal.SIGTERM else alive:
+                send(pid, sig)
+            sent |= alive
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+    return not scan(run_id, run, group)
+
+
+def remove_tmp(run_id, run):
+    path = Path(run["tmp"])
+    if path.name.startswith(f"ac-{run_id}") and not path.is_symlink() and path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    return not path.exists()
+
+
+@contextmanager
+def locked(root):
+    with open(root / "lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = root / "state.json"
+        runs = json.loads(path.read_text()) if path.exists() else {}
+        yield runs
+        new = root / "state.new"
+        new.write_text(json.dumps(runs))
+        os.replace(new, path)
+
+
+def recover(runs, table):
+    """Clear runs whose wrapper is gone (same PID with another start time is gone)."""
+    for run_id, run in list(runs.items()):
+        pid, start = run["wrapper"]
+        if pid in table and table[pid][4] == start and not table[pid][3].startswith("Z"):
+            continue
+        if end_all(run_id, run) and remove_tmp(run_id, run):
+            del runs[run_id]
+            left = [path for path in run["remove"] if os.path.lexists(path)]
+            say(f"cleaned up a dead run; check by hand: {left}" if left else "cleaned up a dead run")
+
+
+def free_mb():
+    """Free memory in MB; 0 under memory pressure."""
+    if "APP_CHECK_FREE_MB" in os.environ:
+        return float(os.environ["APP_CHECK_FREE_MB"])
+
+    def read(*args):
+        return subprocess.check_output(args, text=True, timeout=5, env={"LC_ALL": "C"})
+
+    try:
+        total, level = read("/usr/sbin/sysctl", "-n", "hw.memsize",
+                            "kern.memorystatus_vm_pressure_level").split()
+        if level != "1":
+            return 0
+        return int(total) * (100 - _ram(read("/usr/bin/vm_stat"), int(total))) / 100 / 2**20
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0  # Unknown memory is no room.
+
+
+def removable(path):
+    full = os.path.abspath(path)
+    target = os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full))
+    cwd = os.path.realpath(".")
+    if os.path.lexists(target) or target == cwd or os.path.commonpath([cwd, target]) != cwd:
+        raise ValueError(f"--remove refused (exists, symlink or outside this folder): {path}")
+    return target
+
+
+def delete(target):
+    """Delete a path the run created, unless it or a parent became a symlink."""
+    parent = os.path.dirname(target)
+    if not os.path.lexists(target):
+        return True
+    if os.path.islink(target) or os.path.realpath(parent) != parent:
+        say(f"not removed, it is or goes through a symlink: {target}")
+        return False
+    if os.path.isdir(target):
+        shutil.rmtree(target, ignore_errors=True)
+    else:
+        os.unlink(target)
+    return not os.path.lexists(target)
+
+
+def reserve(root, args, run_id, stop):
+    """Wait for room and record the run. None when stopped or out of time."""
+    deadline = time.monotonic() + args.wait
+    while not stop:
+        with locked(root) as runs:
+            table = snapshot()
+            recover(runs, table)
+            remove = [removable(path) for path in args.remove]
+            for other in (path for run in runs.values() for path in run["remove"]):
+                if any(os.path.commonpath([path, other]) in (path, other) for path in remove):
+                    raise ValueError(f"--remove refused, another run owns it: {other}")
+            # What others reserved and do not use yet is not free for this run.
+            unused = sum(max(0, run["ram"] - sum(
+                table[int(pid)][2] for pid, start in run["procs"].items()
+                if int(pid) in table and table[int(pid)][4] == start) / 1024)
+                for run in runs.values())
+            if free_mb() - unused - args.ram_mb >= MARGIN_MB:
+                ports = {run["port"] for run in runs.values()}
+                port = None
+                while port is None or port in ports:
+                    with socket.socket() as sock:
+                        sock.bind(("127.0.0.1", 0))
+                        port = sock.getsockname()[1]
+                run = runs[run_id] = {
+                    "wrapper": [os.getpid(), table[os.getpid()][4]], "ram": args.ram_mb,
+                    "port": port, "procs": {}, "remove": remove,
+                    "tmp": os.path.join(tempfile.gettempdir(), f"ac-{run_id}")}
+                os.mkdir(run["tmp"], 0o700)
+                return run
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+
+def supervise(root, args, run_id, run, stop):
+    env = dict(os.environ, APP_CHECK_RUN=run_id, APP_CHECK_PORT=str(run["port"]),
+               PORT=str(run["port"]), APP_CHECK_TMP=run["tmp"], TMPDIR=run["tmp"])
+    child, result, clean = None, None, False
+
+    def exited():
+        # WNOWAIT leaves the child unreaped, so its group ID cannot be reused.
+        return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+    def record(group):
+        before = run["procs"]
+        scan(run_id, run, group)
+        if run["procs"] != before:
+            with locked(root) as runs:
+                runs[run_id] = run
+
+    try:
+        try:
+            child = subprocess.Popen(args.command, env=env, stdin=subprocess.DEVNULL,
+                                     start_new_session=True)
+        except OSError as exc:
+            say(exc)
+            result = 127
+        else:
+            deadline = time.monotonic() + args.timeout
+            while not stop and not exited() and time.monotonic() < deadline:
+                record(child.pid)
+                time.sleep(0.25)
+            if stop:
+                result = 128 + stop[0]
+            elif not exited():
+                say("timed out")
+                result = 124
+    finally:
+        try:
+            if child:
+                record(child.pid)
+                if not exited():
+                    # Let the command close its own browsers and servers first.
+                    send(child.pid, signal.SIGTERM, group=True)
+                    deadline = time.monotonic() + GRACE
+                    while not exited() and time.monotonic() < deadline:
+                        record(child.pid)
+                        time.sleep(0.1)
+            clean = end_all(run_id, run, child and child.pid)
+        finally:
+            if child:
+                if not clean:
+                    send(child.pid, signal.SIGKILL, group=True)
+                code = child.wait(timeout=5)
+                if result is None:
+                    result = 128 - code if code < 0 else code
+            removed = [delete(path) for path in run["remove"]]
+            if clean and remove_tmp(run_id, run) and all(removed):
+                with locked(root) as runs:
+                    runs.pop(run_id, None)
+            else:
+                # The entry stays: the next run retries once this wrapper is gone.
+                say("cleanup incomplete")
+                result = result or 1
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     usage="app-check [options] -- COMMAND...")
+    parser.add_argument("--ram-mb", type=int, default=1500)
+    parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--wait", type=float, default=120)
+    parser.add_argument("--remove", action="append", default=[], metavar="PATH")
+    argv = sys.argv[1:]
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    args.command = argv[split + 1:]
+    if not args.command or args.ram_mb <= 0 or args.timeout <= 0 or args.wait < 0:
+        parser.error("need -- COMMAND, positive --ram-mb and --timeout, --wait >= 0")
+
+    stop = []
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda number, frame: stop.append(number))
+    root = Path(os.environ.get("APP_CHECK_STATE") or Path.home() / ".cache/app-check")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.chmod(0o700)
+    run_id = uuid.uuid4().hex[:12]
+    run = reserve(root, args, run_id, stop)
+    if run:
+        return supervise(root, args, run_id, run, stop)
+    if stop:
+        return 128 + stop[0]
+    say(f"no room for {args.ram_mb} MB; use CI or the cloud instead")
+    return NO_ROOM
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except ValueError as exc:
+        say(exc)
+        sys.exit(2)
+    except (OSError, subprocess.SubprocessError) as exc:
+        say(exc)
+        sys.exit(1)
