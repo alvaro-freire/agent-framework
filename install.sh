@@ -9,7 +9,8 @@
 #
 # Anything it replaces is moved to ~/.claude/backup-<yyyy-mm-dd>/ first.
 # It never touches *.local.* files and is safe to run again.
-# Usage: ./install.sh [--dry-run] [--launchd] [--mcp-gateway] [--load]
+# Usage: ./install.sh [--dry-run] [--launchd] [--slack-inbox] [--mcp-gateway] [--load]
+#   --slack-inbox  the same for com.innogando.slack-inbox (every minute; SLACK_INBOX_LABEL overrides).
 #   --launchd  also render templates/launchd/com.innogando.merge-watch.plist.example into
 #              ~/Library/LaunchAgents/ and print the `launchctl bootstrap` command; it loads
 #              nothing unless --load is also given (LAUNCHD_DIR and MERGE_WATCH_LABEL override
@@ -31,6 +32,7 @@ backup="$claude/backup-$(date +%Y-%m-%d)"
 dry=false
 from_worktree=false
 launchd=false
+slackinbox=false
 mcpgw=false
 load=false
 for arg in "$@"; do
@@ -38,9 +40,10 @@ for arg in "$@"; do
     --dry-run) dry=true ;;
     --from-worktree) from_worktree=true ;;
     --launchd) launchd=true ;;
+    --slack-inbox) slackinbox=true ;;
     --mcp-gateway) mcpgw=true ;;
     --load) load=true ;;
-    *) echo "unknown option: $arg (usage: ./install.sh [--dry-run] [--launchd] [--mcp-gateway] [--load])" >&2; exit 2 ;;
+    *) echo "unknown option: $arg (usage: ./install.sh [--dry-run] [--launchd] [--slack-inbox] [--mcp-gateway] [--load])" >&2; exit 2 ;;
   esac
 done
 if [ -f "$repo/.git" ] && ! $from_worktree; then
@@ -81,12 +84,12 @@ link "$repo" "$claude/agent-framework"
 for f in agent-framework.local.json projects.local.md; do
   [ -e "$claude/$f" ] || echo "note   $claude/$f is missing; start from templates/${f%%.*}.local.example.${f##*.}"
 done
-if $load && ! $launchd && ! $mcpgw; then echo "--load needs --launchd or --mcp-gateway" >&2; exit 2; fi
-if $launchd; then
-  label="${MERGE_WATCH_LABEL:-com.innogando.merge-watch}"
+if $load && ! $launchd && ! $slackinbox && ! $mcpgw; then echo "--load needs --launchd, --slack-inbox or --mcp-gateway" >&2; exit 2; fi
+tick_job() {  # tick_job <name> <label>: render its launchd plist; load it only with --load
+  local label="$2" agents plist tpl envline cmd
   agents="${LAUNCHD_DIR:-$HOME/Library/LaunchAgents}"
   plist="$agents/$label.plist"
-  tpl="$repo/templates/launchd/com.innogando.merge-watch.plist.example"
+  tpl="$repo/templates/launchd/com.innogando.$1.plist.example"
   if $dry; then
     echo "would: render $tpl -> $plist"
   else
@@ -109,7 +112,9 @@ if $launchd; then
   else
     echo "to load it, run: $cmd"
   fi
-fi
+}
+if $launchd; then tick_job merge-watch "${MERGE_WATCH_LABEL:-com.innogando.merge-watch}"; fi
+if $slackinbox; then tick_job slack-inbox "${SLACK_INBOX_LABEL:-com.innogando.slack-inbox}"; fi
 if $mcpgw; then
   gw="$HOME/.mcp-gateway"
   label="${MCP_GATEWAY_LABEL:-com.innogando.mcp-gateway}"

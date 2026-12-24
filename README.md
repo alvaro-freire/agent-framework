@@ -100,6 +100,24 @@ resumed director reads that first. Parse lines with `key=("[^"]*"|\S+)`.
   `--load` runs it.
 - Log: `~/.claude/merge-watch.log`. State: `~/.claude/merge-watch/state.json`.
 
+## Slack inbox
+
+`tools/slack-inbox` turns a new top-level direct message into one T3 question: hand it to the open
+thread that fits, to a new agent, or answer it yourself. Answering in Slack by hand closes the question.
+
+Turn on: add `slack_inbox` to `agent-framework.local.json` (see the example): `dms` maps each DM id to a
+name, `project` is where its threads start, `projects` (default: `project`) are searched for open
+threads, `provider`/`model` pick a small model. It reads with the `slack-wait.sh` token (`im:history`).
+Then run `./install.sh --slack-inbox` and the `launchctl bootstrap` line it prints.
+Turn off: empty `dms`. To remove the job too: `launchctl bootout gui/$(id -u)/com.innogando.slack-inbox`
+and delete `~/Library/LaunchAgents/com.innogando.slack-inbox.plist`, or it loads again at the next login.
+
+Limits: listed one-to-one DMs only; nothing stops an agent from writing elsewhere (the rules are in
+its hand-over message); a reply by hand is seen at the top level or in the thread of a waiting message,
+and only when Slack marks it as typed (a file upload alone may not count); an unanswered question holds
+later messages of that DM, and one dismissed or archived without a choice is asked again after 30 minutes
+(longer each time) or when the person writes again; to stop it, pick "I answer myself". Log: `~/.claude/slack-inbox.log`.
+
 ## Install
 
 The base install links the Claude files. For both hosts, complete this section,

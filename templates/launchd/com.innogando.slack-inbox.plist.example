@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Runs tools/slack-inbox every minute; rendered by the slack-inbox option of install.sh. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>__LABEL__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/env</string>
+    <string>python3</string>
+    <string>-I</string>
+    <string>__CLAUDE__/agent-framework/tools/slack-inbox</string>
+    <string>tick</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:__HOME__/.t3/bin</string>
+__CLAUDE_HOME_ENV__
+  </dict>
+  <key>StandardOutPath</key>
+  <string>__CLAUDE__/slack-inbox.launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__CLAUDE__/slack-inbox.launchd.log</string>
+</dict>
+</plist>

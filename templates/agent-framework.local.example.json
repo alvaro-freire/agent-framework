@@ -2,6 +2,7 @@
   "internal_repos": ["example-internal-tool", "example-docs-site"],
   "slack_wait": { "keychain_service": "slack-wait-token" },
   "merge_watch": { "lookback_days": 14, "max_wake_attempts": 5, "t3_cli": "~/.t3/bin/t3", "gh_token_cmd": "" },
+  "slack_inbox": { "dms": {}, "project": "~/code/example", "projects": [], "provider": "", "model": "", "language": "Spanish", "quiet_s": 90 },
   "limits": {
     "context_k": { "director": 150, "default": 200 },
     "context_repeat_k": 50,
