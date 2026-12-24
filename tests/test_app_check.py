@@ -1,6 +1,7 @@
 """Offline app-check tests with fake commands and a fake memory reading."""
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -321,6 +322,81 @@ for base in (Path(os.environ["TMPDIR"]), Path("results")):
         self.assertEqual(len(self.state()), 1)
         self.finish(self.launch(mode="ok", name="b"), 0)
         self.assert_gone(pids, tmp)
+        self.assertEqual(self.state(), {})
+
+    def hold_lock(self):
+        """As another wrapper does while it recovers dead runs."""
+        lock = open(self.root / "state/lock", "a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return lock
+
+    def test_sampling_does_not_wait_for_the_lock(self):
+        out = self.root / "a"
+        # Its parent lives 1 s, then nothing links it to the run but a sample.
+        middle = (f"import subprocess, sys, time; print(subprocess.Popen([sys.executable, '-c', "
+                  f"{SLEEP!r}], env={{}}, start_new_session=True, stdout=subprocess.DEVNULL).pid, "
+                  "flush=True); time.sleep(1)")
+        code = f'''
+import os, subprocess, sys, time
+from pathlib import Path
+out = Path({str(out)!r})
+(out / "ready").touch()
+while not (out / "go").exists():
+    time.sleep(0.05)
+pid = subprocess.run([sys.executable, "-c", {middle!r}], stdout=subprocess.PIPE, text=True).stdout
+(out / "new").write_text(pid.strip() + " 0 " + os.environ["TMPDIR"])
+os.replace(out / "new", out / "info")
+'''
+        proc = self.launch(command=[sys.executable, "-c", code])
+        while not (out / "ready").exists():
+            self.assertIsNone(proc.poll(), proc.err.read_text())
+            time.sleep(0.05)
+        lock = self.hold_lock()
+        (out / "go").touch()
+        pids, _, tmp = self.info()
+        lock.close()
+        self.finish(proc, 0)
+        self.assert_gone(pids, tmp)
+        self.assertEqual(self.state(), {})
+
+    def test_signal_does_not_wait_for_the_lock(self):
+        proc = self.launch()
+        pids, _, _ = self.info()
+        lock = self.hold_lock()
+        proc.terminate()
+        deadline = time.monotonic() + 5
+        while any(map(alive, pids)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([pid for pid in pids if alive(pid)], [])
+        lock.close()
+        self.finish(proc, 143)
+        self.assertEqual(self.state(), {})
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS process arguments")
+    def test_marker_survives_a_shortened_title(self):
+        tool = load_tool()
+        data = ((4).to_bytes(4, sys.byteorder) + b"/bin/node\0\0\0next\0\0\0\0\0\0\0\0"
+                b"A=1\0APP_CHECK_RUN=abc\0\0other=1\0")
+
+        def sysctl(mib, length, buffer, size, *_):
+            tool.ctypes.memmove(buffer, data, len(data))
+            size._obj.value = len(data)
+            return 0
+
+        tool._procargs = sysctl, tool.ctypes.create_string_buffer(1 << 10)
+        self.assertEqual(tool.argv_env(1)[1], ["A=1", "APP_CHECK_RUN=abc"])
+        self.assertTrue(tool.marked(1, "abc"))
+
+    def test_folder_replaced_by_a_link(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "file").touch()
+        code = ("import os; tmp = os.environ['TMPDIR']; os.rmdir(tmp); "
+                f"os.symlink({str(outside)!r}, tmp)")
+        self.finish(self.launch(command=[sys.executable, "-c", code]), 0)
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])
+        self.assertTrue((outside / "file").exists())
         self.assertEqual(self.state(), {})
 
     def test_probes_run_in_their_own_session(self):

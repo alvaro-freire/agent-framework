@@ -78,6 +78,8 @@ def argv_env(pid):
         count = int.from_bytes(data[:4], sys.byteorder)
         parts = data[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")
         env = parts[count:]
+        while env and not env[0]:  # Padding left by a process that shortened its title.
+            del env[0]
         env = env[:env.index(b"")] if b"" in env else env
         return [os.fsdecode(x) for x in parts[:count]], [os.fsdecode(x) for x in env]
     except OSError:
@@ -197,9 +199,15 @@ def remove_tree(path):
 
 def remove_tmp(run_id, run):
     path = Path(run["tmp"])
-    if path.name.startswith(f"ac-{run_id}") and not path.is_symlink() and path.is_dir():
-        remove_tree(path)
-    return not path.exists()
+    if path.name.startswith(f"ac-{run_id}") and os.path.lexists(path):
+        if path.is_dir() and not path.is_symlink():
+            remove_tree(path)
+        else:
+            try:
+                path.unlink()  # The run replaced its folder: only the link goes.
+            except OSError as exc:
+                say(exc)
+    return not os.path.lexists(path)
 
 
 def load(path):
@@ -227,9 +235,10 @@ def load(path):
 
 
 @contextmanager
-def locked(root):
+def locked(root, wait=True):
+    """The recorded runs, saved on exit. Without wait, BlockingIOError when busy."""
     with open(root / "lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         path = root / "state.json"
         runs, before = load(path)
         yield runs
@@ -383,8 +392,8 @@ def supervise(root, args, run_id, run, stop):
         # WNOWAIT leaves the child unreaped, so its group ID cannot be reused.
         return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
-    def save():
-        with locked(root) as runs:
+    def save(wait=True):
+        with locked(root, wait) as runs:
             runs[run_id] = run  # Also restores a record lost to damage.
 
     def record():
@@ -394,7 +403,11 @@ def supervise(root, args, run_id, run, stop):
         except SAMPLE_ERRORS:
             pass
         try:
-            save()
+            # Another wrapper can hold the lock for seconds while it recovers dead
+            # runs. Waiting would stop sampling and signals; the next sample saves.
+            save(wait=False)
+        except BlockingIOError:
+            pass
         except OSError as exc:
             say(exc)
 
@@ -467,7 +480,7 @@ def main():
     if not args.command or args.ram_mb <= 0 or args.timeout <= 0 or args.wait < 0:
         parser.error("need -- COMMAND, positive --ram-mb and --timeout, --wait >= 0")
     if not hasattr(os, "waitid"):
-        say("this Python lacks os.waitid (the macOS system Python 3.9 does). "
+        say("this Python lacks os.waitid (on macOS it needs Python 3.13). "
             "Put a newer python3 first in PATH")
         return 2
 

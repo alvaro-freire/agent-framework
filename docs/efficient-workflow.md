@@ -128,8 +128,8 @@ shutdown instructions in the handoff.
 For an app check (Playwright or similar) on a Mac, use `tools/app-check`. It runs
 as many at once as free memory allows, each with its own `PORT` and `TMPDIR`,
 then ends the processes and removes the temporary folder, also after a timeout
-or signal. It needs a `python3` with `os.waitid`; the macOS system Python 3.9
-lacks it, and the tool then exits before starting anything.
+or signal. It needs a `python3` with `os.waitid` (3.13 or later on macOS, so not
+the system one). Without it the tool exits before starting anything.
 
 Put test output under `$APP_CHECK_TMP`: it is private to the run and always
 removed. `--remove PATH` also deletes output the run creates in the working
@@ -148,10 +148,11 @@ or the cloud instead. A timeout exits 124; a refused `--remove` or an
 unsupported Python exits 2.
 
 It ends only processes it can prove are the run's: seen before, a descendant, in
-the command's session, carrying `APP_CHECK_RUN`, or with `--user-data-dir` inside
-the temporary folder. Mentioning the folder or the run id is not enough. After
-`kill -9`, the next run cleans up. It only lists `--remove` paths, and process
-groups whose number it can no longer prove are the run's.
+the command's session, carrying `APP_CHECK_RUN`, or with an argument that starts
+with `--user-data-dir=` and points inside the temporary folder (never pass that
+exact argument to another tool). Other mentions of the folder or run id are not
+enough. After `kill -9`, the next run cleans up. It only lists `--remove` paths,
+and process groups whose number it can no longer prove are the run's.
 
 Gap: a process that leaves its parent and session between two samples (0.05 s in
 the first second, then 0.25 s), hides its environment (Apple system binaries do)
