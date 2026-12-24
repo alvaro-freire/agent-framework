@@ -114,7 +114,8 @@ Turn off: `launchctl bootout gui/$(id -u)/com.innogando.slack-inbox`, or empty `
 Limits: listed one-to-one DMs only; nothing stops an agent from writing elsewhere (the rules are in
 its hand-over message); a reply by hand is seen at the top level or in the thread of a waiting message,
 and only when Slack marks it as typed (a file upload alone may not count); an unanswered question holds
-later messages of that DM until it is answered or its thread archived. Log: `~/.claude/slack-inbox.log`.
+later messages of that DM, and one dismissed or archived without a choice is asked again after 30 minutes
+(longer each time) or when the person writes again; to stop it, pick "I answer myself". Log: `~/.claude/slack-inbox.log`.
 
 ## Install
 

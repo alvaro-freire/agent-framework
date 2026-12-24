@@ -35,7 +35,7 @@ if a[0] == "list":
     print(json.dumps([{"threadId": "work-1", "title": "Fix the thing", "settled": False},
                       {"threadId": "old-1", "title": "Old", "settled": True}] + extra))
 elif a[0] == "show":
-    print(json.dumps({"thread": {"archived": False}}))
+    print(json.dumps({"thread": {"archived": False, "status": os.environ.get("T3_STATUS", "waiting")}}))
 else:
     if os.path.exists(d + "/t3fail"): sys.exit(1)
     c = {"cmd": a[0], "argv": a, "stdin": sys.stdin.read()}
@@ -234,6 +234,29 @@ class SlackInbox(unittest.TestCase):
         self.set_state(st)
         self.run_tool("tick")
         self.assertEqual((self.q()["status"], len(self.calls())), ("asked", 1))
+
+    def test_question_that_ends_without_a_choice_is_asked_again(self):
+        self.asked("first")
+        self.env["T3_STATUS"] = "completed"
+        self.run_tool("tick")
+        self.run_tool("tick")
+        self.assertEqual(len(self.calls()), 1)  # not at once: the owner may have dismissed it
+        self.say("second")
+        self.run_tool("tick")
+        self.assertEqual(len(self.calls()), 2)
+        for text in ("- first", "- second"):
+            self.assertIn(text, self.calls()[-1]["stdin"])
+        self.run_tool("tick")
+        for back, calls in ((1801, 2), (3601, 3)):  # the second wait is twice as long
+            st = self.state()
+            st["dms"][DM]["q"]["ended"] = time.time() - back
+            for m in st["dms"][DM]["q"]["msgs"]:
+                m["ts"] = "%.6f" % (float(m["ts"]) - 7200)
+            self.set_state(st)
+            self.run_tool("tick")
+            self.assertEqual(len(self.calls()), calls)
+        self.run_tool("route", self.q()["key"], "self")
+        self.assertEqual(self.state()["dms"][DM]["lost"], 0)
 
 
 if __name__ == "__main__":
