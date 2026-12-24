@@ -109,7 +109,8 @@ Turn on: add `slack_inbox` to `agent-framework.local.json` (see the example): `d
 name, `project` is where its threads start, `projects` (default: `project`) are searched for open
 threads, `provider`/`model` pick a small model. It reads with the `slack-wait.sh` token (`im:history`).
 Then run `./install.sh --slack-inbox` and the `launchctl bootstrap` line it prints.
-Turn off: `launchctl bootout gui/$(id -u)/com.innogando.slack-inbox`, or empty `dms`.
+Turn off: empty `dms`. To remove the job too: `launchctl bootout gui/$(id -u)/com.innogando.slack-inbox`
+and delete `~/Library/LaunchAgents/com.innogando.slack-inbox.plist`, or it loads again at the next login.
 
 Limits: listed one-to-one DMs only; nothing stops an agent from writing elsewhere (the rules are in
 its hand-over message); a reply by hand is seen at the top level or in the thread of a waiting message,
