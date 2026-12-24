@@ -148,15 +148,15 @@ or the cloud instead. A timeout exits 124; a refused `--remove` or an
 unsupported Python exits 2.
 
 It ends only processes it can prove are the run's: seen before, a descendant, in
-the command's session, carrying `APP_CHECK_RUN`, or with an argument that starts
-with `--user-data-dir=` and points inside the temporary folder (never pass that
-exact argument to another tool). Other mentions of the folder or run id are not
-enough. After `kill -9`, the next run cleans up. It only lists `--remove` paths,
-and process groups whose number it can no longer prove are the run's.
+the command's session, or carrying `APP_CHECK_RUN` in the environment. Mentioning
+the folder or the run id is not enough. After `kill -9`, the next run cleans up.
+It only lists `--remove` paths, and process groups whose number it can no longer
+prove are the run's.
 
 Gap: a process that leaves its parent and session between two samples (0.05 s in
-the first second, then 0.25 s), hides its environment (Apple system binaries do)
-and has no profile in the temporary folder is missed.
+the first second, then 0.25 s) and hides its environment (Apple system binaries do)
+is missed. So is one that did this just before a `kill -9` of the wrapper, while
+another run was being recovered.
 
 ## Bug fixes
 

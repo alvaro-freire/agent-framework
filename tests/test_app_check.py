@@ -225,10 +225,9 @@ class AppCheck(unittest.TestCase):
                 outsiders = [
                     self.start("tail", "-f", tmp / "log", stdout=subprocess.DEVNULL),
                     self.start(sys.executable, "-c", SLEEP, *words, cwd=tmp,
-                               env=dict(os.environ, PWD=str(tmp), NOTE=f"APP_CHECK_RUN={run_id} "))]
-                # A browser that lost its parent and hides its environment.
-                browser = self.start(sys.executable, "-c", SLEEP, f"--user-data-dir={tmp}/profile",
-                                     env={}, start_new_session=True)
+                               env=dict(os.environ, PWD=str(tmp), NOTE=f"APP_CHECK_RUN={run_id} ")),
+                    self.start(sys.executable, "-c", SLEEP, f"--user-data-dir={tmp}/profile",
+                               env={}, start_new_session=True)]
                 if end == "normal":
                     (self.root / end / "go").touch()
                     self.finish(proc, 0)
@@ -236,9 +235,8 @@ class AppCheck(unittest.TestCase):
                     proc.kill()
                     proc.wait()
                     self.finish(self.launch(mode="ok", name="next"), 0)
-                browser.wait(timeout=5)
                 self.assert_gone(pids, tmp)
-                self.assertEqual([other.poll() for other in outsiders], [None, None])
+                self.assertEqual([other.poll() for other in outsiders], [None] * 3)
 
     def test_read_only_folders_are_removed(self):
         outside = self.root / "outside"
@@ -385,7 +383,7 @@ os.replace(out / "new", out / "info")
             return 0
 
         tool._procargs = sysctl, tool.ctypes.create_string_buffer(1 << 10)
-        self.assertEqual(tool.argv_env(1)[1], ["A=1", "APP_CHECK_RUN=abc"])
+        self.assertEqual(tool.environment(1), ["A=1", "APP_CHECK_RUN=abc"])
         self.assertTrue(tool.marked(1, "abc"))
 
     def test_folder_replaced_by_a_link(self):

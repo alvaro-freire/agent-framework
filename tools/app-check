@@ -59,21 +59,20 @@ def snapshot():
 _procargs = None
 
 
-def argv_env(pid):
-    """Exact (arguments, environment) of a process; empty when not readable."""
+def environment(pid):
+    """Exact environment entries of a process; empty when not readable."""
     global _procargs
     try:
         if sys.platform != "darwin":
-            return tuple([os.fsdecode(item) for item in
-                          Path(f"/proc/{pid}/{name}").read_bytes().split(b"\0") if item]
-                         for name in ("cmdline", "environ"))
+            return [os.fsdecode(item) for item in
+                    Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if item]
         if _procargs is None:
             _procargs = ctypes.CDLL(None).sysctl, ctypes.create_string_buffer(1 << 20)
         sysctl, buffer = _procargs
         size = ctypes.c_size_t(len(buffer))
         mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
         if sysctl(mib, 3, buffer, ctypes.byref(size), None, ctypes.c_size_t(0)):
-            return [], []
+            return []
         data = ctypes.string_at(buffer, size.value)
         count = int.from_bytes(data[:4], sys.byteorder)
         parts = data[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")
@@ -81,13 +80,13 @@ def argv_env(pid):
         while env and not env[0]:  # Padding left by a process that shortened its title.
             del env[0]
         env = env[:env.index(b"")] if b"" in env else env
-        return [os.fsdecode(x) for x in parts[:count]], [os.fsdecode(x) for x in env]
+        return [os.fsdecode(item) for item in env]
     except OSError:
-        return [], []
+        return []
 
 
 def marked(pid, run_id):
-    return f"APP_CHECK_RUN={run_id}" in argv_env(pid)[1]
+    return f"APP_CHECK_RUN={run_id}" in environment(pid)
 
 
 def session(pid):
@@ -106,20 +105,11 @@ def in_group(table, leader):
 def members(table, run_id, run):
     """Processes that are provably part of a run.
 
-    Text that only mentions the run (a log being read, a quoted path) proves nothing.
+    Arguments and paths that mention the run (a log being read, a quoted folder, a
+    browser profile) prove nothing.
     """
-    # A browser that lost its parent and hides its environment still has this.
-    profiles = tuple(f"--user-data-dir={path}{os.sep}"
-                     for path in {run["tmp"], os.path.realpath(run["tmp"])})
-
-    def own(pid):
-        if run["procs"].get(str(pid)) == table[pid][4]:
-            return True
-        args, env = argv_env(pid)
-        return f"APP_CHECK_RUN={run_id}" in env or any(
-            arg.startswith(profiles) and ".." not in arg.split(os.sep) for arg in args)
-
-    found = {pid for pid in table if own(pid)}
+    found = {pid for pid in table
+             if run["procs"].get(str(pid)) == table[pid][4] or marked(pid, run_id)}
     if run.get("leader"):
         leader, start = run["leader"]
         group = in_group(table, leader)
