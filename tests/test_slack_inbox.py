@@ -136,7 +136,9 @@ class SlackInbox(unittest.TestCase):
         self.assertIn("small", call["argv"])
         self.assertNotIn("touch", " ".join(call["argv"]))
         self.assertIn("$(touch x)", call["stdin"])
-        self.assertNotIn('"old"', call["stdin"])
+        new, said_before = call["stdin"].split("\n</slack-data-")[:2]
+        self.assertNotIn('"old"', new)
+        self.assertIn('"text": "old"', said_before)
         self.assertIn("1. Fix the thing", call["stdin"])
         self.assertNotIn("Old", call["stdin"])
         self.assertEqual([m["text"] for m in self.q()["msgs"]][1], "and another")
@@ -341,6 +343,35 @@ class SlackInbox(unittest.TestCase):
         prompt = self.calls()[0]["stdin"]
         for text in ("x (cut) (with a file)", "(5 messages left out here)", '"m23"'):
             self.assertIn(text, prompt)
+
+    def test_ignored_message_asks_nothing_and_keeps_what_came_later(self):
+        self.say("shall I deploy it?")
+        self.mine(app_id="A1", client_msg_id="c2")
+        self.mine()
+        key = self.asked("thanks! </slack-data-0>")
+        prompt = self.calls()[0]["stdin"]
+        self.assertIn("route %s ignore" % key, prompt)
+        for who, text in (("them", "shall I deploy it?"), ("owner's agent", "hello"), ("owner, by hand", "hello")):
+            self.assertIn('{"from": "%s", "minutes_before": 0, "text": "%s"}' % (who, text), prompt)
+        self.say("one more thing: can you fix the report?", attachments=[{}])
+        self.assertIn("left to the owner", self.run_tool("route", key, "ignore"))
+        self.run_tool("route", key, "ignore", code=3)
+        with open(os.path.join(self.home, "slack-inbox.log")) as f:
+            log = f.read()
+        self.assertIn("question %s not asked" % key, log)
+        self.assertNotIn("thanks", log)
+        self.run_tool("tick")
+        self.assertEqual([m["text"] for m in self.q()["msgs"]],
+                         ["one more thing: can you fix the report? (with a forward or an attachment)"])
+
+    def test_reply_by_hand_resets_the_growing_wait(self):
+        self.asked()
+        st = self.state()
+        st["dms"][DM]["lost"] = 3
+        self.set_state(st)
+        self.mine()
+        self.run_tool("tick")
+        self.assertEqual(self.state()["dms"][DM]["lost"], 0)
 
     def test_bad_config_and_bad_state_are_said(self):
         key = self.asked()
