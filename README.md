@@ -105,7 +105,8 @@ resumed director reads that first. Parse lines with `key=("[^"]*"|\S+)`.
 `tools/slack-inbox` turns a new top-level direct message into one T3 question: hand it to the open
 thread that fits, to a new agent, or answer it yourself. The agent that asks decides first: thanks, small
 talk, personal matters and a chat you are having by hand get no question and stay for you in Slack (each
-leaves a "not asked" line in the log); in doubt it asks. Answering in Slack by hand closes the question.
+leaves a "not asked" line in the log); in doubt it asks. The agent that gets the message shows you a draft
+and sends it only after your OK. Answering in Slack by hand closes the question.
 
 Turn on: add `slack_inbox` to `agent-framework.local.json` (see the example): `dms` maps each DM id to a
 name, `project` is where its threads start, `projects` (default: `project`) are searched for open

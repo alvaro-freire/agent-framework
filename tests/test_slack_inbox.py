@@ -178,7 +178,7 @@ class SlackInbox(unittest.TestCase):
         self.assertIn("handed over to thread 1: Fix the thing", self.run_tool("route", key, "1"))
         sent = self.calls()[-1]
         self.assertEqual(sent["argv"], ["send", "work-1", "-"])
-        for part in ("https://example.invalid/p1", "one more detail", "5. Ask the owner only"):
+        for part in ("https://example.invalid/p1", "one more detail", "1. Send nothing in Slack without the owner's OK for that exact message"):
             self.assertIn(part, sent["stdin"])
         self.run_tool("route", key, "new", code=3)
         self.assertEqual(len(self.calls()), 2)
