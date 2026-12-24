@@ -125,6 +125,39 @@ Only retain a server on explicit user request using the existing
 `leftover keep` procedure where available. Record the request and
 shutdown instructions in the handoff.
 
+For an app check (Playwright or similar) on a Mac, use `tools/app-check`. It runs
+as many at once as free memory allows, each with its own `PORT` and `TMPDIR`,
+then ends the processes and removes the temporary folder, also after a timeout
+or signal. It needs a `python3` with `os.waitid` (3.13 or later on macOS, so not
+the system one). Without it the tool exits before starting anything.
+
+Put test output under `$APP_CHECK_TMP`: it is private to the run and always
+removed. `--remove PATH` also deletes output the run creates in the working
+folder. It cannot tell who created a path, so it also deletes what anyone else
+puts there during the run.
+
+```sh
+~/.claude/agent-framework/tools/app-check -- sh -c \
+  'npx playwright test --workers=1 --output="$APP_CHECK_TMP/results"'
+```
+
+Defaults: `--ram-mb 1500`, `--timeout 600`, `--wait 120` (seconds). Memory in use
+is the sum of process RSS, which counts shared pages more than once, so the
+reservation is a safe over-estimate. Exit 75 means no room: run the check in CI
+or the cloud instead. A timeout exits 124; a refused `--remove` or an
+unsupported Python exits 2.
+
+It ends only processes it can prove are the run's: seen before, a descendant, in
+the command's session, or carrying `APP_CHECK_RUN` in the environment. Mentioning
+the folder or the run id is not enough. After `kill -9`, the next run cleans up.
+It only lists `--remove` paths, and process groups whose number it can no longer
+prove are the run's.
+
+Gap: a process that leaves its parent and session between two samples (0.05 s in
+the first second, then 0.25 s) and hides its environment (Apple system binaries do)
+is missed. So is one that did this just before a `kill -9` of the wrapper, while
+another run was being recovered.
+
 ## Bug fixes
 
 Freeze the acceptance criteria, base SHA and expected failure before editing.
